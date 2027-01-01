@@ -1,0 +1,5 @@
+round,lang,run,start,final_ctx_tokens,tool_calls,seconds,lines_after
+0,blood,4,empty,175026,15,469,2595
+0,rgr,4,empty,138017,17,381,2645
+0,rs,4,empty,197223,23,629,3242
+0,rust,4,empty,111951,5,390,2386

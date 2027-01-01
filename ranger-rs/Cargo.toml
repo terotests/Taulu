@@ -1,0 +1,10 @@
+[package]
+name = "taulu"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+ranger = { path = "../third_party/ranger" }
+
+[workspace]

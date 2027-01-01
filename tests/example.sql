@@ -1,0 +1,22 @@
+create table users (id INT PRIMARY KEY, name TEXT NOT NULL, age INT, city TEXT DEFAULT 'Oulu');
+INSERT INTO users VALUES (1, 'Ann', 31, 'Turku'), (2, 'Bo', NULL, NULL);
+INSERT INTO users (id, name) VALUES (3, 'O''Neil');
+INSERT INTO users (id, name) VALUES (4, 'Cy'), (1, 'Dup');
+SELECT * FROM users ORDER BY id; -- three rows
+SELECT city, COUNT(*) AS n, AVG(age) FROM users GROUP BY city ORDER BY n DESC, city;
+CREATE TABLE orders (user_id INT, item TEXT, qty INT);
+INSERT INTO orders VALUES (1, 'pen', 3), (1, 'ink', 1), (3, 'pen', 7), (NULL, 'cup', 2);
+SELECT u.name, SUM(o.qty) total FROM users u LEFT JOIN orders o ON o.user_id = u.id GROUP BY u.id, u.name HAVING COUNT(*) > 0 ORDER BY total DESC;
+SELECT name FROM users WHERE id NOT IN (SELECT user_id FROM orders);
+SELECT name, (SELECT MAX(qty) FROM orders WHERE user_id = id) AS best FROM users WHERE EXISTS (SELECT 1 FROM orders o WHERE o.user_id = users.id) ORDER BY 1;
+BEGIN;
+UPDATE users SET id = id + 1, city = name || '-' || id WHERE age IS NULL;
+SELECT id, city FROM users ORDER BY id DESC LIMIT 2;
+ROLLBACK;
+SELECT item FROM orders UNION SELECT city FROM users ORDER BY item;
+SELECT name + 1 FROM users;
+SELECT name FROM users WHERE COUNT(*) > 1;
+SELECT nope FROM users;
+SELECT FROM users;
+DELETE FROM orders WHERE qty > (SELECT AVG(qty) FROM orders);
+SELECT -7 / 2, -7 % 2, 1 / 0, NULL OR 1, 'a' LIKE 'A';

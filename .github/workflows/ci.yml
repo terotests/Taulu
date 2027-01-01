@@ -1,0 +1,17 @@
+name: CI
+on:
+  push: { branches: [main] }
+  pull_request:
+jobs:
+  test:
+    # Blood is not here: its toolchain is not installed on the runner.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm install -g ranger-compiler@4.2.0 --omit=optional
+      - run: scripts/build.sh
+        env: { RGRC: rgrc }
+      - run: python3 tests/run.py -n 40

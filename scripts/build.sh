@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Builds the engine into out/<build>/, with the command that runs it in out/<build>/run.
+#   scripts/build.sh                 every build whose toolchain is installed
+#   scripts/build.sh rust ranger-go  only these
+# RGRC is the Ranger compiler, default `npx ranger-compiler`.
+set -u
+cd "$(dirname "$0")/.."; ROOT=$PWD
+RGRC=${RGRC:-npx --yes ranger-compiler@4.2.0}
+RANGER="js go cpp rust python php java"
+ALL="blood rust rangerrs-cargo"
+for t in $RANGER; do ALL="$ALL ranger-$t"; done
+for t in js go cpp python php java; do ALL="$ALL rangerrs-$t"; done
+
+# ranger <source> <target> <dir>: source -> target language -> program
+ranger() {
+  local src=$1 t=$2 d=$3 l=$2 f=main.$2
+  case $t in js) l=es6;; rust) f=main.rs;; python) f=main.py;; java) l=java7; f=Main.java;; esac
+  # rgrc exits with 0 also when it fails, so look at what it says
+  $RGRC -l=$l "$src" -d="$d" -o=$f -nodecli > "$d/rgrc.log" 2>&1
+  if grep -q FAIL "$d/rgrc.log"; then grep -A3 FAIL "$d/rgrc.log"; return 1; fi
+  cd "$d" || return 1
+  case $t in
+    js) echo "node $d/main.js" > run;;
+    go) # `native!` in the .rs source needs a package that Ranger does not import
+        grep -q '"os"' main.go || sed -i '0,/^import (/s//import (\n  "os"/' main.go
+        grep -q 'os\.' main.go || sed -i '/^  "os"$/d' main.go
+        go build -o taulu main.go && echo "$d/taulu" > run;;
+    cpp) ${CXX:-g++} -O2 -std=c++17 -w -include fstream main.cpp -o taulu && echo "$d/taulu" > run;;
+    rust) rustc -O --edition 2021 -A warnings main.rs -o taulu && echo "$d/taulu" > run;;
+    python) # deeply nested SQL needs more frames than Python's default
+        sed -i '/^from __future__/a import sys; sys.setrecursionlimit(20000)' main.py
+        echo "python3 $d/main.py" > run;;
+    php) echo "php -d memory_limit=4G $d/main.php" > run;;
+    java) javac -nowarn -d classes ./*.java && echo "java -Xss64m -cp $d/classes $(grep -l 'void main(' ./*.java | xargs basename -s .java)" > run;;
+  esac
+}
+cargo_() { (cd "$1" && CARGO_TARGET_DIR=$2/target cargo build --release -q) && cp "$2/target/release/taulu" "$2/taulu" && echo "$2/taulu" > "$2/run"; }
+need() { case $1 in blood) echo blood;; *-js) echo node;; *-go) echo go;; *-cpp) echo "${CXX:-g++}";; *-python) echo python3;; *-php) echo php;; *-java) echo javac;; *) echo cargo;; esac; }
+one() {
+  local b=$1 d=$ROOT/out/$1
+  if ! command -v "$(need "$b")" > /dev/null; then echo "skip $b: no $(need "$b")"; return 0; fi
+  mkdir -p "$d"; find "$d" -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +
+  case $b in
+    blood) (cd blood && blood build --release -o "$d/taulu") && echo "$d/taulu" > "$d/run";;
+    rust) cargo_ rust "$d";;
+    rangerrs-cargo) cargo_ ranger-rs "$d";;
+    rangerrs-*) ranger "$ROOT/ranger-rs/src/main.rs" "${b#rangerrs-}" "$d";;
+    ranger-*) ranger "$ROOT/ranger/taulu.rgr" "${b#ranger-}" "$d";;
+    *) echo "unknown build $b"; return 1;;
+  esac > "$d/build.log" 2>&1
+  if [ -f "$d/run" ]; then echo "ok   $b"; else echo "FAIL $b"; tail -15 "$d/build.log"; return 1; fi
+}
+export -f one ranger cargo_ need; export ROOT RGRC
+# shellcheck disable=SC2086
+printf '%s\n' ${@:-$ALL} | xargs -P "${JOBS:-4}" -I{} bash -c 'one {}'

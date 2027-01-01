@@ -1,0 +1,5 @@
+Package {
+    name: "taulu"
+    version: "0.1.0"
+    entry: "taulu.main"
+}

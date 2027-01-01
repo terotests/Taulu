@@ -1,0 +1,340 @@
+namespace taulu
+
+fn column_index(r: Rel, name: str) -> u64 fails { SqlError } {
+    for c in 0..r.cols.len() {
+        if r.cols[c].name == name { return c }
+    }
+    fail SqlError.Column
+}
+
+fn need_table(d: Db, name: str) -> u64 fails { SqlError } {
+    let .Some(t) = d.find(name) else { fail SqlError.Table }
+    t
+}
+
+fn create(mut z: Analyzer, name: str, cols: Vec<ColDef>) fails { SqlError } {
+    if z.db.find(name).is_some() { fail SqlError.Table }
+    for i in 0..cols.len() {
+        for j in 0..i {
+            if cols[i].name == cols[j].name { fail SqlError.Column }
+        }
+        let t: Ty = match cols[i].def {
+            .Null => .Any,
+            .Int(_) => .Int,
+            .Text(_) => .Text,
+        }
+        want(t, cols[i].ty)?
+    }
+    z.db.rels.push(Rel { name: name.clone(), cols: cols.clone(), cells: [], indexes: [] })
+    z.db.tables += 1
+}
+
+/// Checks the new rows against the table and each other, then appends them.
+fn append(mut r: Rel, move cells: Vec<Val>, n: u64) fails { SqlError } {
+    let w = r.cols.len()
+    for c in 0..w {
+        if r.cols[c].not_null {
+            for i in 0..n {
+                if cells[i * w + c] is .Null { fail SqlError.Constraint }
+            }
+        }
+        if r.cols[c].unique {
+            let ix = r.index_on(c)
+            let fresh: Set<Val> = Set.new()
+            for i in 0..n {
+                if !(cells[i * w + c] is .Null) {
+                    if r.indexes[ix].first(cells[i * w + c]) != NONE { fail SqlError.Constraint }
+                    if n > 1 && !fresh.insert(cells[i * w + c].clone()) { fail SqlError.Constraint }
+                }
+            }
+        }
+    }
+    for k in 0..r.indexes.len() {
+        let c = r.indexes[k].col
+        for i in 0..n { r.indexes[k].add(cells[i * w + c], r.n + i) }
+    }
+    for v in move cells { r.cells.push(move v) }
+    r.n += n
+}
+
+fn insert(mut z: Analyzer, name: str, cols: Vec<str>, rows: Vec<Vec<u64>>, q: u64) -> u64 fails { SqlError } {
+    let t = need_table(z.db, name)?
+    let w = z.db.rels[t].cols.len()
+    // Table column -> position in the given row, or NONE.
+    let slot: Vec<u64> = Vec.filled(w, NONE)
+    let given: u64 = if cols.len() == 0 { w } else { cols.len() }
+    for i in 0..given {
+        let c = i
+        if cols.len() > 0 { c = column_index(z.db.rels[t], cols[i])? }
+        if slot[c] != NONE { fail SqlError.Column }
+        slot[c] = i
+    }
+    if q != NONE {
+        z.query(q)?
+        arity(z.ast.queries[q].cols.len() == given)?
+        for c in 0..w {
+            if slot[c] != NONE { want(z.ast.queries[q].cols[slot[c]].ty, z.db.rels[t].cols[c].ty)? }
+        }
+    }
+    for row in rows {
+        arity(row.len() == given)?
+        for c in 0..w {
+            if slot[c] != NONE {
+                let ty = z.expr(row[slot[c]])?
+                want(ty, z.db.rels[t].cols[c].ty)?
+            }
+        }
+    }
+    let x = Run.new(std.mem.replace(mut z.db, Db.new()), z.ast.queries.len())
+    let made = try gather(mut x, z.ast, t, slot, rows, q)
+    z.db = move x.db
+    let cells: Vec<Val> = []
+    match move made {
+        .Ok(v) => cells = move v,
+        .Err(e) => fail e,
+    }
+    let n = cells.len() / w
+    append(mut z.db.rels[t], move cells, n)?
+    n
+}
+
+fn gather(mut x: Run, a: Ast, t: u64, slot: Vec<u64>, rows: Vec<Vec<u64>>, q: u64) -> Vec<Val> fails { SqlError } {
+    let out: Vec<Val> = []
+    if q != NONE {
+        let r = x.query(a, q)?
+        for i in 0..r.n {
+            for c in 0..slot.len() {
+                if slot[c] == NONE {
+                    out.push(x.db.rels[t].cols[c].def.clone())
+                } else {
+                    out.push(r.cells[i * r.w + slot[c]].clone())
+                }
+            }
+        }
+    }
+    for row in rows {
+        for c in 0..slot.len() {
+            if slot[c] == NONE {
+                out.push(x.db.rels[t].cols[c].def.clone())
+            } else {
+                let v = x.eval(a, row[slot[c]])?
+                out.push(move v)
+            }
+        }
+    }
+    out
+}
+
+/// Row numbers that match `cond`, and for each the values of `sets`.
+struct Hits {
+    rows: Vec<u64>
+    vals: Vec<Val>
+}
+
+fn scan(mut x: Run, a: Ast, t: u64, cond: u64, sets: Vec<Assign>) -> Hits fails { SqlError } {
+    let h = Hits { rows: [], vals: [] }
+    x.frames.push(Frame { rows: [0], aggs: [] })
+    for i in 0..x.db.rels[t].n {
+        x.frames[0].rows[0] = i
+        let ok = true
+        if cond != NONE {
+            let v = x.eval(a, cond)?
+            ok = passes(v)
+        }
+        if ok {
+            h.rows.push(i)
+            for s in sets {
+                let v = x.eval(a, s.e)?
+                h.vals.push(move v)
+            }
+        }
+    }
+    h
+}
+
+fn matching(mut z: Analyzer, t: u64, cond: u64, sets: Vec<Assign>) -> Hits fails { SqlError } {
+    let x = Run.new(std.mem.replace(mut z.db, Db.new()), z.ast.queries.len())
+    let r = try scan(mut x, z.ast, t, cond, sets)
+    z.db = move x.db
+    match move r {
+        .Ok(h) => h,
+        .Err(e) => fail e,
+    }
+}
+
+fn swap_in(mut r: Rel, mut h: Hits, cols: Vec<u64>) {
+    let w = r.cols.len()
+    for i in 0..h.rows.len() {
+        for k in 0..cols.len() {
+            std.mem.swap(mut r.cells[h.rows[i] * w + cols[k]], mut h.vals[i * cols.len() + k])
+        }
+    }
+}
+
+fn valid(r: Rel, c: u64) -> bool {
+    let w = r.cols.len()
+    let seen: Set<Val> = Set.new()
+    for i in 0..r.n {
+        if r.cells[i * w + c] is .Null {
+            if r.cols[c].not_null { return false }
+        } else if r.cols[c].unique {
+            if !seen.insert(r.cells[i * w + c].clone()) { return false }
+        }
+    }
+    true
+}
+
+fn update(mut z: Analyzer, name: str, sets: Vec<Assign>, cond: u64) -> u64 fails { SqlError } {
+    let t = need_table(z.db, name)?
+    z.enter_table(t)
+    let cols: Vec<u64> = []
+    for s in sets {
+        let c = column_index(z.db.rels[t], s.col)?
+        if cols.contains(c) { fail SqlError.Column }
+        cols.push(c)
+        let ty = z.expr(s.e)?
+        want(ty, z.db.rels[t].cols[c].ty)?
+    }
+    z.cond(cond)?
+    let h = matching(mut z, t, cond, sets)?
+    swap_in(mut z.db.rels[t], mut h, cols)
+    for c in cols {
+        if (z.db.rels[t].cols[c].unique || z.db.rels[t].cols[c].not_null) && !valid(z.db.rels[t], c) {
+            swap_in(mut z.db.rels[t], mut h, cols)
+            fail SqlError.Constraint
+        }
+    }
+    if h.rows.len() > 0 { z.db.rels[t].indexes.retain { ix => !cols.contains(ix.col) } }
+    h.rows.len()
+}
+
+fn delete(mut z: Analyzer, name: str, cond: u64) -> u64 fails { SqlError } {
+    let t = need_table(z.db, name)?
+    z.enter_table(t)
+    z.cond(cond)?
+    let h = matching(mut z, t, cond, [])?
+    let gone = h.rows.len()
+    if gone == 0 { return 0 }
+    let w = z.db.rels[t].cols.len()
+    let old = std.mem.replace(mut z.db.rels[t].cells, [])
+    let i: u64 = 0
+    let g: u64 = 0
+    for v in move old {
+        let row = i / w
+        while g < gone && h.rows[g] < row { g += 1 }
+        if g == gone || h.rows[g] != row { z.db.rels[t].cells.push(move v) }
+        i += 1
+    }
+    z.db.rels[t].n -= gone
+    z.db.rels[t].indexes = []
+    gone
+}
+
+fn select(mut z: Analyzer, q: u64, mut out: std.bytes.Bytes) fails { SqlError } {
+    z.query(q)?
+    let x = Run.new(std.mem.replace(mut z.db, Db.new()), z.ast.queries.len())
+    let got = try x.query(z.ast, q)
+    z.db = move x.db
+    match got {
+        .Err(e) => fail e,
+        .Ok(r) => {
+            for c in 0..r.w {
+                if c > 0 { out.push_byte('|') }
+                out.push_str(z.ast.queries[q].cols[c].name)
+            }
+            out.push_byte('\n')
+            for i in 0..r.n {
+                for c in 0..r.w {
+                    if c > 0 { out.push_byte('|') }
+                    push_val(mut out, r.cells[i * r.w + c])
+                }
+                out.push_byte('\n')
+            }
+            out.push_str("(${r.n} rows)\n")
+        }
+    }
+}
+
+fn transaction(mut d: Db, st: Stmt) fails { SqlError } {
+    if d.in_txn == (st is .Begin) { fail SqlError.Transaction }
+    match st {
+        .Begin => d.saved = d.snapshot(),
+        .Rollback => {
+            d.rels = std.mem.replace(mut d.saved, [])
+            d.tables = d.rels.len()
+        }
+        _ => d.saved = [],
+    }
+    d.in_txn = !d.in_txn
+}
+
+fn execute(mut z: Analyzer, st: Stmt, mut out: std.bytes.Bytes) fails { SqlError } {
+    match st {
+        .Create { name, cols } => {
+            create(mut z, name, cols)?
+            out.push_str("ok\n")
+        }
+        .Drop(name) => {
+            let t = need_table(z.db, name)?
+            let _ = try z.db.rels.remove(t)
+            z.db.tables -= 1
+            out.push_str("ok\n")
+        }
+        .Insert { name, cols, rows, q } => {
+            let n = insert(mut z, name, cols, rows, q)?
+            out.push_str("inserted $n\n")
+        }
+        .Update { name, sets, cond } => {
+            let n = update(mut z, name, sets, cond)?
+            out.push_str("updated $n\n")
+        }
+        .Delete { name, cond } => {
+            let n = delete(mut z, name, cond)?
+            out.push_str("deleted $n\n")
+        }
+        .Select(q) => select(mut z, q, mut out)?,
+        _ => {
+            transaction(mut z.db, st)?
+            out.push_str("ok\n")
+        }
+    }
+}
+
+/// Parses and runs the statement at the parser's position; true statements must end at `end`.
+fn statement(mut p: Parser, end: u64, mut z: Analyzer, mut out: std.bytes.Bytes) fails { SqlError } {
+    let st = p.statement()?
+    if p.at != end || p.toks[end].k != TokKind.Semi { fail SqlError.Syntax }
+    z.ast = std.mem.replace(mut p.ast, Ast.new())
+    execute(mut z, st, mut out)?
+}
+
+/// Runs a whole script and returns what it prints.
+pub fn run_script(d: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let p = Parser { toks: lex(d), at: 0, ast: Ast.new() }
+    let z = Analyzer { ast: Ast.new(), db: Db.new(), levels: [], open: [] }
+    let start: u64 = 0
+    while p.toks[start].k != TokKind.End {
+        let end = start
+        while p.toks[end].k != TokKind.Semi && p.toks[end].k != TokKind.End { end += 1 }
+        if end > start {
+            p.at = start
+            p.ast = Ast.new()
+            z.levels = []
+            z.open = []
+            match (try statement(mut p, end, mut z, mut out)) {
+                .Ok(_) => {}
+                .Err(e) => out.push_str("error: ${e.label()}\n"),
+            }
+            let n = z.db.tables
+            z.db.rels.truncate(n)
+        }
+        start = if p.toks[end].k == TokKind.End { end } else { end + 1 }
+    }
+    out
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let d = std.sys.Fs.read("input.sql")?
+    std.sys.Stdio.write_out(run_script(d))?
+}

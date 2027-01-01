@@ -1,0 +1,502 @@
+namespace taulu
+
+/// The sources of one query level while it is analysed.
+struct Level {
+    names: Vec<str>
+    rels: Vec<u64>
+    visible: u64
+    /// Query columns may only be used if grouped (items, HAVING and ORDER BY of a grouped query).
+    post: bool = false
+    no_agg: bool = true
+    in_agg: bool = false
+    /// Grouped columns as (source, column).
+    gcols: Vec<(u64, u64)>
+    sel: u64 = NONE
+}
+
+struct Open {
+    q: u64
+    base: u64
+}
+
+pub struct Analyzer {
+    ast: Ast
+    db: Db
+    levels: Vec<Level>
+    open: Vec<Open>
+}
+
+fn unify(a: Ty, b: Ty) -> Ty fails { SqlError } {
+    if a == Ty.Any { return b }
+    if b == Ty.Any || a == b { return a }
+    fail SqlError.Type
+}
+
+fn want(t: Ty, w: Ty) fails { SqlError } {
+    let _ = unify(t, w)?
+}
+
+/// Writes node `e` as a resolved column, after the grouping check.
+fn Analyzer.bind(mut z: Analyzer, e: u64, lv: u64, src: u64, col: u64) -> Ty fails { SqlError } {
+    if z.levels[lv].post && !z.levels[lv].in_agg {
+        let ok = false
+        for g in z.levels[lv].gcols {
+            if g.0 == src && g.1 == col { ok = true }
+        }
+        if !ok { fail SqlError.Aggregate }
+    }
+    for i in 0..z.open.len() {
+        if z.open[i].base > lv {
+            let q = z.open[i].q
+            z.ast.queries[q].correlated = true
+        }
+    }
+    let rel = z.levels[lv].rels[src]
+    z.ast.nodes[e].k = .Ref
+    z.ast.nodes[e].lv = lv
+    z.ast.nodes[e].src = src
+    z.ast.nodes[e].col = col
+    z.ast.nodes[e].rel = rel
+    z.db.rels[rel].cols[col].ty
+}
+
+fn Analyzer.resolve(mut z: Analyzer, e: u64) -> Ty fails { SqlError } {
+    let n = z.ast.nodes[e]
+    let name = z.ast.texts[n.s].clone()
+    let qual: str = if n.q == NONE { "" } else { z.ast.texts[n.q].clone() }
+    let lv = z.levels.len()
+    while lv > 0 {
+        lv -= 1
+        let hits: u64 = 0
+        let named = false
+        let fs: u64 = 0
+        let fc: u64 = 0
+        for s in 0..z.levels[lv].visible {
+            if n.q == NONE || (z.levels[lv].names[s] == qual && !named) {
+                named = true
+                let rel = z.levels[lv].rels[s]
+                for c in 0..z.db.rels[rel].cols.len() {
+                    if z.db.rels[rel].cols[c].name == name {
+                        hits += 1
+                        fs = s
+                        fc = c
+                    }
+                }
+            }
+        }
+        if hits == 1 { return z.bind(e, lv, fs, fc)? }
+        if hits > 1 || (n.q != NONE && named) { fail SqlError.Column }
+    }
+    if n.q != NONE { fail SqlError.Table }
+    fail SqlError.Column
+}
+
+fn Analyzer.kid(mut z: Analyzer, n: Node, j: u64) -> Ty fails { SqlError } {
+    let e = z.ast.kid(n, j)
+    z.expr(e)?
+}
+
+/// All children from `start` by `step` share one type.
+fn Analyzer.same(mut z: Analyzer, n: Node) -> Ty fails { SqlError } {
+    let t: Ty = .Any
+    for j in 0..n.kn {
+        let u = z.kid(n, j)?
+        t = unify(t, u)?
+    }
+    t
+}
+
+fn Analyzer.operands(mut z: Analyzer, n: Node, w: Ty) fails { SqlError } {
+    for j in 0..n.kn {
+        let u = z.kid(n, j)?
+        want(u, w)?
+    }
+}
+
+fn Analyzer.aggregate(mut z: Analyzer, e: u64) -> Ty fails { SqlError } {
+    let n = z.ast.nodes[e]
+    if z.levels.is_empty() { fail SqlError.Aggregate }
+    let lv = z.levels.len() - 1
+    if z.levels[lv].no_agg || z.levels[lv].in_agg { fail SqlError.Aggregate }
+    if n.k != K.CountStar && n.kn != 1 { fail SqlError.Arity }
+    let t: Ty = .Int
+    if n.k != K.CountStar {
+        z.levels[lv].in_agg = true
+        t = z.kid(n, 0)?
+        z.levels[lv].in_agg = false
+    }
+    let s = z.levels[lv].sel
+    z.ast.nodes[e].lv = lv
+    z.ast.nodes[e].col = z.ast.sels[s].aggs.len()
+    z.ast.sels[s].aggs.push(e)
+    match n.k {
+        .Min | .Max => t,
+        .Sum | .Avg => {
+            want(t, .Int)?
+            .Int
+        }
+        _ => .Int,
+    }
+}
+
+fn Analyzer.case_type(mut z: Analyzer, n: Node) -> Ty fails { SqlError } {
+    let j: u64 = 0
+    let subject: Ty = .Int
+    if n.i % 2 == 1 {
+        subject = z.kid(n, 0)?
+        j = 1
+    }
+    let t: Ty = .Any
+    while j + 1 < n.kn {
+        let c = z.kid(n, j)?
+        subject = unify(subject, c)?
+        let r = z.kid(n, j + 1)?
+        t = unify(t, r)?
+        j += 2
+    }
+    if j < n.kn {
+        let r = z.kid(n, j)?
+        t = unify(t, r)?
+    }
+    t
+}
+
+fn arity(ok: bool) fails { SqlError } {
+    if !ok { fail SqlError.Arity }
+}
+
+pub fn Analyzer.expr(mut z: Analyzer, e: u64) -> Ty fails { SqlError } {
+    let n = z.ast.nodes[e]
+    if is_agg(n.k) { return z.aggregate(e)? }
+    match n.k {
+        .Null => .Any,
+        .Int => .Int,
+        .Str => .Text,
+        .Col => z.resolve(e)?,
+        .Ref => z.db.rels[n.rel].cols[n.col].ty,
+        .Neg | .Mul | .Div | .Mod | .Add | .Sub | .Not | .And | .Or => {
+            z.operands(n, .Int)?
+            .Int
+        }
+        .Concat => {
+            z.operands(n, .Any)?
+            .Text
+        }
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .Between | .InList => {
+            let _ = z.same(n)?
+            .Int
+        }
+        .IsNull => {
+            z.operands(n, .Any)?
+            .Int
+        }
+        .InQuery => {
+            let t = z.kid(n, 0)?
+            let u = z.single(n.s)?
+            want(t, u)?
+            .Int
+        }
+        .Like => {
+            z.operands(n, .Text)?
+            .Int
+        }
+        .Case => z.case_type(n)?,
+        .Scalar => z.single(n.s)?,
+        .Exists => {
+            z.query(n.s)?
+            .Int
+        }
+        .Length => {
+            arity(n.kn == 1)?
+            z.operands(n, .Text)?
+            .Int
+        }
+        .Upper | .Lower => {
+            arity(n.kn == 1)?
+            z.operands(n, .Text)?
+            .Text
+        }
+        .Abs => {
+            arity(n.kn == 1)?
+            z.operands(n, .Int)?
+            .Int
+        }
+        .Substr => {
+            arity(n.kn == 3)?
+            let t = z.kid(n, 0)?
+            want(t, .Text)?
+            let u = z.kid(n, 1)?
+            want(u, .Int)?
+            let v = z.kid(n, 2)?
+            want(v, .Int)?
+            .Text
+        }
+        .Coalesce => {
+            arity(n.kn >= 2)?
+            z.same(n)?
+        }
+        .Nullif => {
+            arity(n.kn == 2)?
+            let t = z.kid(n, 0)?
+            let u = z.kid(n, 1)?
+            want(t, u)?
+            t
+        }
+        _ => fail SqlError.Syntax,
+    }
+}
+
+fn Analyzer.single(mut z: Analyzer, q: u64) -> Ty fails { SqlError } {
+    z.query(q)?
+    arity(z.ast.queries[q].cols.len() == 1)?
+    z.ast.queries[q].cols[0].ty
+}
+
+pub fn Analyzer.cond(mut z: Analyzer, e: u64) fails { SqlError } {
+    if e != NONE {
+        let t = z.expr(e)?
+        want(t, .Int)?
+    }
+}
+
+pub fn Analyzer.query(mut z: Analyzer, q: u64) fails { SqlError } {
+    z.open.push(Open { q, base: z.levels.len() })
+    let ns = z.ast.queries[q].sels.len()
+    let cols: Vec<OutCol> = []
+    for i in 0..ns {
+        let s = z.ast.queries[q].sels[i]
+        z.select(s, q, ns == 1)?
+        if i == 0 {
+            cols = z.ast.sels[s].cols.clone()
+        } else {
+            arity(cols.len() == z.ast.sels[s].cols.len())?
+            for c in 0..cols.len() {
+                cols[c].ty = unify(cols[c].ty, z.ast.sels[s].cols[c].ty)?
+            }
+        }
+    }
+    if ns > 1 {
+        for i in 0..z.ast.queries[q].keys.len() {
+            if !z.output_key(q, i, cols)? { fail SqlError.Column }
+        }
+    }
+    z.ast.queries[q].cols = move cols
+    z.open.truncate(z.open.len() - 1)
+}
+
+/// Settles key `i` when it names an output column; false when it is an expression.
+fn Analyzer.output_key(mut z: Analyzer, q: u64, i: u64, cols: Vec<OutCol>) -> bool fails { SqlError } {
+    let k = z.ast.queries[q].keys[i]
+    match k.kind {
+        .Position => {
+            arity(k.pos >= 1 && k.pos <= cols.len())?
+            z.ast.queries[q].keys[i].pos = k.pos - 1
+            return true
+        }
+        .Name => {
+            let t = z.ast.nodes[k.e].s
+            for c in 0..cols.len() {
+                if cols[c].name == z.ast.texts[t] {
+                    z.ast.queries[q].keys[i].pos = c
+                    z.ast.queries[q].keys[i].kind = .Position
+                    return true
+                }
+            }
+        }
+        .Expr => {}
+    }
+    z.ast.queries[q].keys[i].kind = .Expr
+    false
+}
+
+fn Analyzer.expand(mut z: Analyzer, s: u64, src: u64) fails { SqlError } {
+    let lv = z.levels.len() - 1
+    let rel = z.levels[lv].rels[src]
+    for c in 0..z.db.rels[rel].cols.len() {
+        z.ast.nodes.push(Node { k: .Null })
+        let e = z.ast.nodes.len() - 1
+        let ty = z.bind(e, lv, src, c)?
+        z.ast.sels[s].out.push(e)
+        z.ast.sels[s].cols.push(OutCol { name: z.db.rels[rel].cols[c].name.clone(), ty })
+    }
+}
+
+fn Analyzer.select_items(mut z: Analyzer, s: u64) fails { SqlError } {
+    let lv = z.levels.len() - 1
+    for i in 0..z.ast.sels[s].items.len() {
+        let it = z.ast.sels[s].items[i].clone()
+        match it {
+            .Star => {
+                for src in 0..z.levels[lv].visible {
+                    z.expand(s, src)?
+                }
+            }
+            .TableStar(n) => {
+                let found = NONE
+                for src in 0..z.levels[lv].visible {
+                    if found == NONE && z.levels[lv].names[src] == n { found = src }
+                }
+                if found == NONE { fail SqlError.Table }
+                z.expand(s, found)?
+            }
+            .Expr { e, alias } => {
+                let name = alias.clone()
+                if name.is_empty() {
+                    let n = z.ast.nodes[e]
+                    name = if n.k == K.Col { z.ast.texts[n.s].clone() } else { "?" }
+                }
+                let ty = z.expr(e)?
+                z.ast.sels[s].out.push(e)
+                z.ast.sels[s].cols.push(OutCol { name, ty })
+            }
+        }
+    }
+}
+
+fn Analyzer.is_grouped(z: Analyzer, s: u64, q: u64, single: bool) -> bool {
+    if z.ast.sels[s].groups.len() > 0 || z.ast.sels[s].having != NONE { return true }
+    for it in z.ast.sels[s].items {
+        if it is .Expr { e, .. } && has_agg(z.ast, e) { return true }
+    }
+    if single {
+        for k in z.ast.queries[q].keys {
+            if has_agg(z.ast, k.e) { return true }
+        }
+    }
+    false
+}
+
+pub fn Analyzer.select(mut z: Analyzer, s: u64, q: u64, single: bool) fails { SqlError } {
+    let names: Vec<str> = []
+    let rels: Vec<u64> = []
+    let ns = z.ast.sels[s].sources.len()
+    for i in 0..ns {
+        let sub = z.ast.sels[s].sources[i].q
+        let rel: u64 = 0
+        if sub != NONE {
+            z.query(sub)?
+            let cols: Vec<ColDef> = []
+            for c in z.ast.queries[sub].cols {
+                cols.push(ColDef { name: c.name.clone(), ty: c.ty })
+            }
+            rel = z.db.rels.len()
+            z.db.rels.push(Rel { name: "", cols, cells: [], indexes: [] })
+        } else {
+            let .Some(r) = z.db.find(z.ast.sels[s].sources[i].table) else { fail SqlError.Table }
+            rel = r
+        }
+        z.ast.sels[s].sources[i].rel = rel
+        names.push(z.ast.sels[s].sources[i].alias.clone())
+        rels.push(rel)
+    }
+    let lv = z.levels.len()
+    z.levels.push(Level { names, rels, visible: 0, gcols: [], sel: s })
+    for i in 0..ns {
+        z.levels[lv].visible = i + 1
+        let on = z.ast.sels[s].sources[i].on
+        z.cond(on)?
+    }
+    let wh = z.ast.sels[s].cond
+    z.cond(wh)?
+    for i in 0..z.ast.sels[s].groups.len() {
+        let g = z.ast.sels[s].groups[i]
+        let _ = z.expr(g)?
+        let n = z.ast.nodes[g]
+        if n.lv == lv { z.levels[lv].gcols.push((n.src, n.col)) }
+    }
+    let grouped = z.is_grouped(s, q, single)
+    z.ast.sels[s].grouped = grouped
+    z.levels[lv].post = grouped
+    z.levels[lv].no_agg = false
+    z.select_items(s)?
+    let having = z.ast.sels[s].having
+    z.cond(having)?
+    if single {
+        let cols = z.ast.sels[s].cols.clone()
+        for i in 0..z.ast.queries[q].keys.len() {
+            if !z.output_key(q, i, cols)? {
+                let e = z.ast.queries[q].keys[i].e
+                let _ = z.expr(e)?
+            }
+        }
+    }
+    plan(mut z.ast, s, lv)
+    z.levels.truncate(lv)
+}
+
+/// A level holding one table, for the expressions of UPDATE and DELETE.
+pub fn Analyzer.enter_table(mut z: Analyzer, rel: u64) {
+    z.levels.push(Level { names: [z.db.rels[rel].name.clone()], rels: [rel], visible: 1, gcols: [] })
+}
+
+fn split_and(a: Ast, e: u64, mut out: Vec<u64>) {
+    if e == NONE { return }
+    let n = a.nodes[e]
+    if n.k == K.And {
+        split_and(a, a.kid(n, 0), mut out)
+        split_and(a, a.kid(n, 1), mut out)
+    } else {
+        out.push(e)
+    }
+}
+
+/// How many sources of level `lv` must be joined before `e` can run; NONE when it holds a subquery.
+fn sources_needed(a: Ast, e: u64, lv: u64) -> u64 {
+    let n = a.nodes[e]
+    if n.k is .Scalar | .Exists | .InQuery { return NONE }
+    if n.k == K.Ref { return if n.lv == lv { n.src + 1 } else { 0 } }
+    let m: u64 = 0
+    for j in 0..n.kn {
+        m = std.num.max(m, sources_needed(a, a.kid(n, j), lv))
+    }
+    m
+}
+
+/// Sets the step's index lookup if conjunct `e` is `column of source i = value known before it`.
+fn use_index(a: Ast, e: u64, lv: u64, i: u64, mut st: Step) {
+    let n = a.nodes[e]
+    if st.icol != NONE || n.k != K.Eq { return }
+    for side in 0..2 {
+        let l = a.kid(n, side)
+        let r = a.kid(n, 1 - side)
+        let c = a.nodes[l]
+        if st.icol == NONE && c.k == K.Ref && c.lv == lv && c.src == i && sources_needed(a, r, lv) <= i {
+            st.icol = c.col
+            st.iexpr = r
+        }
+    }
+}
+
+fn plan(mut a: Ast, s: u64, lv: u64) {
+    let conj: Vec<u64> = []
+    split_and(a, a.sels[s].cond, mut conj)
+    let last: Vec<u64> = []
+    let steps: Vec<Step> = []
+    let ns = a.sels[s].sources.len()
+    for i in 0..ns {
+        let on: Vec<u64> = []
+        split_and(a, a.sels[s].sources[i].on, mut on)
+        steps.push(Step { left: a.sels[s].sources[i].join == Join.Left, rel: a.sels[s].sources[i].rel, on, filter: [], icol: NONE, iexpr: NONE })
+    }
+    for e in conj {
+        let need = sources_needed(a, e, lv)
+        if need == NONE || ns == 0 {
+            last.push(e)
+        } else {
+            let at = if need == 0 { 0 } else { need - 1 }
+            steps[at].filter.push(e)
+        }
+    }
+    for i in 0..ns {
+        // A first source that no enclosing query drives is scanned once: no index.
+        if i > 0 || lv > 0 {
+            let cands: Vec<u64> = steps[i].on.clone()
+            if !steps[i].left {
+                for e in steps[i].filter { cands.push(e) }
+            }
+            for e in cands { use_index(a, e, lv, i, mut steps[i]) }
+        }
+    }
+    a.sels[s].steps = move steps
+    a.sels[s].last = move last
+}

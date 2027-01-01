@@ -1,0 +1,50 @@
+ok
+inserted 2
+inserted 1
+error: constraint
+id|name|age|city
+1|Ann|31|Turku
+2|Bo|NULL|NULL
+3|O'Neil|NULL|Oulu
+(3 rows)
+city|n|?
+NULL|1|NULL
+Oulu|1|NULL
+Turku|1|31
+(3 rows)
+ok
+inserted 4
+name|total
+O'Neil|7
+Ann|4
+Bo|NULL
+(3 rows)
+name
+(0 rows)
+name|best
+Ann|3
+O'Neil|7
+(2 rows)
+ok
+updated 2
+id|city
+4|O'Neil-3
+3|Bo-2
+(2 rows)
+ok
+item
+NULL
+Oulu
+Turku
+cup
+ink
+pen
+(6 rows)
+error: type
+error: aggregate
+error: column
+error: syntax
+deleted 1
+?|?|?|?|?
+-3|-1|NULL|1|1
+(1 rows)
