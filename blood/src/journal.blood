@@ -1,0 +1,255 @@
+/// The format of the database file: the line `taulu 1`, then one record per committed
+/// transaction, `R <length> <check>\n` and a payload of ops, each ending with `\n`:
+/// `Q <text>` (a CREATE or DROP as written), `+ <table> <value> ...` and `- <table> <value> ...`.
+/// A value is `N`, `I<decimal>` or `T<n>:<n bytes>`.
+namespace taulu
+
+pub const HEADER: str = "taulu 1\n"
+
+/// The records found after an offset, and where each ends.
+pub struct Records { records: Vec<Vec<Change>>, ends: Vec<u64> }
+
+priv fn storage_error() -> SqlError { SqlError { kind: .Storage } }
+
+/// Whether a file that starts with `head` is a database.
+pub fn is_database(head: [u8]) -> bool {
+    let h: [u8] = HEADER
+    head.len() >= h.len() && same_bytes(head[0..h.len()], h)
+}
+
+priv fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// The checksum of a payload: for each byte b, `check = (check * 31 + b) % 65521`.
+pub fn checksum(b: [u8]) -> u64 {
+    let check: u64 = 0
+    for x in b { check = (check * 31 + x.to_u64()) % 65521 }
+    check
+}
+
+priv fn put_value(v: Value, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_byte('N')
+        .Int(i) => {
+            out.push_byte('I')
+            out.push_i64(i)
+        }
+        .Text(t) => {
+            out.push_byte('T')
+            out.push_u64(t.len())
+            out.push_byte(':')
+            out.push_str(t)
+        }
+    }
+}
+
+priv fn put_row(sign: u8, table: str, row: Vec<Value>, mut out: std.bytes.Bytes) {
+    out.push_byte(sign)
+    out.push_byte(' ')
+    out.push_str(table)
+    for v in row {
+        out.push_byte(' ')
+        put_value(v, mut out)
+    }
+    out.push_byte('\n')
+}
+
+/// The record of a transaction that made `changes`.
+pub fn encode(changes: [Change]) -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.new()
+    for c in changes {
+        match c {
+            .Define(text) => {
+                payload.push_str("Q ")
+                put_value(.Text(text.clone()), mut payload)
+                payload.push_byte('\n')
+            }
+            .Add { table, row } => put_row('+', table, row, mut payload)
+            .Remove { table, row } => put_row('-', table, row, mut payload)
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("R ")
+    out.push_u64(payload.len())
+    out.push_byte(' ')
+    out.push_u64(checksum(payload.view_of()))
+    out.push_byte('\n')
+    out.push_bytes(payload.view_of())
+    out
+}
+
+/// Reads a payload from its start.
+priv struct Reader { at: u64 }
+
+priv fn Reader.byte(mut r: Reader, b: [u8]) -> u8 fails { SqlError } {
+    if r.at >= b.len() { fail storage_error() }
+    r.at += 1
+    b[r.at - 1]
+}
+
+priv fn Reader.expect(mut r: Reader, b: [u8], c: u8) fails { SqlError } {
+    if r.byte(b)? != c { fail storage_error() }
+}
+
+/// Whether the next byte is `c`, which is then read.
+priv fn Reader.takes(mut r: Reader, b: [u8], c: u8) -> bool {
+    if r.at >= b.len() || b[r.at] != c { return false }
+    r.at += 1
+    true
+}
+
+/// A decimal number; `None` when there is no digit.
+priv fn Reader.number(mut r: Reader, b: [u8]) -> Option<u64> {
+    let from = r.at
+    let n: u64 = 0
+    while r.at < b.len() && b[r.at] >= '0' && b[r.at] <= '9' && r.at - from < 19 {
+        n = n * 10 + (b[r.at] - '0').to_u64()
+        r.at += 1
+    }
+    if r.at == from { .None } else { .Some(n) }
+}
+
+priv fn Reader.value(mut r: Reader, b: [u8]) -> Value fails { SqlError } {
+    match r.byte(b)? {
+        'N' => .Null
+        'I' => {
+            let negative = r.at < b.len() && b[r.at] == '-'
+            if negative { r.at += 1 }
+            let .Some(n) = r.number(b) else { fail storage_error() }
+            .Int(if negative { -n.to_i64() } else { n.to_i64() })
+        }
+        'T' => {
+            let .Some(n) = r.number(b) else { fail storage_error() }
+            r.expect(b, ':')?
+            if n > b.len() - r.at { fail storage_error() }
+            let text = std.text.from_utf8_slice(b[r.at..r.at + n]) catch { std.Malformed { .. } => fail storage_error() }
+            r.at += n
+            .Text(text)
+        }
+        _ => fail storage_error()
+    }
+}
+
+/// The name of a table: up to the next space or newline.
+priv fn Reader.name(mut r: Reader, b: [u8]) -> str fails { SqlError } {
+    let from = r.at
+    while r.at < b.len() && b[r.at] != ' ' && b[r.at] != '\n' { r.at += 1 }
+    if r.at == from { fail storage_error() }
+    std.text.from_utf8_slice(b[from..r.at]) catch { std.Malformed { .. } => fail storage_error() }
+}
+
+/// The ops of a payload whose length and checksum matched.
+pub fn decode(b: [u8]) -> Vec<Change> fails { SqlError } {
+    let r = Reader { at: 0 }
+    let out: Vec<Change> = []
+    while r.at < b.len() {
+        let op = r.byte(b)?
+        r.expect(b, ' ')?
+        if op == 'Q' {
+            let .Text(text) = r.value(b)? else { fail storage_error() }
+            out.push(.Define(text))
+            r.expect(b, '\n')?
+            continue
+        }
+        if op != '+' && op != '-' { fail storage_error() }
+        let table = r.name(b)?
+        let row: Vec<Value> = []
+        while !r.takes(b, '\n') {
+            r.expect(b, ' ')?
+            row.push(r.value(b)?)
+        }
+        out.push(if op == '+' { .Add { table, row } } else { .Remove { table, row } })
+    }
+    out
+}
+
+/// The records in `data`, which starts where a record starts. A torn record (the data ends inside
+/// it, or its length or checksum does not match) and all after it are left out.
+pub fn read_records(data: [u8]) -> Records fails { SqlError } {
+    let out = Records { records: [], ends: [] }
+    let r = Reader { at: 0 }
+    while r.at < data.len() {
+        let start = r.at
+        if !r.takes(data, 'R') || !r.takes(data, ' ') { break }
+        let .Some(len) = r.number(data) else { break }
+        if !r.takes(data, ' ') { break }
+        let .Some(check) = r.number(data) else { break }
+        if !r.takes(data, '\n') { break }
+        if len > data.len() - r.at { break }
+        let payload = data[r.at..r.at + len]
+        if checksum(payload) != check {
+            r.at = start
+            break
+        }
+        out.records.push(decode(payload)?)
+        r.at += len
+        out.ends.push(r.at)
+    }
+    out
+}
+
+/// The rows a run of ops adds, found by their values, so that a later `-` can take one back.
+priv struct Added { rows: Vec<Vec<Value>>, table: HashTable, gone: Vec<bool> }
+
+priv fn Added.push(mut a: Added, row: Vec<Value>) {
+    a.table.add(hash_row(row))
+    a.rows.push(row.clone())
+    a.gone.push(false)
+}
+
+/// Takes back one added row equal to `row`; false when there is none.
+priv fn Added.cancel(mut a: Added, row: Vec<Value>) -> bool {
+    if row.len() == 0 { return false }
+    let e = a.table.first(hash_row(row))
+    while e != NONE {
+        if !a.gone[e] && a.rows[e].len() == row.len() && same_row(row, a.rows[e]) {
+            a.gone[e] = true
+            return true
+        }
+        e = a.table.after(e)
+    }
+    false
+}
+
+/// Applies the changes of rows from `from` on, up to the next `Define` or the end, and tells
+/// where it stopped. The `-` and `+` of one table next to each other take one pass over it.
+pub fn apply_rows(mut db: Catalog, changes: [Change], from: u64) -> u64 fails { SqlError } {
+    let i = from
+    while i < changes.len() {
+        let table = match changes[i] {
+            .Define(_) => return i
+            .Add { table, .. } | .Remove { table, .. } => table.clone()
+        }
+        let id = db.table_id(table) catch { SqlError { .. } => fail storage_error() }
+        let width = db.tables[id].cols.len()
+        let added = Added { rows: [], table: HashTable.new(), gone: [] }
+        let gone: Vec<Vec<Value>> = []
+        while i < changes.len() {
+            match changes[i] {
+                .Add { table: t, row } => {
+                    if t != table { break }
+                    if row.len() != width { fail storage_error() }
+                    added.push(row)
+                }
+                .Remove { table: t, row } => {
+                    if t != table { break }
+                    if row.len() != width { fail storage_error() }
+                    if !added.cancel(row) { gone.push(row.clone()) }
+                }
+                .Define(_) => break
+            }
+            i += 1
+        }
+        let kept: Vec<Vec<Value>> = []
+        for k in 0..added.rows.len() {
+            if !added.gone[k] { kept.push(std.mem.take(mut added.rows[k])) }
+        }
+        db.load_rows(id, gone, move kept)
+    }
+    i
+}

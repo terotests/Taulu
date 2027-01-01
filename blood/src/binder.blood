@@ -397,7 +397,22 @@ pub fn bind_query(mut b: Binder, db: Catalog, q: Query) -> QueryPlan fails { Sql
         }
     }
     b.ctes.truncate(ctes)
-    QueryPlan { first: out.plan, rest, order, limit: q.limit, offset: q.offset, cols }
+    let lazy: Vec<TempPlan> = []
+    if rest.is_empty() && order.is_empty() && q.limit.is_some() {
+        if reads_alone(q.first, out.plan) is .Some(id) && !b.common.temps[id].step.is_empty() {
+            b.common.temps[id].reads -= 1
+            lazy.push(b.common.temps[id].clone())
+        }
+    }
+    QueryPlan { first: out.plan, rest, order, limit: q.limit, offset: q.offset, cols, lazy }
+}
+
+/// The recursive WITH query that a select reads alone, plainly, so that a LIMIT can stop it.
+priv fn reads_alone(s: Select, plan: SelectPlan) -> Option<u32> {
+    if s.distinct || plan.grouped || !plan.wins.is_empty() || plan.steps.len() != 1 || s.from.len() != 1 { return .None }
+    if !(s.from[0].source is .Table(_)) { return .None }
+    if plan.steps[0].kind is .Temp(id) && plan.steps[0].derived.is_empty() { return .Some(id) }
+    .None
 }
 
 priv fn unify_cols(mut cols: Vec<ColInfo>, more: Vec<ColInfo>) fails { SqlError } {
@@ -449,13 +464,14 @@ priv fn bind_cte(mut b: Binder, db: Catalog, c: Cte, recursive: bool) fails { Sq
         b.ctes.push(CteInfo { name: c.name.clone(), kind: .Delta, cols: cols.clone() })
         let step = bind_select(mut b, db, c.q.rest[0].select, [])?
         unify_cols(mut cols, step.cols)?
-        let q = QueryPlan { first: first.plan, rest: [], order: [], limit: .None, offset: 0, cols: cols.clone() }
-        b.common.temps.push(TempPlan { q, step: [step.plan], all: c.q.rest[0].op == .UnionAll })
+        let q = QueryPlan { first: first.plan, rest: [], order: [], limit: .None, offset: 0, cols: cols.clone(), lazy: [] }
+        let all = c.q.rest[0].op == .UnionAll
+        b.common.temps.push(TempPlan { q, step: [step.plan], all, limit: c.q.limit, offset: c.q.offset, reads: 0 })
     } else {
         let q = bind_query(mut b, db, c.q)?
         cols = q.cols.clone()
         rename_cols(mut cols, c.cols)?
-        b.common.temps.push(TempPlan { q, step: [], all: true })
+        b.common.temps.push(TempPlan { q, step: [], all: true, limit: .None, offset: 0, reads: 0 })
     }
     b.ctes.truncate(visible)
     b.scope_floor = floor
@@ -466,7 +482,7 @@ priv fn bind_cte(mut b: Binder, db: Catalog, c: Cte, recursive: bool) fails { Sq
 pub struct BoundSource { kind: SourceKind, cols: Vec<ColInfo>, derived: Vec<QueryPlan> }
 
 priv fn add_temp(mut b: Binder, move q: QueryPlan, move cols: Vec<ColInfo>) -> BoundSource {
-    b.common.temps.push(TempPlan { q, step: [], all: true })
+    b.common.temps.push(TempPlan { q, step: [], all: true, limit: .None, offset: 0, reads: 1 })
     BoundSource { kind: .Temp((b.common.temps.len() - 1).to_u32()), cols, derived: [] }
 }
 
@@ -482,7 +498,10 @@ priv fn bind_source(mut b: Binder, db: Catalog, s: Source) -> BoundSource fails 
             let i = b.ctes.len()
             while i > b.cte_floor {
                 i -= 1
-                if b.ctes[i].name == name { return BoundSource { kind: b.ctes[i].kind, cols: b.ctes[i].cols.clone(), derived: [] } }
+                if b.ctes[i].name == name {
+                    if b.ctes[i].kind is .Temp(id) { b.common.temps[id].reads += 1 }
+                    return BoundSource { kind: b.ctes[i].kind, cols: b.ctes[i].cols.clone(), derived: [] }
+                }
             }
             let .Some(entry) = db.entry(name) else { fail bad(.Table) }
             match entry {
@@ -672,6 +691,8 @@ pub fn bind_change(mut b: Binder, db: Catalog, table: str, sets: Vec<SetClause>,
         out.push(SetColumn { col: c.to_u32(), e: bind_typed(mut b, db, s.e, db.tables[id].cols[c].ty)? })
     }
     let _ = pop_scope(mut b)
+    // A key that is an expression is computed over a copy of the row.
+    for c in 0..db.tables[id].cols.len() { steps[0].used.push(c.to_u32()) }
     let planned = plan_joins(db, move steps, move pool, [[]])
     ChangePlan { table: id, step: planned[0].clone(), sets: out }
 }

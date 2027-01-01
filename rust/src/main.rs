@@ -19,10 +19,12 @@ mod engine;
 mod eval;
 mod exec;
 mod functions;
+mod journal;
 mod lexer;
 mod parser;
 mod plan;
 mod value;
+mod vfs;
 mod window;
 
 use std::io::Write;
@@ -38,11 +40,26 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let run = std::thread::Builder::new().stack_size(STACK).spawn(move || engine::run(&script));
-    match run.map(|thread| thread.join()) {
-        Ok(Ok(out)) => {
-            let _ = std::io::stdout().write_all(out.as_bytes());
+    let path = std::env::args().nth(1);
+    let run = std::thread::Builder::new().stack_size(STACK).spawn(move || {
+        let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
+        // With a file each result is out as soon as it is committed.
+        let live = path.is_some();
+        let opened = engine::run_with(&script, path.as_deref(), &mut |text| {
+            let _ = stdout.write_all(text.as_bytes());
+            if live {
+                let _ = stdout.flush();
+            }
+        });
+        let _ = stdout.flush();
+        if let Err(kind) = opened {
+            let _ = writeln!(stdout, "error: {}", kind);
+            let _ = stdout.flush();
+            std::process::exit(1);
         }
+    });
+    match run.map(|thread| thread.join()) {
+        Ok(Ok(())) => {}
         _ => std::process::exit(1),
     }
 }

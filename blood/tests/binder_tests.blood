@@ -226,3 +226,24 @@ test "binder: a subquery without outer columns is not correlated" {
 test "binder: a subquery with outer columns is correlated" {
     assert plan_of("SELECT (SELECT MAX(id) FROM u WHERE id = a) FROM t")?.first.items[0] is .Scalar(s) && s.correlated
 }
+test "binder: a query with LIMIT that reads a recursion alone makes it itself" {
+    let q = plan_of("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT n FROM r WHERE n > 2 LIMIT 3")?
+    assert q.lazy.len() == 1
+}
+test "binder: a recursion read only with LIMIT is not computed before" {
+    let db = sample_db()?
+    let b = Binder.new()
+    let _ = bind_query(mut b, db, parse_query("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT n FROM r LIMIT 3")?)?
+    assert b.common.temps[0].reads == 0
+}
+test "binder: ORDER BY makes the query read the whole recursion" { assert plan_of("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r ORDER BY n LIMIT 3")?.lazy.is_empty() }
+test "binder: a join reads the whole recursion" { assert plan_of("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r, t LIMIT 3")?.lazy.is_empty() }
+test "binder: an aggregate reads the whole recursion" { assert plan_of("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT COUNT(*) FROM r LIMIT 3")?.lazy.is_empty() }
+test "binder: DISTINCT reads the whole recursion" { assert plan_of("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT DISTINCT n FROM r LIMIT 3")?.lazy.is_empty() }
+test "binder: a WITH query that is not recursive is read as before" { assert plan_of("WITH w (n) AS (SELECT 1) SELECT n FROM w LIMIT 3")?.lazy.is_empty() }
+test "binder: the LIMIT of a recursive query belongs to it" {
+    let db = sample_db()?
+    let b = Binder.new()
+    let _ = bind_query(mut b, db, parse_query("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r LIMIT 3 OFFSET 2) SELECT n FROM r")?)?
+    assert b.common.temps[0].limit == .Some(3) && b.common.temps[0].offset == 2
+}

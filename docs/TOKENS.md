@@ -66,6 +66,31 @@ source was changed afterwards, because it was slow on the Rust target.
 
 What counts as one test differs between the languages, so the last row does not compare them.
 
+## Round 4: UTF-8 text, LIMIT that stops recursion, a database file
+
+One agent per language, starting from the code of round 3 ([the task](rounds/4-storage.md)):
+text as UTF-8 characters, LIMIT that ends an endless recursive query, and a database file
+that several processes share (an append-only log of committed rows, `flock`, the same file
+format in every language). The Ranger agents also had to give the file layer a form for every
+target (Go, C++, Rust, Python, PHP, Java), because Ranger's standard library only reads and
+writes whole files; Blood and Rust have appending, `fsync` and `flock` in their standard libraries.
+
+All four passed the old tests, the 19 new cases and `tests/storage.py` (a script in parts on one
+file, files written by one build and read by the others, torn records, 12 processes of different
+builds writing to one file at once) the first time, on all 16 builds. One fault was found
+afterwards: on the `.rgr` PHP target `'0' = '00'` was true, because Ranger writes `==` of two
+strings as PHP's loose `==` ([RANGER.md](RANGER.md)); it predates this round, and the new texts
+in the random test found it.
+
+| | Blood | Ranger .rgr | Ranger .rs | Rust |
+| --- | --- | --- | --- | --- |
+| Net tokens | 203,000 | 198,000 | 234,000 | 133,000 |
+| Time | 14 min | 17 min | 22 min | 10 min |
+| Tool calls | 84 | 84 | 116 | 41 |
+| Lines added, engine | 857 | 1,635 | 1,126 | 827 |
+| Lines added, with unit tests | 1,349 | 2,075 | 1,881 | 1,175 |
+| Unit tests | 561 | 791 | 491 | 583 |
+
 ## All rounds
 
 Net tokens with Rust as 1. Round 0 is the mean of five agents, the others one agent each, so
@@ -77,3 +102,4 @@ small differences can be chance.
 | 1: added to existing code | 1.2 | 1.0 | 1.4 | 1 |
 | 2: added to existing code | 1.2 | 0.9 | 1.4 | 1 |
 | 3: from nothing, with unit tests | 1.5 | 1.3 | 1.7 | 1 |
+| 4: added, with a file layer per target | 1.5 | 1.5 | 1.8 | 1 |

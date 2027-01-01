@@ -254,7 +254,14 @@ impl<'a> Binder<'a> {
         self.commons.pop();
         let (step, _, step_types, _) = step?;
         Type::unify_all(&mut types.clone(), &step_types)?;
-        let body = CommonBody::Recursive { first, step, all: *op == SetOp::UnionAll, working };
+        let body = CommonBody::Recursive(Recursion {
+            first,
+            step,
+            all: *op == SetOp::UnionAll,
+            working,
+            limit: with.query.limit.map(|n| n as usize),
+            offset: with.query.offset as usize,
+        });
         Ok(Common { names, types, body, cache: RefCell::new(None) })
     }
 

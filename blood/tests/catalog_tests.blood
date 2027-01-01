@@ -174,3 +174,70 @@ test "catalog: ROLLBACK outside a transaction" {
     let db = Catalog.new()
     assert (try db.rollback()) is .Err(e) && e.kind == .Transaction
 }
+
+/// The changes recorded, one per line: `+t:1|a` and the like.
+priv fn show_changes(db: Catalog) -> str {
+    let out: Vec<str> = []
+    for c in db.changes {
+        out.push(match c {
+            .Define(text) => "Q:$text"
+            .Add { table, row } => "+$table:${show_rows([row.clone()])}"
+            .Remove { table, row } => "-$table:${show_rows([row.clone()])}"
+        })
+    }
+    std.text.join(out, " ")
+}
+
+priv fn recording_db() -> Catalog fails { SqlError } {
+    let db = keyed_db()?
+    db.recording = true
+    db
+}
+
+test "catalog: nothing is recorded without a database file" {
+    let db = keyed_db()?
+    db.delete_rows(0, [0])
+    assert db.changes.is_empty()
+}
+test "catalog: INSERT records each row it adds" {
+    let db = recording_db()?
+    db.insert_rows(0, rows_from("4|40|d;5|NULL|e"))?
+    assert show_changes(db) == "+t:4|40|d +t:5|NULL|e"
+}
+test "catalog: a failed INSERT records nothing" {
+    let db = recording_db()?
+    assert (try db.insert_rows(0, rows_from("4|40|d;1|1|x"))).is_err()
+    assert db.changes.is_empty()
+}
+test "catalog: DELETE records the old values" {
+    let db = recording_db()?
+    db.delete_rows(0, [1])
+    assert show_changes(db) == "-t:2|NULL|b"
+}
+test "catalog: UPDATE records the old rows, then the new ones" {
+    let db = recording_db()?
+    db.update_rows(0, [0, 2], rows_from("1|11|a;3|31|c"))?
+    assert show_changes(db) == "-t:1|10|a -t:3|30|c +t:1|11|a +t:3|31|c"
+}
+test "catalog: loading removes equal rows and adds rows, keys included" {
+    let db = keyed_db()?
+    db.load_rows(0, rows_from("2|NULL|b;3|30|c"), rows_from("7|70|g"))
+    assert sorted_rows(db) == "1|10|a;7|70|g"
+    assert keys_hold(db)
+}
+test "catalog: loading removes one row for each equal row given" {
+    let db = Catalog.new()
+    make_table(mut db, "CREATE TABLE d (x INT, y TEXT)", "1|a;1|a;NULL|b;1|a")?
+    db.load_rows(0, rows_from("1|a;NULL|b;1|a"), [])
+    assert sorted_rows(db) == "1|a"
+}
+test "catalog: loading does not check constraints" {
+    let db = keyed_db()?
+    db.load_rows(0, [], rows_from("4|NULL|NULL"))
+    assert sorted_rows(db) == "1|10|a;2|NULL|b;3|30|c;4|NULL|NULL"
+}
+test "catalog: loading leaves a row that is not there" {
+    let db = keyed_db()?
+    db.load_rows(0, rows_from("1|10|z"), [])
+    assert sorted_rows(db) == "1|10|a;2|NULL|b;3|30|c"
+}

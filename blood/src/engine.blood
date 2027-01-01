@@ -1,4 +1,5 @@
-/// Runs the statements of a script and prints their results.
+/// Runs the statements of a script and prints their results, against a database in memory or
+/// in a database file: transactions, locking and committing to the journal.
 namespace taulu
 
 /// The output of `script`, run against an empty database.
@@ -10,16 +11,192 @@ pub fn run(script: str) -> str {
         match try next_statement(mut p) {
             .Ok(s) => {
                 let .Some(statement) = s else { break }
-                match try execute(statement, mut db, mut out) {
-                    .Ok(_) => {}
-                    .Err(e) => print_error(e, mut out)
-                }
-                db.temps.clear()
+                let _ = perform(statement, mut db, mut out)
             }
             .Err(e) => print_error(e, mut out)
         }
     }
     out.into_str_lossy()
+}
+
+/// Runs one statement and prints its result or its error; tells whether it succeeded.
+priv fn perform(s: Statement, mut db: Catalog, mut out: std.bytes.Bytes) -> bool {
+    let done = match try execute(s, mut db, mut out) {
+        .Ok(_) => true
+        .Err(e) => {
+            print_error(e, mut out)
+            false
+        }
+    }
+    db.temps.clear()
+    done
+}
+
+/// The database file of a running script: where the records read so far end, and whether the
+/// lock is held.
+pub struct Store { file: DbFile, end: u64, locked: bool }
+
+/// The output of `script`, run against the database in the file at `path`, which is created when
+/// it does not exist. Fails with `storage`, before running anything, when the file cannot be
+/// opened or is not a database.
+pub fn run_file(script: str, path: str) -> str needs { std.sys.Fs } fails { SqlError } {
+    let db = Catalog.new()
+    let store = Store { file: DbFile.open(path)?, end: 0, locked: false }
+    let opened = try open_store(mut store, mut db)
+    if store.locked { let _ = try unlock(mut store) }
+    if opened.is_err() {
+        store.file.close()
+        fail SqlError { kind: .Storage }
+    }
+    db.recording = true
+    let p = Parser.new(script)
+    let out = std.bytes.Bytes.new()
+    loop {
+        match try next_statement(mut p) {
+            .Ok(s) => {
+                let .Some(statement) = s else { break }
+                let text = if defines(statement) { p.statement_text() } else { "" }
+                perform_stored(statement, text, mut store, mut db, mut out)
+            }
+            .Err(e) => print_error(e, mut out)
+        }
+    }
+    // A transaction still open leaves nothing in the file.
+    if store.locked { let _ = try unlock(mut store) }
+    store.file.close()
+    out.into_str_lossy()
+}
+
+priv fn defines(s: Statement) -> bool { s is .CreateTable { .. } | .CreateView { .. } | .DropTable(_) | .DropView(_) }
+
+/// Reads the whole file, or writes the first line of a new one.
+priv fn open_store(mut store: Store, mut db: Catalog) needs { std.sys.Fs } fails { SqlError } {
+    store.file.lock(.Exclusive)?
+    store.locked = true
+    if store.file.size()? == 0 {
+        store.file.append(0, HEADER)?
+        store.file.flush()?
+    }
+    let head = store.file.read_from(0)?
+    if !is_database(head.view_of()) { fail SqlError { kind: .Storage } }
+    store.end = HEADER.len()
+    catch_up(mut store, mut db, head.view_of()[HEADER.len()..head.len()])?
+}
+
+/// Takes the lock and applies what other processes have committed since the file was last read.
+priv fn lock(mut store: Store, mut db: Catalog, kind: LockKind) needs { std.sys.Fs } fails { SqlError } {
+    store.file.lock(kind)?
+    store.locked = true
+    let data = store.file.read_from(store.end)?
+    catch_up(mut store, mut db, data.view_of())?
+}
+
+priv fn unlock(mut store: Store) needs { std.sys.Fs } fails { SqlError } {
+    store.locked = false
+    store.file.unlock()?
+}
+
+/// Applies the records in `data`, which starts at `store.end`.
+priv fn catch_up(mut store: Store, mut db: Catalog, data: [u8]) fails { SqlError } {
+    let found = read_records(data)?
+    let base = store.end
+    for i in 0..found.records.len() {
+        let changes = found.records[i]
+        let at: u64 = 0
+        while at < changes.len() {
+            at = apply_rows(mut db, changes, at)?
+            if at < changes.len() && changes[at] is .Define(text) {
+                let p = Parser.new(text)
+                let ignored = std.bytes.Bytes.new()
+                let found: Option<Statement> = next_statement(mut p) ?? .None
+                if found is .Some(s) { let _ = perform(s, mut db, mut ignored) }
+                at += 1
+            }
+        }
+        store.end = base + found.ends[i]
+    }
+    db.changes.clear()
+}
+
+/// Appends the record of what the transaction changed, if anything, and makes sure it is on the disk.
+priv fn write_changes(mut store: Store, mut db: Catalog) needs { std.sys.Fs } fails { SqlError } {
+    if db.changes.is_empty() { return }
+    let record = encode(db.changes.view_of())
+    db.changes.clear()
+    store.file.cut(store.end)?
+    store.file.append(store.end, record.view_of())?
+    store.file.flush()?
+    store.end += record.len()
+}
+
+/// Runs one statement against the database file: outside a transaction under its own lock, and a
+/// change is committed before its result is printed. A commit that fails rolls back.
+priv fn perform_stored(s: Statement, text: str, mut store: Store, mut db: Catalog, mut out: std.bytes.Bytes) needs { std.sys.Fs } {
+    let mark = db.changes.len()
+    if db.open {
+        match s {
+            .Commit => {
+                match try write_changes(mut store, mut db) {
+                    .Ok(_) => { let _ = perform(s, mut db, mut out) }
+                    .Err(e) => {
+                        let _ = try db.rollback()
+                        print_error(e, mut out)
+                    }
+                }
+                db.changes.clear()
+                let _ = try unlock(mut store)
+            }
+            .Rollback => {
+                let _ = perform(s, mut db, mut out)
+                db.changes.clear()
+                let _ = try unlock(mut store)
+            }
+            _ => {
+                if perform(s, mut db, mut out) {
+                    if defines(s) { db.changes.push(.Define(text.clone())) }
+                } else {
+                    db.changes.truncate(mark)
+                }
+            }
+        }
+        return
+    }
+    let kind: LockKind = if s is .Select(_) { .Shared } else { .Exclusive }
+    let locked = try lock(mut store, mut db, kind)
+    if locked is .Err(e) {
+        print_error(e, mut out)
+        let _ = try unlock(mut store)
+        return
+    }
+    match s {
+        .Begin => {
+            // The lock is kept until COMMIT or ROLLBACK.
+            if perform(s, mut db, mut out) { return }
+        }
+        .Select(_) | .Commit | .Rollback => { let _ = perform(s, mut db, mut out) }
+        _ => {
+            let _ = try db.begin()
+            let result = std.bytes.Bytes.new()
+            if perform(s, mut db, mut result) {
+                if defines(s) { db.changes.push(.Define(text.clone())) }
+                match try write_changes(mut store, mut db) {
+                    .Ok(_) => {
+                        let _ = try db.commit()
+                        out.push_bytes(result.view_of())
+                    }
+                    .Err(e) => {
+                        let _ = try db.rollback()
+                        print_error(e, mut out)
+                    }
+                }
+            } else {
+                let _ = try db.rollback()
+                out.push_bytes(result.view_of())
+            }
+            db.changes.clear()
+        }
+    }
+    let _ = try unlock(mut store)
 }
 
 priv fn print_error(e: SqlError, mut out: std.bytes.Bytes) {

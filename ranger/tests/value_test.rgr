@@ -14,6 +14,7 @@ class ValueTest {
   }
 
   sfn all:void (t:Check) {
+    ValueTest.texts(t)
     def n:Value (Val.nul())
     t.int("a smaller integer compares below" Val.cmp(Val.int(-5) Val.int(3)) -1)
     t.int("equal integers compare equal" Val.cmp(Val.int(3) Val.int(3)) 0)
@@ -50,5 +51,31 @@ class ValueTest {
     t.int("false OR false is false" Val.or3(0 0) 0)
     t.int("NOT unknown is unknown" Val.not3(-1) -1)
     t.int("NOT true is false" Val.not3(1) 0)
+  }
+
+  ; UTF-8 text: a character is a code point on every target.
+  sfn texts:void (t:Check) {
+    t.int("texts compare by code point, also above U+FFFF" ValueTest.sign(Val.cmp(Val.text("😀") Val.text("！"))) 1)
+    t.int("a text below U+FFFF compares below one above it" ValueTest.sign(Val.cmpText("！x" "😀")) -1)
+    t.int("non-ASCII compares above ASCII" ValueTest.sign(Val.cmp(Val.text("ä") Val.text("z"))) 1)
+    t.yes("equal UTF-8 texts are the same" Val.same(Val.text("äö€") Val.text("äö€")))
+    t.no("texts with different accents are not the same" Val.same(Val.text("ä") Val.text("a")))
+    t.no("equal-looking texts have different keys when they differ" (Val.key(Val.text("ä")) == Val.key(Val.text("a"))))
+    t.int("the length counts code points" Text.length("äö€😀") 4)
+    t.int("the length of an empty text is 0" Text.length("") 0)
+    t.equal("a slice counts code points" Text.slice("äö€😀" 1 2) "ö€")
+    t.equal("a slice over the end stops at the end" Text.slice("a😀b" 1 9) "😀b")
+    t.equal("a slice after the end is empty" Text.slice("a😀" 2 1) "")
+    t.equal("a slice of 0 characters is empty" Text.slice("äö" 0 0) "")
+    t.equal("upper changes only ASCII letters" Text.upper("äa€z") "äA€Z")
+    t.equal("lower changes only ASCII letters" Text.lower("ÄA😀Z") "Äa😀z")
+    t.equal("the code points of a text" (ValueTest.codes("aä€😀")) "97,228,8364,128512")
+  }
+  sfn codes:string (s:string) {
+    def out:[string]
+    for (Text.codes(s)) c:int i {
+      push out (to_string c)
+    }
+    return (join out ",")
   }
 }

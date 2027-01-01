@@ -35,16 +35,18 @@ class Val {
     return r
   }
 
-  ; Texts by character code: below 0, 0 or above 0.
+  ; Texts by code point, which is the order of their UTF-8 bytes: below 0, 0 or
+  ; above 0. Where a unit is UTF-16, the units from U+D800 up are put in code
+  ; point order first; bytes and code points stay as they are.
+  ; No `a == b` here: PHP compares numeric strings as numbers ('0' == '00').
   sfn cmpText:int (a:string b:string) {
-    if (a == b) { return 0 }
     def n:int (strlen a)
     def m:int (strlen b)
     def i:int 0
     while ((i < n) && (i < m)) {
       def x:int (charAt a i)
       def y:int (charAt b i)
-      if (x != y) { return (x - y) }
+      if (x != y) { return (Text.fold(x) - Text.fold(y)) }
       i = (i + 1)
     }
     return (n - m)
@@ -72,7 +74,8 @@ class Val {
   sfn same:boolean (a:Value b:Value) {
     if (a.kind != b.kind) { return false }
     if (a.kind == 1) { return (a.i == b.i) }
-    return (a.s == b.s)
+    ; not `==`, which PHP answers as numbers for numeric strings
+    return ((Val.cmpText(a.s b.s)) == 0)
   }
 
   ; A hash key; different values have different keys, NULL has its own.
@@ -133,5 +136,163 @@ class Val {
   sfn not3:int (a:int) {
     if (a < 0) { return -1 }
     return (1 - a)
+  }
+}
+
+; Text is UTF-8 and a character is one code point, whatever unit the strings of
+; the target count in: a code point (1), a UTF-16 unit (2) or a UTF-8 byte (4).
+; Only ASCII letters have a case.
+class Text {
+  ; The unit of this target's strings: how many of them U+1F600 takes.
+  sfn unit:int () {
+    return (strlen "😀")
+  }
+
+  ; Does a character begin at a unit of this value?
+  sfn starts:boolean (c:int unit:int) {
+    if (unit == 2) { return ((c < 56320) || (c > 57343)) }
+    if (unit == 4) { return ((c < 128) || (c >= 192)) }
+    return true
+  }
+
+  ; A UTF-16 unit in the order of code points: surrogates after U+FFFF.
+  sfn fold:int (c:int) {
+    if ((c >= 55296) && (c <= 57343)) { return (c + 8192) }
+    if ((c >= 57344) && (c <= 65535)) { return (c - 2048) }
+    return c
+  }
+
+  ; The number of characters.
+  sfn length:int (s:string) {
+    def unit:int (Text.unit())
+    def n:int (strlen s)
+    if (unit == 1) { return n }
+    def count:int 0
+    def i:int 0
+    while (i < n) {
+      if (Text.starts((charAt s i) unit)) { count = (count + 1) }
+      i = (i + 1)
+    }
+    return count
+  }
+
+  ; The unit where character `k` (from 0) begins, or the length when there are
+  ; not that many, starting the count at unit `from`.
+  sfn offset:int (s:string from:int k:int unit:int) {
+    def n:int (strlen s)
+    def i:int from
+    def seen:int -1
+    while (i < n) {
+      if (Text.starts((charAt s i) unit)) {
+        seen = (seen + 1)
+        if (seen == k) { return i }
+      }
+      i = (i + 1)
+    }
+    return n
+  }
+
+  ; `count` characters from character `lo` (from 0).
+  sfn slice:string (s:string lo:int count:int) {
+    def unit:int (Text.unit())
+    def a:int (Text.offset(s 0 lo unit))
+    def n:int (strlen s)
+    if ((a >= n) || (count <= 0)) { return "" }
+    def b:int (Text.offset(s a count unit))
+    return (substring s a b)
+  }
+
+  ; Only a-z and A-Z change.
+  sfn upper:string (s:string) {
+    return Text.ascii(s 97 -32)
+  }
+  sfn lower:string (s:string) {
+    return Text.ascii(s 65 32)
+  }
+  sfn ascii:string (s:string from:int shift:int) {
+    def n:int (strlen s)
+    def out:string ""
+    def start:int 0
+    def i:int 0
+    while (i < n) {
+      def c:int (charAt s i)
+      if ((c >= from) && (c < (from + 26))) {
+        out = (out + (substring s start i) + (strfromcode (c + shift)))
+        start = (i + 1)
+      }
+      i = (i + 1)
+    }
+    if (start == 0) { return s }
+    return (out + (substring s start n))
+  }
+
+  ; The code points of a text.
+  sfn codes:[int] (s:string) {
+    def out:[int]
+    def cur:TextCursor (new TextCursor(s))
+    while (cur.more()) {
+      push out (cur.next())
+    }
+    return out
+  }
+}
+
+; Reads a text one code point at a time.
+class TextCursor {
+  def s:string ""
+  def n:int 0
+  def pos:int 0
+  def unit:int 1
+
+  Constructor (text:string) {
+    s = text
+    n = (strlen text)
+    unit = (Text.unit())
+  }
+
+  fn more:boolean () {
+    return (pos < n)
+  }
+
+  ; The code point at pos; pos goes past it. A broken sequence gives U+FFFD.
+  fn next:int () {
+    def c:int (charAt s pos)
+    pos = (pos + 1)
+    if (unit == 1) { return c }
+    if (unit == 2) {
+      if ((c >= 55296) && ((c <= 56319) && (pos < n))) {
+        def d:int (charAt s pos)
+        if ((d >= 56320) && (d <= 57343)) {
+          pos = (pos + 1)
+          return (65536 + (((c - 55296) * 1024) + (d - 56320)))
+        }
+      }
+      return c
+    }
+    if (c < 128) { return c }
+    def more:int 0
+    def cp:int 0
+    if ((c >= 192) && (c < 224)) {
+      more = 1
+      cp = (c - 192)
+    }
+    if ((c >= 224) && (c < 240)) {
+      more = 2
+      cp = (c - 224)
+    }
+    if ((c >= 240) && (c < 248)) {
+      more = 3
+      cp = (c - 240)
+    }
+    if (more == 0) { return 65533 }
+    while (more > 0) {
+      if (pos >= n) { return 65533 }
+      def d2:int (charAt s pos)
+      if ((d2 < 128) || (d2 >= 192)) { return 65533 }
+      cp = ((cp * 64) + (d2 - 128))
+      pos = (pos + 1)
+      more = (more - 1)
+    }
+    return cp
   }
 }

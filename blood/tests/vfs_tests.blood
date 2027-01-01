@@ -1,0 +1,95 @@
+namespace taulu
+
+test "vfs: opening creates an empty file" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vfs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("new.taulu")?
+        let file = DbFile.open(path)?
+        assert file.size()? == 0
+        file.close()
+        assert std.sys.Fs.exists(path)?
+    }
+}
+test "vfs: a folder cannot be opened" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vfs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        assert (try DbFile.open(dir.path())) is .Err(e) && e.kind == .Storage
+    }
+}
+test "vfs: what is appended is read back from an offset" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vfs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = DbFile.open(dir.join("a.taulu")?)?
+        file.append(0, "taulu 1\n")?
+        file.append(8, "R 0 0\n")?
+        assert file.read_from(6)?.into_str_lossy() == "1\nR 0 0\n"
+        file.close()
+    }
+}
+test "vfs: reading at the end gives nothing" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vfs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = DbFile.open(dir.join("a.taulu")?)?
+        file.append(0, "abc")?
+        assert file.read_from(3)?.len() == 0 && file.read_from(9)?.len() == 0
+        file.close()
+    }
+}
+test "vfs: cutting leaves the first bytes" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vfs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = DbFile.open(dir.join("a.taulu")?)?
+        file.append(0, "abcdef")?
+        file.cut(2)?
+        assert file.size()? == 2 && file.read_from(0)?.into_str_lossy() == "ab"
+        file.close()
+    }
+}
+test "vfs: flushing keeps the bytes" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vfs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("a.taulu")?
+        let file = DbFile.open(path)?
+        file.append(0, "xyz")?
+        file.flush()?
+        file.close()
+        assert std.sys.Fs.read_text(path)? == "xyz"
+    }
+}
+test "vfs: the shared lock lets another shared lock in" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vfs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("a.taulu")?
+        let one = DbFile.open(path)?
+        let two = DbFile.open(path)?
+        one.lock(.Shared)?
+        two.lock(.Shared)?
+        one.unlock()?
+        two.unlock()?
+        one.close()
+        two.close()
+    }
+}
+test "vfs: the exclusive lock keeps others out until it is let go" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vfs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("a.taulu")?
+        let one = DbFile.open(path)?
+        one.lock(.Exclusive)?
+        let probe = DbFile.open(path)?
+        let busy = !probe.try_lock(.Shared)
+        one.unlock()?
+        let free = probe.try_lock(.Exclusive)
+        probe.close()
+        one.close()
+        assert busy && free
+    }
+}

@@ -425,3 +425,52 @@ fn a_deep_recursion_reads_each_row_once() {
     let c = large();
     assert_eq!(run_on(&c, "WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT a.id + 1 FROM a JOIN r ON a.id + 0 = r.n) SELECT COUNT(*) FROM r;"), vec!["20000".to_string()]);
 }
+
+// ---- LIMIT stops a recursive query
+
+#[test]
+fn limit_inside_a_recursive_query_skips_and_stops() {
+    assert_eq!(ordered("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r LIMIT 3 OFFSET 2) SELECT n FROM r;"), "3 4 5");
+}
+
+#[test]
+fn limit_zero_inside_a_recursive_query_gives_no_rows() {
+    assert_eq!(ordered("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r LIMIT 0) SELECT COUNT(*) FROM r;"), "0");
+}
+
+#[test]
+fn limit_inside_counts_rows_after_union_drops_the_ones_it_has() {
+    assert_eq!(ordered("WITH RECURSIVE r (n) AS (SELECT 0 UNION SELECT (n + 1) % 3 FROM r LIMIT 5) SELECT n FROM r;"), "0 1 2");
+}
+
+#[test]
+fn a_rows_children_come_before_the_next_rows_children() {
+    let c = catalog();
+    let got = run_on(&c, "WITH RECURSIVE r (n, d) AS (SELECT 1, 0 UNION ALL SELECT q.v, d + 1 FROM r JOIN q ON q.k = r.n % 10 LIMIT 5) SELECT n, d FROM r;");
+    assert_eq!(got.join(" "), "1|0 10|1 11|1 10|2 11|2");
+}
+
+#[test]
+fn limit_of_the_reading_query_stops_an_endless_recursion() {
+    assert_eq!(ordered("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT n FROM r WHERE n % 3 = 0 LIMIT 3 OFFSET 1;"), "6 9 12");
+}
+
+#[test]
+fn limit_of_the_reading_query_works_with_an_alias() {
+    assert_eq!(ordered("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n * 2 FROM r) SELECT x.n FROM r AS x WHERE x.n > 4 LIMIT 2;"), "8 16");
+}
+
+#[test]
+fn limit_of_the_reading_query_zero_gives_no_rows() {
+    assert_eq!(ordered("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT n FROM r LIMIT 0;"), "");
+}
+
+#[test]
+fn both_limits_apply_together() {
+    assert_eq!(ordered("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r LIMIT 4) SELECT n FROM r WHERE n > 1 LIMIT 10;"), "2 3 4");
+}
+
+#[test]
+fn an_endless_recursion_in_exists_stops_at_the_first_row() {
+    assert_eq!(ordered("SELECT EXISTS (WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT n FROM r WHERE n = 7 LIMIT 1);"), "1");
+}

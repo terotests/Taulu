@@ -1,0 +1,597 @@
+; The database file as the operating system gives it: open or create, read from
+; an offset, write at an offset, cut at a length, flush to disk, and the shared
+; or exclusive advisory lock (flock). Nothing else in the program touches files.
+;
+; A file is a handle number. Each operator has a form per target; where the
+; target's standard library has no flock (JavaScript, Java) the lock does
+; nothing and the file is for one process at a time. Text goes in and out as
+; UTF-8; offsets and lengths are bytes.
+
+operators {
+  ; The handle of the file, opened to read and write and made when missing; -1
+  ; when it cannot be opened.
+  vfs_open _:int (path:string) {
+    templates {
+      es6 ("rg_vfs_open(" (e 1) ")"
+(create_polyfill "
+function rg_vfs_open(p) {
+  const fs = require('fs');
+  try { return fs.openSync(p, fs.constants.O_RDWR | fs.constants.O_CREAT, 0o644); } catch (e) { return -1; }
+}
+"))
+      go ("rg_vfs_open(" (e 1) ")" (imp "os")
+(create_polyfill "
+var rgVfsFiles []*os.File
+
+func rg_vfs_open(p string) int64 {
+	f, err := os.OpenFile(p, os.O_RDWR|os.O_CREATE, 0644)
+	if err != nil {
+		return -1
+	}
+	rgVfsFiles = append(rgVfsFiles, f)
+	return int64(len(rgVfsFiles) - 1)
+}
+"))
+      python ("rg_vfs_open(" (e 1) ")" (imp "os")
+(create_polyfill "
+def rg_vfs_open(p):
+    try:
+        return os.open(p, os.O_RDWR | os.O_CREAT, 0o644)
+    except OSError:
+        return -1
+"))
+      cpp ("rg_vfs_open(" (e 1) ")" (imp "<fcntl.h>") (imp "<unistd.h>") (imp "<sys/file.h>") (imp "<sys/stat.h>") (imp "<string>")
+(create_polyfill "
+long long rg_vfs_open(const std::string& p) {
+  int fd = ::open(p.c_str(), O_RDWR | O_CREAT, 0644);
+  return fd;
+}
+"))
+      php ("rg_vfs_open(" (e 1) ")"
+(create_polyfill "
+function rg_vfs_open($p) {
+  $f = @fopen($p, 'c+');
+  if ($f === false) { return -1; }
+  if (!isset($GLOBALS['rg_vfs_files'])) { $GLOBALS['rg_vfs_files'] = array(); }
+  $GLOBALS['rg_vfs_files'][] = $f;
+  return count($GLOBALS['rg_vfs_files']) - 1;
+}
+"))
+      java7 ("rg_vfs_open(" (e 1) ")" (imp "java.io.RandomAccessFile") (imp "java.util.ArrayList")
+(create_polyfill "
+static ArrayList<RandomAccessFile> rgVfsFiles = new ArrayList<RandomAccessFile>();
+static int rg_vfs_open(String p) {
+  try {
+    rgVfsFiles.add(new RandomAccessFile(p, \"rw\"));
+    return rgVfsFiles.size() - 1;
+  } catch (Exception e) {
+    return -1;
+  }
+}
+"))
+      rust ("rg_vfs_open(&(" (e 1) "))"
+(create_polyfill "
+thread_local! {
+    static RG_VFS_FILES: std::cell::RefCell<Vec<std::fs::File>> = std::cell::RefCell::new(Vec::new());
+}
+fn rg_vfs_open(p: &str) -> i64 {
+    match std::fs::OpenOptions::new().read(true).write(true).create(true).open(p) {
+        Ok(f) => RG_VFS_FILES.with(|v| {
+            let mut v = v.borrow_mut();
+            v.push(f);
+            (v.len() - 1) as i64
+        }),
+        Err(_) => -1,
+    }
+}
+"))
+    }
+  }
+
+  ; The size in bytes, -1 when it cannot be known.
+  vfs_size _:int (fd:int) {
+    templates {
+      es6 ("rg_vfs_size(" (e 1) ")"
+(create_polyfill "
+function rg_vfs_size(fd) {
+  try { return require('fs').fstatSync(fd).size; } catch (e) { return -1; }
+}
+"))
+      go ("rg_vfs_size(" (e 1) ")"
+(create_polyfill "
+func rg_vfs_size(fd int64) int64 {
+	st, err := rgVfsFiles[fd].Stat()
+	if err != nil {
+		return -1
+	}
+	return st.Size()
+}
+"))
+      python ("rg_vfs_size(" (e 1) ")"
+(create_polyfill "
+def rg_vfs_size(fd):
+    try:
+        return os.fstat(fd).st_size
+    except OSError:
+        return -1
+"))
+      cpp ("rg_vfs_size(" (e 1) ")"
+(create_polyfill "
+long long rg_vfs_size(long long fd) {
+  struct stat st;
+  if (fstat((int)fd, &st) != 0) { return -1; }
+  return (long long)st.st_size;
+}
+"))
+      php ("rg_vfs_size(" (e 1) ")"
+(create_polyfill "
+function rg_vfs_size($fd) {
+  $st = fstat($GLOBALS['rg_vfs_files'][$fd]);
+  if ($st === false) { return -1; }
+  return $st['size'];
+}
+"))
+      java7 ("rg_vfs_size(" (e 1) ")"
+(create_polyfill "
+static int rg_vfs_size(int fd) {
+  try { return (int)rgVfsFiles.get(fd).length(); } catch (Exception e) { return -1; }
+}
+"))
+      rust ("rg_vfs_size(" (e 1) ")"
+(create_polyfill "
+fn rg_vfs_size(fd: i64) -> i64 {
+    RG_VFS_FILES.with(|v| match v.borrow()[fd as usize].metadata() {
+        Ok(m) => m.len() as i64,
+        Err(_) => -1,
+    })
+}
+"))
+    }
+  }
+
+  ; `len` bytes from `off`, as text; "" when they cannot be read. Bytes that are
+  ; not UTF-8 become U+FFFD.
+  vfs_read _:string (fd:int off:int len:int) {
+    templates {
+      es6 ("rg_vfs_read(" (e 1) ", " (e 2) ", " (e 3) ")"
+(create_polyfill "
+function rg_vfs_read(fd, off, len) {
+  try {
+    const buf = Buffer.alloc(len);
+    let got = 0;
+    while (got < len) {
+      const n = require('fs').readSync(fd, buf, got, len - got, off + got);
+      if (n <= 0) { break; }
+      got += n;
+    }
+    return buf.toString('utf8', 0, got);
+  } catch (e) { return ''; }
+}
+"))
+      go ("rg_vfs_read(" (e 1) ", " (e 2) ", " (e 3) ")"
+(create_polyfill "
+func rg_vfs_read(fd int64, off int64, n int64) string {
+	buf := make([]byte, n)
+	got, _ := rgVfsFiles[fd].ReadAt(buf, off)
+	return string(buf[:got])
+}
+"))
+      python ("rg_vfs_read(" (e 1) ", " (e 2) ", " (e 3) ")"
+(create_polyfill "
+def rg_vfs_read(fd, off, n):
+    try:
+        parts = []
+        got = 0
+        while got < n:
+            b = os.pread(fd, n - got, off + got)
+            if len(b) == 0:
+                break
+            parts.append(b)
+            got += len(b)
+        return b''.join(parts).decode('utf-8', errors='replace')
+    except OSError:
+        return ''
+"))
+      cpp ("rg_vfs_read(" (e 1) ", " (e 2) ", " (e 3) ")"
+(create_polyfill "
+std::string rg_vfs_read(long long fd, long long off, long long n) {
+  std::string out((size_t)n, '\\0');
+  long long got = 0;
+  while (got < n) {
+    ssize_t r = pread((int)fd, &out[(size_t)got], (size_t)(n - got), (off_t)(off + got));
+    if (r <= 0) { break; }
+    got += r;
+  }
+  out.resize((size_t)got);
+  return out;
+}
+"))
+      php ("rg_vfs_read(" (e 1) ", " (e 2) ", " (e 3) ")"
+(create_polyfill "
+function rg_vfs_read($fd, $off, $n) {
+  $f = $GLOBALS['rg_vfs_files'][$fd];
+  if ($n <= 0 || fseek($f, $off) != 0) { return ''; }
+  $s = '';
+  while (strlen($s) < $n) {
+    $c = fread($f, $n - strlen($s));
+    if ($c === false || $c === '') { break; }
+    $s .= $c;
+  }
+  return $s;
+}
+"))
+      java7 ("rg_vfs_read(" (e 1) ", " (e 2) ", " (e 3) ")"
+(create_polyfill "
+static String rg_vfs_read(int fd, int off, int n) {
+  try {
+    RandomAccessFile f = rgVfsFiles.get(fd);
+    byte[] buf = new byte[n];
+    f.seek(off);
+    int got = 0;
+    while (got < n) {
+      int r = f.read(buf, got, n - got);
+      if (r <= 0) { break; }
+      got += r;
+    }
+    return new String(buf, 0, got, java.nio.charset.StandardCharsets.UTF_8);
+  } catch (Exception e) {
+    return \"\";
+  }
+}
+"))
+      rust ("rg_vfs_read(" (e 1) ", " (e 2) ", " (e 3) ")"
+(create_polyfill "
+fn rg_vfs_read(fd: i64, off: i64, n: i64) -> String {
+    // Seek and read rather than unix read_at, so that the WebAssembly build compiles too
+    use std::io::{Read, Seek, SeekFrom};
+    RG_VFS_FILES.with(|v| {
+        let v = v.borrow();
+        let mut f = &v[fd as usize];
+        let mut buf = vec![0u8; n as usize];
+        let mut got: usize = 0;
+        if f.seek(SeekFrom::Start(off as u64)).is_err() { return String::new(); }
+        while got < buf.len() {
+            match f.read(&mut buf[got..]) {
+                Ok(0) => break,
+                Ok(k) => got += k,
+                Err(_) => break,
+            }
+        }
+        buf.truncate(got);
+        String::from_utf8_lossy(&buf).into_owned()
+    })
+}
+"))
+    }
+  }
+
+  ; Writes the UTF-8 bytes of the text at `off`; false when it cannot.
+  vfs_write _:boolean (fd:int off:int data:string) {
+    templates {
+      es6 ("rg_vfs_write(" (e 1) ", " (e 2) ", " (e 3) ")"
+(create_polyfill "
+function rg_vfs_write(fd, off, s) {
+  try {
+    const buf = Buffer.from(s, 'utf8');
+    let put = 0;
+    while (put < buf.length) {
+      put += require('fs').writeSync(fd, buf, put, buf.length - put, off + put);
+    }
+    return true;
+  } catch (e) { return false; }
+}
+"))
+      go ("rg_vfs_write(" (e 1) ", " (e 2) ", " (e 3) ")"
+(create_polyfill "
+func rg_vfs_write(fd int64, off int64, s string) bool {
+	_, err := rgVfsFiles[fd].WriteAt([]byte(s), off)
+	return err == nil
+}
+"))
+      python ("rg_vfs_write(" (e 1) ", " (e 2) ", " (e 3) ")"
+(create_polyfill "
+def rg_vfs_write(fd, off, s):
+    try:
+        b = s.encode('utf-8')
+        put = 0
+        while put < len(b):
+            put += os.pwrite(fd, b[put:], off + put)
+        return True
+    except OSError:
+        return False
+"))
+      cpp ("rg_vfs_write(" (e 1) ", " (e 2) ", " (e 3) ")"
+(create_polyfill "
+bool rg_vfs_write(long long fd, long long off, const std::string& s) {
+  size_t put = 0;
+  while (put < s.size()) {
+    ssize_t w = pwrite((int)fd, s.data() + put, s.size() - put, (off_t)(off + (long long)put));
+    if (w <= 0) { return false; }
+    put += (size_t)w;
+  }
+  return true;
+}
+"))
+      php ("rg_vfs_write(" (e 1) ", " (e 2) ", " (e 3) ")"
+(create_polyfill "
+function rg_vfs_write($fd, $off, $s) {
+  $f = $GLOBALS['rg_vfs_files'][$fd];
+  if (fseek($f, $off) != 0) { return false; }
+  $put = 0;
+  while ($put < strlen($s)) {
+    $w = fwrite($f, substr($s, $put));
+    if ($w === false || $w === 0) { return false; }
+    $put += $w;
+  }
+  return fflush($f);
+}
+"))
+      java7 ("rg_vfs_write(" (e 1) ", " (e 2) ", " (e 3) ")"
+(create_polyfill "
+static boolean rg_vfs_write(int fd, int off, String s) {
+  try {
+    RandomAccessFile f = rgVfsFiles.get(fd);
+    f.seek(off);
+    f.write(s.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    return true;
+  } catch (Exception e) {
+    return false;
+  }
+}
+"))
+      rust ("rg_vfs_write(" (e 1) ", " (e 2) ", &(" (e 3) "))"
+(create_polyfill "
+fn rg_vfs_write(fd: i64, off: i64, s: &str) -> bool {
+    use std::io::{Seek, SeekFrom, Write};
+    RG_VFS_FILES.with(|v| {
+        let v = v.borrow();
+        let mut f = &v[fd as usize];
+        f.seek(SeekFrom::Start(off as u64)).is_ok() && f.write_all(s.as_bytes()).is_ok()
+    })
+}
+"))
+    }
+  }
+
+  ; Cuts the file to `len` bytes.
+  vfs_cut _:boolean (fd:int len:int) {
+    templates {
+      es6 ("rg_vfs_cut(" (e 1) ", " (e 2) ")"
+(create_polyfill "
+function rg_vfs_cut(fd, len) {
+  try { require('fs').ftruncateSync(fd, len); return true; } catch (e) { return false; }
+}
+"))
+      go ("(rgVfsFiles[" (e 1) "].Truncate(" (e 2) ") == nil)")
+      python ("rg_vfs_cut(" (e 1) ", " (e 2) ")"
+(create_polyfill "
+def rg_vfs_cut(fd, n):
+    try:
+        os.ftruncate(fd, n)
+        return True
+    except OSError:
+        return False
+"))
+      cpp ("(ftruncate((int)" (e 1) ", (off_t)" (e 2) ") == 0)")
+      php ("ftruncate($GLOBALS['rg_vfs_files'][" (e 1) "], " (e 2) ")")
+      java7 ("rg_vfs_cut(" (e 1) ", " (e 2) ")"
+(create_polyfill "
+static boolean rg_vfs_cut(int fd, int n) {
+  try { rgVfsFiles.get(fd).setLength(n); return true; } catch (Exception e) { return false; }
+}
+"))
+      rust ("rg_vfs_cut(" (e 1) ", " (e 2) ")"
+(create_polyfill "
+fn rg_vfs_cut(fd: i64, n: i64) -> bool {
+    RG_VFS_FILES.with(|v| v.borrow()[fd as usize].set_len(n as u64).is_ok())
+}
+"))
+    }
+  }
+
+  ; Makes sure that what was written is on the disk.
+  vfs_flush _:boolean (fd:int) {
+    templates {
+      es6 ("rg_vfs_flush(" (e 1) ")"
+(create_polyfill "
+function rg_vfs_flush(fd) {
+  try { require('fs').fsyncSync(fd); return true; } catch (e) { return false; }
+}
+"))
+      go ("(rgVfsFiles[" (e 1) "].Sync() == nil)")
+      python ("rg_vfs_flush(" (e 1) ")"
+(create_polyfill "
+def rg_vfs_flush(fd):
+    try:
+        os.fsync(fd)
+        return True
+    except OSError:
+        return False
+"))
+      cpp ("(fsync((int)" (e 1) ") == 0)")
+      php ("rg_vfs_flush(" (e 1) ")"
+(create_polyfill "
+function rg_vfs_flush($fd) {
+  $f = $GLOBALS['rg_vfs_files'][$fd];
+  if (!fflush($f)) { return false; }
+  if (function_exists('fsync')) { return fsync($f); }
+  return true;
+}
+"))
+      java7 ("rg_vfs_flush(" (e 1) ")"
+(create_polyfill "
+static boolean rg_vfs_flush(int fd) {
+  try { rgVfsFiles.get(fd).getFD().sync(); return true; } catch (Exception e) { return false; }
+}
+"))
+      rust ("rg_vfs_flush(" (e 1) ")"
+(create_polyfill "
+fn rg_vfs_flush(fd: i64) -> bool {
+    RG_VFS_FILES.with(|v| v.borrow()[fd as usize].sync_all().is_ok())
+}
+"))
+    }
+  }
+
+  ; mode 0 lets go of the lock, 1 takes it shared, 2 exclusive; waits for it.
+  vfs_lock _:boolean (fd:int mode:int) {
+    templates {
+      es6 ("true")
+      java7 ("true")
+      go ("rg_vfs_lock(" (e 1) ", " (e 2) ")" (imp "syscall")
+(create_polyfill "
+func rg_vfs_lock(fd int64, mode int64) bool {
+	how := syscall.LOCK_UN
+	if mode == 1 {
+		how = syscall.LOCK_SH
+	}
+	if mode == 2 {
+		how = syscall.LOCK_EX
+	}
+	for {
+		err := syscall.Flock(int(rgVfsFiles[fd].Fd()), how)
+		if err != syscall.EINTR {
+			return err == nil
+		}
+	}
+}
+"))
+      python ("rg_vfs_lock(" (e 1) ", " (e 2) ")" (imp "fcntl")
+(create_polyfill "
+def rg_vfs_lock(fd, mode):
+    how = fcntl.LOCK_UN
+    if mode == 1:
+        how = fcntl.LOCK_SH
+    if mode == 2:
+        how = fcntl.LOCK_EX
+    try:
+        fcntl.flock(fd, how)
+        return True
+    except OSError:
+        return False
+"))
+      cpp ("rg_vfs_lock(" (e 1) ", " (e 2) ")" (imp "<cerrno>")
+(create_polyfill "
+bool rg_vfs_lock(long long fd, long long mode) {
+  int how = LOCK_UN;
+  if (mode == 1) { how = LOCK_SH; }
+  if (mode == 2) { how = LOCK_EX; }
+  while (flock((int)fd, how) != 0) {
+    if (errno != EINTR) { return false; }
+  }
+  return true;
+}
+"))
+      php ("rg_vfs_lock(" (e 1) ", " (e 2) ")"
+(create_polyfill "
+function rg_vfs_lock($fd, $mode) {
+  $how = LOCK_UN;
+  if ($mode == 1) { $how = LOCK_SH; }
+  if ($mode == 2) { $how = LOCK_EX; }
+  return flock($GLOBALS['rg_vfs_files'][$fd], $how);
+}
+"))
+      rust ("rg_vfs_lock(" (e 1) ", " (e 2) ")"
+(create_polyfill "
+fn rg_vfs_lock(fd: i64, mode: i64) -> bool {
+    RG_VFS_FILES.with(|v| {
+        let v = v.borrow();
+        let f = &v[fd as usize];
+        let r = if mode == 1 { f.lock_shared() } else if mode == 2 { f.lock() } else { f.unlock() };
+        r.is_ok()
+    })
+}
+"))
+    }
+  }
+
+  vfs_close _:void (fd:int) {
+    templates {
+      es6 ("rg_vfs_close(" (e 1) ")"
+(create_polyfill "
+function rg_vfs_close(fd) {
+  try { require('fs').closeSync(fd); } catch (e) { }
+}
+"))
+      go ("rgVfsFiles[" (e 1) "].Close()")
+      python ("os.close(" (e 1) ")" (imp "os"))
+      cpp ("::close((int)" (e 1) ");")
+      php ("fclose($GLOBALS['rg_vfs_files'][" (e 1) "]);")
+      java7 ("rg_vfs_close(" (e 1) ");"
+(create_polyfill "
+static void rg_vfs_close(int fd) {
+  try { rgVfsFiles.get(fd).close(); } catch (Exception e) { }
+}
+"))
+      rust ("rg_vfs_close(" (e 1) ");"
+(create_polyfill "
+fn rg_vfs_close(fd: i64) {
+    let _ = fd;
+}
+"))
+    }
+  }
+}
+
+; An open database file. Every call answers false (or -1, or "") when the
+; operating system refuses.
+class Vfs {
+  def fd:int -1
+  ; 0 no lock, 1 shared, 2 exclusive
+  def held:int 0
+
+  ; Opens the file, making it when it does not exist.
+  fn open:boolean (path:string) {
+    fd = (vfs_open path)
+    return (fd >= 0)
+  }
+  fn size:int () {
+    if (fd < 0) { return -1 }
+    return (vfs_size fd)
+  }
+  ; The bytes from `off` to the end, as text.
+  fn readFrom:string (off:int) {
+    def n:int (this.size())
+    if (n <= off) { return "" }
+    return (vfs_read fd off (n - off))
+  }
+  fn readAt:string (off:int len:int) {
+    if ((fd < 0) || (len <= 0)) { return "" }
+    return (vfs_read fd off len)
+  }
+  ; Writes the text at the end that the caller knows the file has.
+  fn writeAt:boolean (off:int data:string) {
+    if (fd < 0) { return false }
+    return (vfs_write fd off data)
+  }
+  fn cut:boolean (len:int) {
+    if (fd < 0) { return false }
+    return (vfs_cut fd len)
+  }
+  fn flush:boolean () {
+    if (fd < 0) { return false }
+    return (vfs_flush fd)
+  }
+  ; Takes the lock: exclusive to change the file, shared to read it. Waits.
+  fn lock:boolean (exclusive:boolean) {
+    if (fd < 0) { return false }
+    def mode:int 1
+    if exclusive { mode = 2 }
+    if (held == mode) { return true }
+    if (held != 0) { this.unlock() }
+    def ok:boolean (vfs_lock fd mode)
+    if ok { held = mode }
+    return ok
+  }
+  fn unlock:void () {
+    if ((fd < 0) || (held == 0)) { return }
+    if (vfs_lock fd 0) { held = 0 }
+    held = 0
+  }
+  fn close:void () {
+    if (fd < 0) { return }
+    this.unlock()
+    vfs_close fd
+    fd = -1
+  }
+}

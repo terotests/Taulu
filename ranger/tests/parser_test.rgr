@@ -107,6 +107,7 @@ class ParserTest {
   }
 
   sfn all:void (t:Check) {
+    ParserTest.round4(t)
     ParserTest.precedence(t)
     ParserTest.expressions(t)
     ParserTest.statements(t)
@@ -295,5 +296,16 @@ class ParserTest {
     ParserTest.bad(t "UPDATE without SET" "UPDATE t WHERE a = 1;")
     ParserTest.bad(t "tokens after a statement" "COMMIT now;")
     ParserTest.bad(t "an unfinished text" "SELECT 'a;")
+  }
+
+  sfn round4:void (t:Check) {
+    def st:Stmt (ParserTest.parse("  CREATE TABLE T (a INT, -- note\n b TEXT) ; SELECT 1"))
+    t.equal("a statement keeps its text as written, without the ;" st.text "CREATE TABLE T (a INT, -- note\n b TEXT)")
+    def v:Stmt (ParserTest.parse("CREATE VIEW v AS SELECT 'ä;' x"))
+    t.equal("the text of a statement ends at its last token" v.text "CREATE VIEW v AS SELECT 'ä;' x")
+    def q:Query (ParserTest.query("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r LIMIT 3 OFFSET 2) SELECT n FROM r"))
+    def w:WithItem (itemAt q.withs 0)
+    def wq:Query (unwrap w.query)
+    t.equal("LIMIT and OFFSET in a recursive query belong to the whole of it" ((to_string wq.limit) + "," + (to_string wq.offset) + "," + (to_string (array_length wq.selects))) "3,2,2")
   }
 }

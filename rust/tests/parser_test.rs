@@ -271,3 +271,15 @@ fn script(sql: &str) -> Vec<bool> {
 
 case!(empty_statements_are_ignored, script(";; BEGIN ;; -- x\n; COMMIT;;"), vec![true, true]);
 case!(after_an_error_the_next_statement_is_read, script("SELECT FROM 1 2 ; BEGIN; x ';' y; BEGIN;"), vec![false, true, false, true]);
+
+#[test]
+fn the_text_of_a_statement_is_as_written() {
+    let mut parser = Parser::new(" ; create  TABLE t (s TEXT DEFAULT 'ä;b') -- x\n ; DROP TABLE t");
+    let mut texts = Vec::new();
+    while let Some(statement) = parser.next_statement() {
+        assert!(statement.is_ok());
+        texts.push(parser.statement_text().to_string());
+    }
+    let want = ["create  TABLE t (s TEXT DEFAULT 'ä;b')", "DROP TABLE t"];
+    assert!(texts == want, "\nthe_text_of_a_statement_is_as_written\n  expected: {:?}\n  came:     {:?}", want, texts);
+}

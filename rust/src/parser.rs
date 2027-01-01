@@ -1,22 +1,36 @@
 //! Tokens to `ast`; finds the `syntax` errors.
 
 use crate::ast::*;
-use crate::lexer::{tokenize, Token};
+use crate::lexer::{located, Token};
 use crate::value::{Error, Value};
 use std::rc::Rc;
 
 type Parsed<T> = Result<T, Error>;
 
 pub struct Parser {
+    script: String,
     tokens: Vec<Token>,
+    /// Where each token is in the script.
+    spans: Vec<(usize, usize)>,
     at: usize,
     /// The index of the `;` that ends the current statement, or of the end.
     end: usize,
+    /// The index of the first token of the current statement.
+    start: usize,
 }
 
 impl Parser {
     pub fn new(script: &str) -> Parser {
-        Parser { tokens: tokenize(script), at: 0, end: 0 }
+        let (tokens, spans) = located(script);
+        Parser { script: script.to_string(), tokens, spans, at: 0, end: 0, start: 0 }
+    }
+
+    /// The text of the last statement, from its first token to its last.
+    pub fn statement_text(&self) -> &str {
+        match (self.spans.get(self.start), self.spans.get(self.end.wrapping_sub(1))) {
+            (Some(first), Some(last)) if self.start < self.end => &self.script[first.0..last.1],
+            _ => "",
+        }
     }
 
     /// The next statement that is not empty; None at the end of the script.
@@ -29,6 +43,7 @@ impl Parser {
             }
             let length = rest.iter().position(|t| *t == Token::Sym(";")).unwrap_or(rest.len());
             self.end = self.at + length;
+            self.start = self.at;
             if length > 0 {
                 break;
             }

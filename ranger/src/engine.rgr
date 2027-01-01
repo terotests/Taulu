@@ -1,4 +1,6 @@
 ; Runs the statements of a script, with transactions, and prints the results.
+; With a database file: locking, reading what other processes committed, and
+; committing to the journal.
 Import "value.rgr"
 Import "ast.rgr"
 Import "parser.rgr"
@@ -7,11 +9,19 @@ Import "plan.rgr"
 Import "binder.rgr"
 Import "eval.rgr"
 Import "exec.rgr"
+Import "vfs.rgr"
+Import "journal.rgr"
 
 class Engine {
   def cat:Catalog
   ; the error of the statement that is running
   def error:string ""
+  ; the database file, and the byte where it ends as this process last read it
+  def file@(optional):Vfs
+  def end:int 0
+  ; the ops of the statement that is running and of the open transaction
+  def stmtOps:[string]
+  def txOps:[string]
 
   Constructor () {
     cat = (new Catalog)
@@ -20,22 +30,193 @@ class Engine {
   ; The printed results, joined by newlines, for a whole script.
   sfn run:string (script:string) {
     def en:Engine (new Engine)
+    return en.script(script)
+  }
+
+  ; The same against a database file; `error: storage` alone when it is not one.
+  sfn runFile:string (script:string path:string) {
+    def en:Engine (new Engine)
+    if (false == en.attach(path)) { return "error: storage" }
+    return en.script(script)
+  }
+
+  fn script:string (script:string) {
     def ps:Parser (new Parser(script))
     def out:[string]
     def st:Stmt (ps.nextStmt())
     while (st.kind != SK.End) {
-      push out (en.statement(st))
+      push out (this.statement(st))
       def following:Stmt (ps.nextStmt())
       st = following
     }
+    this.detach()
     return (join out "\n")
   }
 
+  ; ---- the database file ----
+
+  ; Opens the file, making it a database when it is new or empty. False when it
+  ; cannot be opened or is not a database.
+  fn attach:boolean (path:string) {
+    def f:Vfs (new Vfs)
+    if (false == f.open(path)) { return false }
+    if (false == f.lock(true)) {
+      f.close()
+      return false
+    }
+    def head:string (Journal.header())
+    def size:int (f.size())
+    def ok:boolean (size >= 0)
+    if (size == 0) {
+      ok = (f.writeAt(0 head) && f.flush())
+    } {
+      if ok { ok = (f.readAt(0 (Journal.bytes(head))) == head) }
+    }
+    if (false == ok) {
+      f.close()
+      return false
+    }
+    f.unlock()
+    file = f
+    end = (Journal.bytes(head))
+    return true
+  }
+
+  ; A transaction still open leaves nothing in the file.
+  fn detach:void () {
+    if (null? file) { return }
+    def f:Vfs (unwrap file)
+    f.close()
+  }
+
+  ; Takes the lock and applies what other processes committed since this one
+  ; last read the file.
+  fn lockAndRead:boolean (exclusive:boolean) {
+    def f:Vfs (unwrap file)
+    if (false == f.lock(exclusive)) { return false }
+    def size:int (f.size())
+    if (size < 0) { return false }
+    if (size <= end) { return true }
+    def text:string (f.readAt(end (size - end)))
+    if (text == "") { return false }
+    def jr:JournalRead (Journal.read(text end))
+    for jr.records rec:JournalRecord i {
+      this.replay(rec)
+    }
+    end = jr.end
+    return true
+  }
+
+  fn replay:void (rec:JournalRecord) {
+    def n:int (array_length rec.ops)
+    def i:int 0
+    while (i < n) {
+      i = (Journal.apply((unwrap cat) rec i))
+      if (i < n) {
+        def op:JournalOp (itemAt rec.ops i)
+        def ps:Parser (new Parser(op.text))
+        def st:Stmt (ps.nextStmt())
+        error = ""
+        def ignored:string (this.execute(st))
+        if (ignored != "ok") { error = "" }
+        i = (i + 1)
+      }
+    }
+    error = ""
+    clear stmtOps
+  }
+
+  ; Appends the ops as a record; false when the file refuses.
+  fn commitOps:boolean (ops:[string]) {
+    if ((array_length ops) == 0) { return true }
+    def f:Vfs (unwrap file)
+    def at:int (Journal.append(f end (join ops "")))
+    if (at < 0) { return false }
+    end = at
+    return true
+  }
+
+  fn release:void () {
+    def f:Vfs (unwrap file)
+    f.unlock()
+  }
+
+  ; ---- statements ----
+
   fn statement:string (st:Stmt) {
     error = ""
-    def text:string (this.execute(st))
+    def text:string ""
+    if (null? file) {
+      text = (this.execute(st))
+    } {
+      text = (this.stored(st))
+    }
     if (error != "") { return ("error: " + error) }
     return text
+  }
+
+  ; A statement with the database file: outside a transaction it takes the lock
+  ; for its own run, and a change is committed at once.
+  fn stored:string (st:Stmt) {
+    clear stmtOps
+    if (st.kind == SK.Bad) { return this.execute(st) }
+    def own:boolean (false == cat.inTransaction)
+    def tx:boolean (((st.kind == SK.Begin) || (st.kind == SK.Commit)) || (st.kind == SK.Rollback))
+    if own {
+      if (false == this.lockAndRead((st.kind != SK.Select))) {
+        this.release()
+        error = "storage"
+        return ""
+      }
+    }
+    if tx { return this.storedTransaction(st own) }
+    if (own && (st.kind != SK.Select)) { cat.begin() }
+    def text:string (this.execute(st))
+    if (false == own) {
+      if (error == "") {
+        for stmtOps o:string i {
+          push txOps o
+        }
+      }
+      return text
+    }
+    if (st.kind != SK.Select) {
+      if ((error == "") && (false == this.commitOps(stmtOps))) { error = "storage" }
+      if (error == "") { cat.commit() } { cat.rollback() }
+    }
+    this.release()
+    return text
+  }
+
+  fn storedTransaction:string (st:Stmt own:boolean) {
+    if ((st.kind == SK.Commit) && (false == own)) {
+      if (false == this.commitOps(txOps)) {
+        cat.rollback()
+        clear txOps
+        this.release()
+        error = "storage"
+        return ""
+      }
+    }
+    def text:string (this.transaction(st))
+    if (error != "") {
+      if own { this.release() }
+      return text
+    }
+    clear txOps
+    if (st.kind != SK.Begin) { this.release() }
+    return text
+  }
+
+  ; What the statement changed, as ops for the journal.
+  fn logQuery:void (st:Stmt) {
+    if (!null? file) { push stmtOps (Journal.query(st.text)) }
+  }
+  fn logRows:void (sign:string t:Table rows:[Row]) {
+    if (null? file) { return }
+    for rows r:Row i {
+      push stmtOps (Journal.row(sign t.name r.v))
+    }
   }
 
   fn execute:string (st:Stmt) {
@@ -53,13 +234,19 @@ class Engine {
       case SK.CreateTable {
         def t:Table (b.createTable(st))
         error = b.error
-        if (error == "") { c.addTable(t) }
+        if (error == "") {
+          c.addTable(t)
+          this.logQuery(st)
+        }
         return "ok"
       }
       case SK.CreateView {
         def v:View (b.createView(st))
         error = b.error
-        if (error == "") { c.addView(v) }
+        if (error == "") {
+          c.addView(v)
+          this.logQuery(st)
+        }
         return "ok"
       }
       case SK.DropTable { return this.drop(st b) }
@@ -71,7 +258,10 @@ class Engine {
   fn drop:string (st:Stmt b:Binder) {
     b.drop(st)
     error = b.error
-    if (error == "") { cat.drop(st.name) }
+    if (error == "") {
+      cat.drop(st.name)
+      this.logQuery(st)
+    }
     return "ok"
   }
 
@@ -141,7 +331,11 @@ class Engine {
     }
     error = rn.error
     if (error != "") { return "" }
-    if (false == cat.insert(t fresh)) { error = "constraint" }
+    if (false == cat.insert(t fresh)) {
+      error = "constraint"
+      return ""
+    }
+    this.logRows("+" t fresh)
     return ("inserted " + (to_string (array_length fresh)))
   }
 
@@ -170,7 +364,10 @@ class Engine {
     def count:string (to_string (array_length rows))
     if (st.kind == SK.Delete) {
       error = rn.error
-      if (error == "") { cat.remove(t rows) }
+      if (error == "") {
+        cat.remove(t rows)
+        this.logRows("-" t rows)
+      }
       return ("deleted " + count)
     }
     def fresh:[Row]
@@ -187,7 +384,20 @@ class Engine {
     }
     error = rn.error
     if (error != "") { return "" }
-    if (false == cat.update(t rows fresh)) { error = "constraint" }
+    def before:[Row]
+    if (!null? file) {
+      for rows old:Row k2 {
+        def copy:Row (new Row)
+        copy.v = old.v
+        push before copy
+      }
+    }
+    if (false == cat.update(t rows fresh)) {
+      error = "constraint"
+      return ""
+    }
+    this.logRows("-" t before)
+    this.logRows("+" t fresh)
     return ("updated " + count)
   }
 }

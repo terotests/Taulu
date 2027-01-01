@@ -1,0 +1,40 @@
+Import "../src/vfs.rgr"
+
+class VfsTest {
+  ; A file of the temporary folder, opened and emptied.
+  sfn fresh:Vfs (name:string) {
+    def f:Vfs (new Vfs)
+    if (false == f.open(("bin/" + name))) { print ("cannot open bin/" + name) }
+    if (false == f.cut(0)) { print ("cannot empty bin/" + name) }
+    return f
+  }
+
+  sfn all:void (t:Check) {
+    def f:Vfs (VfsTest.fresh("vfs-test.taulu"))
+    t.yes("a file opens, made when it is missing" (f.fd >= 0))
+    t.int("an emptied file has no bytes" f.size() 0)
+    t.yes("text is written at an offset" f.writeAt(0 "taulu 1\n"))
+    t.int("the size counts bytes" f.size() 8)
+    t.yes("writing at the end appends" f.writeAt(8 "ä😀\n"))
+    t.int("UTF-8 takes as many bytes as it has" f.size() 15)
+    t.equal("reading from an offset gives the text after it" f.readFrom(8) "ä😀\n")
+    t.equal("reading a length gives those bytes" f.readAt(0 5) "taulu")
+    t.equal("reading past the end gives nothing" f.readFrom(15) "")
+    t.yes("the file is cut at a length" f.cut(8))
+    t.equal("what was after the cut is gone" f.readFrom(0) "taulu 1\n")
+    t.yes("what was written goes to the disk" f.flush())
+    t.yes("the exclusive lock is taken" f.lock(true))
+    t.int("the lock that is held is known" f.held 2)
+    t.yes("the shared lock is taken after it" f.lock(false))
+    t.int("taking the other lock lets go of the first" f.held 1)
+    f.unlock()
+    t.int("letting go leaves no lock" f.held 0)
+    f.close()
+    def g:Vfs (new Vfs)
+    t.yes("a file is the same when opened again" (g.open("bin/vfs-test.taulu") && (g.readFrom(0) == "taulu 1\n")))
+    g.close()
+    t.int("a closed file has no size" g.size() -1)
+    def h:Vfs (new Vfs)
+    t.no("a file in a folder that does not exist does not open" h.open("bin/no-such-folder/x.taulu"))
+  }
+}

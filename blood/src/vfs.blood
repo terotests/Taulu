@@ -1,0 +1,95 @@
+/// The database file as the operating system gives it: open or create, read from an offset,
+/// append, cut at a length, flush to disk, and the advisory whole-file lock. Nothing else in
+/// the program touches files; every failure here is `storage`.
+namespace taulu
+
+/// An open database file. The descriptor is lent to each call and stays open until `close`.
+pub struct DbFile { raw: i32 }
+
+@derive(Copy, Eq, Show)
+pub enum LockKind { Shared, Exclusive }
+
+priv fn storage() -> SqlError { SqlError { kind: .Storage } }
+
+/// The result of a call on the descriptor, which goes back to the file either way.
+priv fn give_back<T>(move fd: std.os.Fd, move r: Result<T, std.sys.IoError>) -> T fails { SqlError } {
+    let _ = std.os.into_raw(move fd)
+    match move r {
+        .Ok(x) => x
+        .Err(_) => fail storage()
+    }
+}
+
+/// Opens the file at `path` to read and write it, creating it empty when it does not exist.
+pub fn DbFile.open(path: str) -> DbFile needs { std.sys.Fs } fails { SqlError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate) catch { std.sys.IoError { .. } => fail storage() }
+    DbFile { raw: std.os.into_raw(move fd) }
+}
+
+pub fn DbFile.close(f: DbFile) needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(std.os.from_raw(f.raw))
+}
+
+/// The length of the file in bytes.
+pub fn DbFile.size(f: DbFile) -> u64 needs { std.sys.Fs } fails { SqlError } {
+    let fd = std.os.from_raw(f.raw)
+    let r = try std.sys.Fs.size(fd)
+    give_back(move fd, move r)?
+}
+
+/// The bytes of the file from `at` to its end.
+pub fn DbFile.read_from(f: DbFile, at: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { SqlError } {
+    let end = f.size()?
+    let out = std.bytes.Bytes.new()
+    if end <= at { return out }
+    let fd = std.os.from_raw(f.raw)
+    let r = try std.sys.Fs.read_at(fd, at, end - at, mut out)
+    let got = give_back(move fd, move r)?
+    if got != end - at { fail storage() }
+    out
+}
+
+/// Writes `bytes` at `at`, the end of what the file holds.
+pub fn DbFile.append(f: DbFile, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { SqlError } {
+    let fd = std.os.from_raw(f.raw)
+    let r = try std.sys.Fs.write_at(fd, at, bytes)
+    let _ = give_back(move fd, move r)?
+}
+
+/// Cuts the file to `len` bytes.
+pub fn DbFile.cut(f: DbFile, len: u64) needs { std.sys.Fs } fails { SqlError } {
+    let fd = std.os.from_raw(f.raw)
+    let r = try std.sys.Fs.truncate(fd, len)
+    give_back(move fd, move r)?
+}
+
+/// Makes sure that what was written is on the disk.
+pub fn DbFile.flush(f: DbFile) needs { std.sys.Fs } fails { SqlError } {
+    let fd = std.os.from_raw(f.raw)
+    let r = try std.sys.Fs.sync(fd, .Stable)
+    give_back(move fd, move r)?
+}
+
+/// Takes the lock of the whole file, waiting while another process holds it.
+pub fn DbFile.lock(f: DbFile, kind: LockKind) needs { std.sys.Fs } fails { SqlError } {
+    let how: std.os.FlockMode = if kind == .Shared { .Shared } else { .Exclusive }
+    let fd = std.os.from_raw(f.raw)
+    let r = try std.sys.Fs.lock(fd, how)
+    give_back(move fd, move r)?
+}
+
+/// Lets go of the lock.
+pub fn DbFile.unlock(f: DbFile) needs { std.sys.Fs } fails { SqlError } {
+    let fd = std.os.from_raw(f.raw)
+    let r = try std.sys.Fs.lock(fd, .Unlock)
+    give_back(move fd, move r)?
+}
+
+/// Takes the lock only if no other process holds it in a way that keeps it out; says whether it did.
+pub fn DbFile.try_lock(f: DbFile, kind: LockKind) -> bool needs { std.sys.Fs } {
+    let how: std.os.FlockMode = if kind == .Shared { .SharedNonBlocking } else { .ExclusiveNonBlocking }
+    let fd = std.os.from_raw(f.raw)
+    let got = (try std.sys.Fs.lock(fd, how)).is_ok()
+    let _ = std.os.into_raw(move fd)
+    got
+}

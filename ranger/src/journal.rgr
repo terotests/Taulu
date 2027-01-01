@@ -1,0 +1,481 @@
+; The database file: the line `taulu 1`, then one record per committed
+; transaction. Encoding a transaction's changes as a record, reading the records
+; after an offset (a torn last one left out) and applying a record to the
+; catalog.
+;
+;   record:  R <length> <check>\n<payload>      payload: ops, each ending with \n
+;   Q <text>                 CREATE or DROP of a table or view, as written
+;   + <table> <value> ...    a row added
+;   - <table> <value> ...    a row removed
+;   value: N | I<decimal> | T<bytes>:<text>
+Import "value.rgr"
+Import "catalog.rgr"
+Import "vfs.rgr"
+
+; kind: 0 Q (text), 1 + (a row added), 2 - (a row removed)
+class JournalOp {
+  def kind:int 0
+  def text:string ""
+  def table:string ""
+  def vals:[Value]
+}
+
+class JournalRecord {
+  def ops:[JournalOp]
+  ; the payload is not ops
+  def bad:boolean false
+}
+
+; The whole records found after an offset, and the offset after the last one.
+class JournalRead {
+  def records:[JournalRecord]
+  def end:int 0
+  ; false: the bytes after the offset are not what a record starts with
+  def torn:boolean false
+}
+
+; Where reading a text has got to: a unit of the string, and the bytes so far.
+class JournalPos {
+  def at:int 0
+  def bad:boolean false
+  def sum:int 0
+}
+
+class Journal {
+  sfn header:string () {
+    return "taulu 1\n"
+  }
+
+  ; ---- bytes ----
+
+  ; How many UTF-8 bytes the unit `c` of a string is.
+  sfn width:int (c:int unit:int) {
+    if (unit == 4) { return 1 }
+    if (c < 128) { return 1 }
+    if (c < 2048) { return 2 }
+    if (unit == 2) {
+      if ((c >= 55296) && (c <= 57343)) { return 2 }
+      return 3
+    }
+    if (c < 65536) { return 3 }
+    return 4
+  }
+
+  ; The UTF-8 length of a text.
+  sfn bytes:int (s:string) {
+    def unit:int (Text.unit())
+    def n:int (strlen s)
+    if (unit == 4) { return n }
+    def total:int 0
+    def i:int 0
+    while (i < n) {
+      total = (total + Journal.width((charAt s i) unit))
+      i = (i + 1)
+    }
+    return total
+  }
+
+  ; The unit `bytes` UTF-8 bytes after unit `from`, or -1 when the text ends
+  ; first or a character is cut.
+  sfn skip:int (s:string from:int bytes:int) {
+    def unit:int (Text.unit())
+    def n:int (strlen s)
+    if (unit == 4) {
+      if ((from + bytes) > n) { return -1 }
+      return (from + bytes)
+    }
+    def left:int bytes
+    def i:int from
+    while (left > 0) {
+      if (i >= n) { return -1 }
+      left = (left - Journal.width((charAt s i) unit))
+      i = (i + 1)
+    }
+    if (left < 0) { return -1 }
+    return i
+  }
+
+  sfn addByte:int (check:int b:int) {
+    return (((check * 31) + b) % 65521)
+  }
+
+  ; The checksum of the UTF-8 bytes of a text.
+  sfn check:int (s:string) {
+    def pos:JournalPos (new JournalPos)
+    if ((Journal.measure(s 0 (Journal.bytes(s)) pos)) < 0) { return 0 }
+    return pos.sum
+  }
+
+  ; The unit `bytes` UTF-8 bytes after unit `from`, with their checksum in
+  ; pos.sum; -1 when the text ends first or a character is cut.
+  sfn measure:int (s:string from:int bytes:int pos:JournalPos) {
+    def unit:int (Text.unit())
+    def n:int (strlen s)
+    def sum:int 0
+    if (unit == 4) {
+      if ((from + bytes) > n) { return -1 }
+      def i:int from
+      while (i < (from + bytes)) {
+        sum = (Journal.addByte(sum (charAt s i)))
+        i = (i + 1)
+      }
+      pos.sum = sum
+      return i
+    }
+    def cur:TextCursor (new TextCursor(s))
+    cur.pos = from
+    def left:int bytes
+    while (left > 0) {
+      if (false == cur.more()) { return -1 }
+      def cp:int (cur.next())
+      if (cp < 128) {
+        sum = (Journal.addByte(sum cp))
+        left = (left - 1)
+      } {
+        if (cp < 2048) {
+          sum = (Journal.addByte(sum (192 + (idiv cp 64))))
+          left = (left - 2)
+        } {
+          if (cp < 65536) {
+            sum = (Journal.addByte(sum (224 + (idiv cp 4096))))
+            left = (left - 3)
+          } {
+            sum = (Journal.addByte(sum (240 + (idiv cp 262144))))
+            sum = (Journal.addByte(sum (128 + ((idiv cp 4096) % 64))))
+            left = (left - 4)
+          }
+          sum = (Journal.addByte(sum (128 + ((idiv cp 64) % 64))))
+        }
+        sum = (Journal.addByte(sum (128 + (cp % 64))))
+      }
+    }
+    if (left < 0) { return -1 }
+    pos.sum = sum
+    return cur.pos
+  }
+
+  ; ---- encoding ----
+
+  sfn value:string (v:Value) {
+    if (v.kind == 1) { return ("I" + (to_string v.i)) }
+    if (v.kind == 2) { return ("T" + (to_string Journal.bytes(v.s)) + ":" + v.s) }
+    return "N"
+  }
+
+  ; The op of a CREATE or DROP statement.
+  sfn query:string (text:string) {
+    return ("Q " + Journal.value(Val.text(text)) + "\n")
+  }
+
+  ; The op of a row: sign "+" added, "-" removed.
+  sfn row:string (sign:string table:string vals:[Value]) {
+    def parts:[string]
+    push parts sign
+    push parts table
+    for vals v:Value i {
+      push parts (Journal.value(v))
+    }
+    return ((join parts " ") + "\n")
+  }
+
+  ; A record of the ops of a transaction.
+  sfn record:string (payload:string) {
+    def head:string ("R " + (to_string Journal.bytes(payload)) + " " + (to_string Journal.check(payload)) + "\n")
+    return (head + payload)
+  }
+
+  ; ---- reading ----
+
+  ; The records in `text`, the file from byte `offset` on. Reading stops at a
+  ; torn record: the file ends inside it, or its length or checksum is wrong.
+  sfn read:JournalRead (text:string offset:int) {
+    def out:JournalRead (new JournalRead)
+    out.end = offset
+    def n:int (strlen text)
+    def at:int 0
+    while (at < n) {
+      def pos:JournalPos (new JournalPos)
+      pos.at = at
+      if ((Journal.code(text at) != 82) || (Journal.code(text (at + 1)) != 32)) {
+        out.torn = true
+        return out
+      }
+      pos.at = (at + 2)
+      def len:int (Journal.number(text pos 32))
+      def sum:int (Journal.number(text pos 10))
+      if pos.bad {
+        out.torn = true
+        return out
+      }
+      def start:int pos.at
+      def stop:int (Journal.measure(text start len pos))
+      if ((stop < 0) || (pos.sum != sum)) {
+        out.torn = true
+        return out
+      }
+      def rec:JournalRecord (Journal.ops(text start stop))
+      if rec.bad {
+        out.torn = true
+        return out
+      }
+      push out.records rec
+      out.end = (out.end + ((start - at) + len))
+      at = stop
+    }
+    return out
+  }
+
+  sfn code:int (s:string i:int) {
+    if (i >= (strlen s)) { return -1 }
+    return (charAt s i)
+  }
+
+  ; A decimal number, with `-` when negative, ending with the character `stop`,
+  ; which is passed.
+  sfn number:int (s:string pos:JournalPos stop:int) {
+    def sign:int 1
+    if (Journal.code(s pos.at) == 45) {
+      sign = -1
+      pos.at = (pos.at + 1)
+    }
+    def v:int 0
+    def digits:int 0
+    def c:int (Journal.code(s pos.at))
+    while ((c >= 48) && (c <= 57)) {
+      v = ((v * 10) + (c - 48))
+      digits = (digits + 1)
+      pos.at = (pos.at + 1)
+      c = (Journal.code(s pos.at))
+    }
+    if ((digits == 0) || (c != stop)) {
+      pos.bad = true
+      return 0
+    }
+    pos.at = (pos.at + 1)
+    return (sign * v)
+  }
+
+  ; The ops of a payload, units a up to b of s; none when it is not ops.
+  sfn ops:JournalRecord (s:string a:int b:int) {
+    def rec:JournalRecord (new JournalRecord)
+    def none:JournalRecord (new JournalRecord)
+    none.bad = true
+    def pos:JournalPos (new JournalPos)
+    pos.at = a
+    while (pos.at < b) {
+      def op:JournalOp (new JournalOp)
+      def c:int (Journal.code(s pos.at))
+      if (Journal.code(s (pos.at + 1)) != 32) { return none }
+      pos.at = (pos.at + 2)
+      if (c == 81) {
+        def q:Value (Journal.parseValue(s pos b))
+        if (pos.bad || (q.kind != 2)) { return none }
+        op.text = q.s
+      } {
+        if ((c != 43) && (c != 45)) { return none }
+        op.kind = 1
+        if (c == 45) { op.kind = 2 }
+        def start:int pos.at
+        while ((pos.at < b) && ((Journal.code(s pos.at) != 32) && (Journal.code(s pos.at) != 10))) {
+          pos.at = (pos.at + 1)
+        }
+        op.table = (substring s start pos.at)
+        while ((pos.at < b) && (Journal.code(s pos.at) == 32)) {
+          pos.at = (pos.at + 1)
+          push op.vals (Journal.parseValue(s pos b))
+          if pos.bad { return none }
+        }
+      }
+      if (Journal.code(s pos.at) != 10) { return none }
+      pos.at = (pos.at + 1)
+      push rec.ops op
+    }
+    return rec
+  }
+
+  sfn parseValue:Value (s:string pos:JournalPos b:int) {
+    def c:int (Journal.code(s pos.at))
+    pos.at = (pos.at + 1)
+    if (c == 78) { return Val.nul() }
+    if (c == 73) {
+      def back:int pos.at
+      def sign:int 1
+      if (Journal.code(s pos.at) == 45) {
+        sign = -1
+        pos.at = (pos.at + 1)
+      }
+      def v:int 0
+      def digits:int 0
+      def d:int (Journal.code(s pos.at))
+      while ((d >= 48) && ((d <= 57) && (pos.at < b))) {
+        v = ((v * 10) + (d - 48))
+        digits = (digits + 1)
+        pos.at = (pos.at + 1)
+        d = (Journal.code(s pos.at))
+      }
+      if (digits == 0) {
+        pos.at = back
+        pos.bad = true
+      }
+      return Val.int((sign * v))
+    }
+    if (c == 84) {
+      def len:int (Journal.number(s pos 58))
+      if pos.bad { return Val.nul() }
+      def start:int pos.at
+      def stop:int (Journal.skip(s start len))
+      if ((stop < 0) || (stop > b)) {
+        pos.bad = true
+        return Val.nul()
+      }
+      pos.at = stop
+      return Val.text((substring s start stop))
+    }
+    pos.bad = true
+    return Val.nul()
+  }
+
+  ; ---- applying ----
+
+  ; Applies the row ops of a record from op `from` on, up to the next Q op,
+  ; whose place it returns (the number of ops when there is none). Ops of one
+  ; table next to each other are applied together in one pass over it.
+  sfn apply:int (cat:Catalog rec:JournalRecord from:int) {
+    def n:int (array_length rec.ops)
+    def i:int from
+    while (i < n) {
+      def op:JournalOp (itemAt rec.ops i)
+      if (op.kind == 0) { return i }
+      def k:int (i + 1)
+      def more:boolean true
+      while ((k < n) && more) {
+        def next:JournalOp (itemAt rec.ops k)
+        if ((next.kind == 0) || (next.table != op.table)) {
+          more = false
+        } {
+          k = (k + 1)
+        }
+      }
+      def e:Entry (cat.find(op.table))
+      if (!null? e.table) {
+        def t:Table (unwrap e.table)
+        Journal.applyRows(cat t rec i k)
+      }
+      i = k
+    }
+    return n
+  }
+
+  ; Ops a up to b, all of table t. A removed row is one of those added before it
+  ; in the same ops, else found by a UNIQUE column, else in the one pass over
+  ; the table that comes before the added rows go in.
+  sfn applyRows:void (cat:Catalog t:Table rec:JournalRecord a:int b:int) {
+    def added:[Row]
+    def addedAt:[string:RowList]
+    def wanted:[string:int]
+    def pending:int 0
+    def i:int a
+    while (i < b) {
+      def op:JournalOp (itemAt rec.ops i)
+      def key:string (Val.rowKey(op.vals))
+      if (op.kind == 1) {
+        def r:Row (new Row)
+        r.v = op.vals
+        push added r
+        if (false == (has addedAt key)) { set addedAt key (new RowList) }
+        def same:RowList (unwrap (get addedAt key))
+        push same.rows r
+      } {
+        if (false == Journal.takeAdded(addedAt key)) {
+          def hit@(optional):Row (Journal.byKey(t op.vals key))
+          if (!null? hit) {
+            def h:Row (unwrap hit)
+            h.live = false
+            t.liveRows = (t.liveRows - 1)
+          } {
+            def count:int 0
+            if (has wanted key) { count = (unwrap (get wanted key)) }
+            set wanted key (count + 1)
+            pending = (pending + 1)
+          }
+        }
+      }
+      i = (i + 1)
+    }
+    if (pending > 0) {
+      for t.rows r2:Row j {
+        if (r2.live && (pending > 0)) {
+          def k2:string (Val.rowKey(r2.v))
+          if (has wanted k2) {
+            def left:int (unwrap (get wanted k2))
+            if (left > 0) {
+              set wanted k2 (left - 1)
+              pending = (pending - 1)
+              r2.live = false
+              t.liveRows = (t.liveRows - 1)
+            }
+          }
+        }
+      }
+    }
+    for added r3:Row j2 {
+      if r3.live {
+        t.lastId = (t.lastId + 1)
+        r3.id = t.lastId
+        push t.rows r3
+        t.liveRows = (t.liveRows + 1)
+        t.addKeys(r3)
+      }
+    }
+    cat.compact(t)
+  }
+
+  ; Takes back a row that these ops added, if one has the key.
+  sfn takeAdded:boolean (addedAt:[string:RowList] key:string) {
+    if (false == (has addedAt key)) { return false }
+    def l:RowList (unwrap (get addedAt key))
+    def n:int (array_length l.rows)
+    if (n == 0) { return false }
+    def r:Row (itemAt l.rows (n - 1))
+    r.live = false
+    removeLast l.rows
+    return true
+  }
+
+  ; The live row with these values, found by a UNIQUE column that is not NULL.
+  sfn byKey@(optional):Row (t:Table vals:[Value] key:string) {
+    def none@(optional):Row
+    def n:int (array_length t.cols)
+    if ((array_length vals) != n) { return none }
+    def i:int 0
+    while (i < n) {
+      def c:ColDef (itemAt t.cols i)
+      def v:Value (itemAt vals i)
+      if (c.unique && (v.kind != 0)) {
+        def hit@(optional):Row (t.lookup(i v))
+        if (null? hit) { return none }
+        def h:Row (unwrap hit)
+        if (Val.rowKey(h.v) != key) { return none }
+        return hit
+      }
+      i = (i + 1)
+    }
+    return none
+  }
+
+  ; ---- the file ----
+
+  ; Appends a record at `end`, cutting away what is after it (a torn record),
+  ; and puts it on the disk. The new end, or -1 when the file refuses.
+  sfn append:int (f:Vfs end:int payload:string) {
+    def size:int (f.size())
+    if (size < 0) { return -1 }
+    if (size != end) {
+      if (false == f.cut(end)) { return -1 }
+    }
+    def rec:string (Journal.record(payload))
+    if (false == f.writeAt(end rec)) { return -1 }
+    if (false == f.flush()) { return -1 }
+    return (end + Journal.bytes(rec))
+  }
+}

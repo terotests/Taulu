@@ -588,3 +588,22 @@ fn a_chain_of_a_thousand_operators_is_one_node() {
     };
     assert_eq!(count, 1001);
 }
+
+// ---- the text of a statement
+
+#[test]
+fn the_text_of_a_statement_is_as_written() {
+    let mut p = Parser::new("  CREATE  TABLE t (s TEXT DEFAULT 'ä;') ; DROP VIEW v;");
+    let _ = p.statement();
+    let first = p.text();
+    let _ = p.statement();
+    assert_eq!((first, p.text()), ("CREATE  TABLE t (s TEXT DEFAULT 'ä;')".to_string(), "DROP VIEW v".to_string()));
+}
+
+#[test]
+fn a_recursive_query_may_end_with_limit_and_offset() {
+    match Parser::new("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r LIMIT 3 OFFSET 2) SELECT n FROM r;").statement() {
+        Ok(Statement::Select(q)) => assert_eq!((q.with[0].query.limit, q.with[0].query.offset), (3, 2)),
+        _ => panic!("not a query"),
+    }
+}

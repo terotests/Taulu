@@ -131,3 +131,25 @@ w('window subquery as argument', "SELECT id, SUM((SELECT COUNT(*) FROM wt x WHER
 w('window errors', "SELECT id FROM wt WHERE RANK() OVER () = 1; SELECT 1 FROM wt x JOIN wt y ON COUNT(*) OVER () = 1; SELECT MAX(COUNT(*) OVER ()) FROM wt; SELECT SUM(id) OVER (ORDER BY COUNT(*)) FROM wt; SELECT g FROM wt GROUP BY g ORDER BY SUM(v) OVER (); SELECT RANK() FROM wt; SELECT UPPER(g) OVER () FROM wt; SELECT NTILE(id) OVER () FROM wt; SELECT MAX(id, 1) OVER () FROM wt; SELECT LAG(g, 1, 1) OVER () FROM wt; SELECT AVG(g) OVER () FROM wt", *['error: aggregate'] * 5, *['error: syntax'] * 3, 'error: arity', 'error: type', 'error: type')
 w('window in update and delete', "UPDATE wt SET v = RANK() OVER (); DELETE FROM wt WHERE ROW_NUMBER() OVER () = 1; UPDATE wt SET v = (SELECT MAX(r) FROM (SELECT RANK() OVER (ORDER BY id) AS r FROM wt) z); SELECT DISTINCT v FROM wt", 'error: aggregate', 'error: aggregate', 'updated 7', ['v', '7', '(1 rows)'])
 w('window large partition', "WITH RECURSIVE n (k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM n WHERE k < 3000) SELECT MAX(s) AS s, MAX(r) AS r, MAX(d) AS d FROM (SELECT SUM(k) OVER (ORDER BY k) AS s, ROW_NUMBER() OVER (ORDER BY k DESC) AS r, k - LAG(k, 1, 0) OVER (ORDER BY k) AS d FROM n) z", ['s|r|d', '4501500|3000|1', '(1 rows)'])
+# round 4: UTF-8 text, LIMIT that stops recursion
+CASES += [
+('utf8 length substr upper lower',"SELECT LENGTH('äö€😀') AS n, SUBSTR('äö€😀', 2, 2) AS s, UPPER('äa') AS u, LOWER('ÄA') AS l",[['n|s|u|l', '4|ö€|äA|Äa', '(1 rows)']]),
+('utf8 like',"SELECT 'ä' LIKE 'Ä' AS p, 'ä' LIKE '_' AS q, 'aäb' LIKE 'a_b' AS r, '😀x' LIKE '_X' AS s, 'äöü' LIKE '%ö%' AS t",[['p|q|r|s|t', '0|1|1|1|1', '(1 rows)']]),
+('utf8 order by code point',"SELECT v FROM (SELECT '😀' AS v UNION ALL SELECT '！' UNION ALL SELECT 'z' UNION ALL SELECT 'ä') x ORDER BY v",[['v', 'z', 'ä', '！', '😀', '(4 rows)']]),
+('utf8 compare',"SELECT '😀' < '！' AS p, 'ä' > 'z' AS q, '😀' = '😀' AS r",[['p|q|r', '0|1|1', '(1 rows)']]),
+('utf8 distinct',"SELECT COUNT(DISTINCT v) AS n FROM (SELECT 'ä' AS v UNION ALL SELECT 'ä' UNION ALL SELECT 'Ä') x",[['n', '2', '(1 rows)']]),
+('utf8 concat length',"SELECT LENGTH('€' || 5 || '😀') AS n, SUBSTR('😀😀😀', 3, 5) AS s, SUBSTR('aé', 2, 1) AS t",[['n|s|t', '3|😀|é', '(1 rows)']]),
+('utf8 unique',"CREATE TABLE w (k TEXT UNIQUE); INSERT INTO w VALUES ('ä'), ('a'), ('Ä'); INSERT INTO w VALUES ('ä'); SELECT k FROM w ORDER BY k",['ok', 'inserted 3', 'error: constraint', ['k', 'a', 'Ä', 'ä', '(3 rows)']]),
+('utf8 max',"SELECT MAX(v) AS m, MIN(v) AS n FROM (SELECT '😀' AS v UNION ALL SELECT '！' UNION ALL SELECT 'ÿ') x",[['m|n', '😀|ÿ', '(1 rows)']]),
+('utf8 group join',"CREATE TABLE w (k TEXT, v INT); INSERT INTO w VALUES ('ö', 1), ('ö', 2), ('o', 3); SELECT w.k, SUM(v) AS s FROM w JOIN (SELECT 'ö' AS k) x ON w.k = x.k GROUP BY w.k",['ok', 'inserted 3', ['k|s', 'ö|3', '(1 rows)']]),
+('recursive inner limit offset','WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r LIMIT 3 OFFSET 2) SELECT n FROM r',[['n', '3', '4', '5', '(3 rows)']]),
+('recursive inner limit 0','WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r LIMIT 0) SELECT n FROM r',[['n', '(0 rows)']]),
+('recursive outer limit where offset','WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT n FROM r WHERE n % 3 = 0 LIMIT 3 OFFSET 1',[['n', '6', '9', '12', '(3 rows)']]),
+('recursive outer limit alias','WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n * 2 FROM r) SELECT q.n AS n FROM r q LIMIT 4',[['n', '1', '2', '4', '8', '(4 rows)']]),
+('recursive outer limit tree order',"WITH RECURSIVE r(s) AS (SELECT '' UNION ALL SELECT s || k FROM r, (SELECT 'a' AS k UNION ALL SELECT 'b') x) SELECT s FROM r LIMIT 7",[['s', '', 'a', 'b', 'aa', 'ab', 'ba', 'bb', '(7 rows)']]),
+('recursive union outer limit','WITH RECURSIVE r(n) AS (SELECT 0 UNION SELECT n + 2 FROM r) SELECT n FROM r LIMIT 2 OFFSET 3',[['n', '6', '8', '(2 rows)']]),
+('recursive limit in subquery','SELECT (WITH RECURSIVE r(n) AS (SELECT 5 UNION ALL SELECT n + 5 FROM r) SELECT n FROM r LIMIT 1 OFFSET 2) AS v',[['v', '15', '(1 rows)']]),
+('recursive inner limit outer order','WITH RECURSIVE r(n) AS (SELECT 10 UNION ALL SELECT n - 1 FROM r LIMIT 4) SELECT n FROM r ORDER BY n',[['n', '7', '8', '9', '10', '(4 rows)']]),
+('recursive limit into insert','INSERT INTO e (a) WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT n FROM r LIMIT 5; SELECT COUNT(*) AS k, SUM(a) AS s FROM e',['inserted 5', ['k|s', '5|15', '(1 rows)']]),
+('recursive inner limit star','WITH RECURSIVE r(n, m) AS (SELECT 1, 1 UNION ALL SELECT m, n + m FROM r LIMIT 8) SELECT * FROM r',[['n|m', '1|1', '1|2', '2|3', '3|5', '5|8', '8|13', '13|21', '21|34', '(8 rows)']]),
+]

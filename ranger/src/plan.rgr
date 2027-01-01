@@ -103,6 +103,8 @@ class SelectPlan {
   def wins:[WinPlan]
   def items:[PExpr]
   def distinct:boolean false
+  ; reads a recursive WITH name alone and only as far as its LIMIT needs
+  def stream:boolean false
 }
 
 class QueryPlan {
@@ -123,6 +125,9 @@ class CtePlan {
   def first:QueryPlan
   def step@(optional):QueryPlan
   def all:boolean false
+  ; LIMIT and OFFSET of `first UNION [ALL] step`; -1: none
+  def limit:int -1
+  def offset:int 0
   def done:boolean false
   def rows:[Row]
   ; the new rows that the recursive name stands for now

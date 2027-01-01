@@ -17,6 +17,7 @@ pub enum Error {
     Constraint,
     Cardinality,
     Transaction,
+    Storage,
 }
 
 impl fmt::Display for Error {
@@ -31,6 +32,7 @@ impl fmt::Display for Error {
             Error::Constraint => "constraint",
             Error::Cardinality => "cardinality",
             Error::Transaction => "transaction",
+            Error::Storage => "storage",
         })
     }
 }

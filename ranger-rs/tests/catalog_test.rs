@@ -280,3 +280,80 @@ fn commit_and_rollback_need_a_transaction() {
     let mut c = Catalog::new();
     assert_eq!((c.commit(), c.rollback()), (false, false));
 }
+
+// ---- rows read from the database file
+
+#[test]
+fn a_loaded_row_is_found_by_its_key() {
+    let mut c = with_table();
+    c.load(0, &entry(7, "x"));
+    assert_eq!(c.tables[0].find(0, &Value::Int(7)), 0);
+}
+
+#[test]
+fn a_loaded_row_is_not_taken_back_by_rollback() {
+    let mut c = with_table();
+    c.begin();
+    c.load(0, &entry(7, "x"));
+    c.rollback();
+    assert_eq!(ids(&c), "7");
+}
+
+#[test]
+fn an_unloaded_row_is_gone_and_tidy_drops_its_slot() {
+    let mut c = filled(3);
+    c.unload(0, 0);
+    c.unload(0, 1);
+    c.tidy(0);
+    assert_eq!((ids(&c), c.tables[0].rows.len(), c.tables[0].find(0, &Value::Int(0))), ("2".to_string(), 1, -1));
+}
+
+// ---- what a statement changed
+
+#[test]
+fn changes_of_an_insert_are_the_added_rows() {
+    let mut c = filled(1);
+    c.begin_statement();
+    c.insert(0, &entry(5, "e"));
+    let ch = c.changes();
+    assert_eq!((ch.removed.len(), show(&ch.added[0].v[0])), (0, "5".to_string()));
+}
+
+#[test]
+fn changes_of_a_delete_are_the_removed_rows() {
+    let mut c = filled(2);
+    c.begin_statement();
+    c.delete(0, 1);
+    let ch = c.changes();
+    assert_eq!((show(&ch.removed[0].v[0]), ch.added.len()), ("1".to_string(), 0));
+}
+
+#[test]
+fn changes_of_an_update_are_the_old_and_the_new_rows() {
+    let mut c = filled(2);
+    c.begin_statement();
+    c.update(0, &vec![0, 1], &vec![entry(10, "a"), entry(11, "b")]);
+    let ch = c.changes();
+    assert_eq!((show(&ch.removed[1].v[0]), show(&ch.added[1].v[0])), ("1".to_string(), "11".to_string()));
+}
+
+#[test]
+fn changes_are_only_those_of_the_running_statement() {
+    let mut c = filled(0);
+    c.begin();
+    c.begin_statement();
+    c.insert(0, &entry(1, "a"));
+    c.end_statement(true);
+    c.begin_statement();
+    c.insert(0, &entry(2, "b"));
+    assert_eq!(c.changes().added.len(), 1);
+}
+
+#[test]
+fn in_transaction_is_true_between_begin_and_commit() {
+    let mut c = with_table();
+    c.begin();
+    let during = c.in_transaction();
+    c.commit();
+    assert_eq!((during, c.in_transaction()), (true, false));
+}

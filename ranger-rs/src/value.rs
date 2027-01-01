@@ -93,7 +93,7 @@ pub fn is_null(v: &Value) -> bool {
     }
 }
 
-/// -1, 0 or 1. NULL is below everything and equal to NULL; texts go by character code.
+/// -1, 0 or 1. NULL is below everything and equal to NULL; texts go by code point.
 pub fn compare(a: &Value, b: &Value) -> int {
     match a {
         Value::Null => {
@@ -117,10 +117,27 @@ pub fn compare(a: &Value, b: &Value) -> int {
             _ => -1,
         },
         Value::Text(x) => match b {
-            Value::Text(y) => x.as_str().cmp(y.as_str()) as int,
+            Value::Text(y) => compare_text(x, y),
             _ => 1,
         },
     }
+}
+
+/// -1, 0 or 1 by code point, which is the order of the UTF-8 bytes. The
+/// targets whose own strings are UTF-16 (JavaScript, Java) would put U+FF01
+/// after U+1F600, so they compare surrogates as above every other unit.
+pub fn compare_text(a: &str, b: &str) -> int {
+    let c: int = ranger::native!(
+        rust: { a.cmp(b) as int },
+        es6: "taulu_compare_text({a}, {b})",
+        es6_polyfill: "function taulu_unit(c) { return c >= 0xE000 ? c - 0x800 : (c >= 0xD800 ? c + 0x2000 : c); }\nfunction taulu_compare_text(a, b) { if (a === b) return 0; const n = Math.min(a.length, b.length); for (let i = 0; i < n; i++) { const x = a.charCodeAt(i); const y = b.charCodeAt(i); if (x !== y) return taulu_unit(x) < taulu_unit(y) ? -1 : 1; } return a.length < b.length ? -1 : (a.length > b.length ? 1 : 0); }",
+        go: "int64(strings.Compare({a}, {b}))",
+        cpp: "({a} < {b} ? -1 : ({a} == {b} ? 0 : 1))",
+        python: "(-1 if {a} < {b} else (0 if {a} == {b} else 1))",
+        php: "(strcmp({a}, {b}) < 0 ? -1 : ({a} === {b} ? 0 : 1))",
+        java7: "((java.util.function.BiFunction<String, String, Integer>) (x, y) -> {{ int n = Math.min(x.length(), y.length()); for (int i = 0; i < n; i++) {{ int p = x.charAt(i); int q = y.charAt(i); if (p != q) {{ p = p >= 0xE000 ? p - 0x800 : (p >= 0xD800 ? p + 0x2000 : p); q = q >= 0xE000 ? q - 0x800 : (q >= 0xD800 ? q + 0x2000 : q); return p < q ? -1 : 1; }} }} return Integer.compare(x.length(), y.length()) < 0 ? -1 : (x.length() == y.length() ? 0 : 1); }}).apply({a}, {b})",
+    );
+    c
 }
 
 // ---- three-valued logic: 1 true, 0 false, NULL unknown

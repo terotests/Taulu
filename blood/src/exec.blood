@@ -4,6 +4,7 @@ namespace taulu
 /// The rows of a query. When `enough` is not the maximum the caller only wants to know whether
 /// there are that many.
 pub fn run_query(q: QueryPlan, db: Catalog, mut run: Run, enough: u64) -> Vec<Vec<Value>> fails { SqlError } {
+    if !q.lazy.is_empty() { return read_recursion(q, db, mut run)? }
     let want = if q.rest.is_empty() && q.limit is .None && q.offset == 0 { enough } else { std.u64.MAX }
     let rows = run_select(q.first, db, mut run, want)?
     let width = q.cols.len()
@@ -60,37 +61,117 @@ pub fn combine(op: SetOp, move a: Vec<Vec<Value>>, move b: Vec<Vec<Value>>, widt
 /// fails makes the statement fail only if it is read.
 pub fn run_temps(plans: Vec<TempPlan>, mut db: Catalog, mut run: Run) {
     for p in plans {
-        match try run_temp(p, mut db, mut run) {
+        // One that only queries with a LIMIT read is made by them, as far as they need it.
+        if p.reads == 0 {
+            db.temps.push(Temp { rows: [], failed: .None })
+            continue
+        }
+        match try run_temp(p, db, mut run) {
             .Ok(rows) => db.temps.push(Temp { rows, failed: .None })
             .Err(e) => {
                 run.outer = []
-                db.delta = []
+                run.delta = []
                 db.temps.push(Temp { rows: [], failed: .Some(e) })
             }
         }
     }
 }
 
-priv fn run_temp(p: TempPlan, mut db: Catalog, mut run: Run) -> Vec<Vec<Value>> fails { SqlError } {
-    let rows = run_query(p.q, db, mut run, std.u64.MAX)?
-    if p.step.is_empty() { return rows }
-    let width = p.q.cols.len()
-    let seen = RowSet.new(width)
-    let all: Vec<Vec<Value>> = []
-    loop {
-        let fresh: Vec<Vec<Value>> = []
-        if p.all { fresh = rows } else {
-            for r in move rows {
-                if seen.insert(r.clone()) { fresh.push(r) }
-            }
-        }
-        if fresh.is_empty() { break }
-        db.delta = fresh
-        rows = run_select(p.step[0], db, mut run, std.u64.MAX)?
-        if p.all { all.append_move(std.mem.take(mut db.delta)) }
+priv fn run_temp(p: TempPlan, db: Catalog, mut run: Run) -> Vec<Vec<Value>> fails { SqlError } {
+    if p.step.is_empty() { return run_query(p.q, db, mut run, std.u64.MAX)? }
+    recurse(p, db, mut run, [], std.u64.MAX)?
+}
+
+/// The rows of a recursive query so far.
+priv struct Made {
+    rows: Vec<Vec<Value>>
+    /// Every row made, for UNION.
+    seen: RowSet
+    count: u64
+    /// The rows that passed the conditions of the query that reads the recursion.
+    passed: u64
+    full: bool
+}
+
+/// Whether `row` of a source passes the keys and conditions of its step.
+priv fn step_passes(step: Step, row: [Value], db: Catalog, mut run: Run) -> bool fails { SqlError } {
+    for k in step.keys {
+        let a = eval(k.build, row, db, mut run)?
+        if is_null(a) || a != eval(k.probe, row, db, mut run)? { return false }
     }
-    db.delta = []
-    if p.all { all } else { seen.rows }
+    passes_all(step.filter, row, db, mut run)?
+}
+
+/// Takes in what a recursion has made: returns the rows that are new, and keeps those that are
+/// rows of the name (past the OFFSET and, when `until` is given, passing it).
+priv fn Made.take(
+    mut m: Made, p: TempPlan, move rows: Vec<Vec<Value>>, db: Catalog, mut run: Run, until: [Step], want: u64
+) -> Vec<Vec<Value>> fails { SqlError } {
+    let fresh: Vec<Vec<Value>> = []
+    let cap = p.limit ?? std.u64.MAX
+    for r in move rows {
+        if m.full { break }
+        if !p.all && !m.seen.insert(r.clone()) { continue }
+        m.count += 1
+        fresh.push(r.clone())
+        if m.count <= p.offset { continue }
+        if until.is_empty() {
+            m.rows.push(r)
+        } else if step_passes(until[0], r, db, mut run)? {
+            m.passed += 1
+            m.rows.push(r)
+        }
+        m.full = m.count - p.offset >= cap || !until.is_empty() && m.passed >= want
+    }
+    fresh
+}
+
+/// The rows of a recursive WITH query in the order they are made: those of `first`, then what
+/// `step` makes of each new row, row by row. It stops as soon as its own LIMIT is reached or, when
+/// `until` is the source of a query that reads it, `want` rows have passed that source's conditions;
+/// then only those rows are given.
+pub fn recurse(p: TempPlan, db: Catalog, mut run: Run, until: [Step], want: u64) -> Vec<Vec<Value>> fails { SqlError } {
+    let m = Made { rows: [], seen: RowSet.new(p.q.cols.len()), count: 0, passed: 0, full: false }
+    if p.limit is .Some(n) && n == 0 || want == 0 { return m.rows }
+    let limited = p.limit.is_some() || !until.is_empty()
+    let fresh = m.take(p, run_query(p.q, db, mut run, std.u64.MAX)?, db, mut run, until, want)?
+    let saved = std.mem.take(mut run.delta)
+    while !fresh.is_empty() && !m.full {
+        if !limited {
+            run.delta = move fresh
+            fresh = m.take(p, run_select(p.step[0], db, mut run, std.u64.MAX)?, db, mut run, until, want)?
+            continue
+        }
+        // Row by row, so that no more is made than is needed.
+        let next: Vec<Vec<Value>> = []
+        for r in move fresh {
+            if m.full { break }
+            run.delta = [r]
+            let enough = std.u64.MAX
+            if p.all && until.is_empty() && p.limit is .Some(n) { enough = n + p.offset - m.count }
+            next.append_move(m.take(p, run_select(p.step[0], db, mut run, enough)?, db, mut run, until, want)?)
+        }
+        fresh = next
+    }
+    run.delta = saved
+    m.rows
+}
+
+/// A query that reads a recursive query alone and stops it at its LIMIT; its rows come in the
+/// order they were made.
+priv fn read_recursion(q: QueryPlan, db: Catalog, mut run: Run) -> Vec<Vec<Value>> fails { SqlError } {
+    let n = q.limit ?? std.u64.MAX
+    let want = if n > std.u64.MAX - q.offset { std.u64.MAX } else { n + q.offset }
+    let rows = recurse(q.lazy[0], db, mut run, q.first.steps.view_of(), want)?
+    rows.drop_front(std.num.min(q.offset, rows.len()))
+    rows.truncate(std.num.min(n, rows.len()))
+    let out: Vec<Vec<Value>> = Vec.with_capacity(rows.len())
+    for r in rows {
+        let values: Vec<Value> = Vec.with_capacity(q.cols.len())
+        for e in q.first.items { values.push(eval(e, r, db, mut run)?) }
+        out.push(values)
+    }
+    out
 }
 
 pub fn run_select(s: SelectPlan, db: Catalog, mut run: Run, enough: u64) -> Vec<Vec<Value>> fails { SqlError } {
@@ -128,8 +209,7 @@ priv fn source_rows(step: Step, db: Catalog, own: Vec<Vec<Value>>) -> [Vec<Value
     match step.kind {
         .Table(id) => db.tables[id].rows.view_of()
         .Temp(id) => db.temps[id].rows.view_of()
-        .Delta => db.delta.view_of()
-        .Unit | .Derived => own.view_of()
+        .Unit | .Derived | .Delta => own.view_of()
     }
 }
 
@@ -143,8 +223,15 @@ priv fn join(step: Step, move left: Vec<Vec<Value>>, db: Catalog, mut run: Run, 
         .Unit => [[]]
         .Derived => run_query(step.derived[0], db, mut run, std.u64.MAX)?
         .Temp(id) => if db.temps[id].failed is .Some(e) { fail e } else { [] }
+        .Delta => std.mem.take(mut run.delta)
         _ => []
     }
+    let out = try join_from(step, move left, own, db, mut run, enough)
+    if step.kind == .Delta { run.delta = move own }
+    out?
+}
+
+priv fn join_from(step: Step, move left: Vec<Vec<Value>>, own: Vec<Vec<Value>>, db: Catalog, mut run: Run, enough: u64) -> Vec<Vec<Value>> fails { SqlError } {
     let rows = source_rows(step, db, own)
     let out: Vec<Vec<Value>> = []
     if rows.len() == 0 && !step.left || left.is_empty() { return out }

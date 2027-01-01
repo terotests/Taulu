@@ -161,3 +161,45 @@ fn like_underscore_is_exactly_one() {
 fn like_with_null_gives_null() {
     assert_eq!((show(&like(&Value::Null, &text("%"))), show(&like(&text("a"), &Value::Null))), ("NULL".to_string(), "NULL".to_string()));
 }
+
+// ---- UTF-8 text
+
+#[test]
+fn length_counts_code_points_not_bytes() {
+    assert_eq!(show(&length(&text("äö€😀"))), "4");
+}
+
+#[test]
+fn substr_counts_code_points() {
+    assert_eq!(part("äö€😀", 2, 2), "ö€");
+}
+
+#[test]
+fn substr_may_end_after_a_long_character() {
+    assert_eq!(part("a😀b", 2, 5), "😀b");
+}
+
+#[test]
+fn upper_changes_only_ascii_letters() {
+    assert_eq!(show(&upper(&text("äa"))), "äA");
+}
+
+#[test]
+fn lower_changes_only_ascii_letters() {
+    assert_eq!(show(&lower(&text("ÄBö"))), "Äbö");
+}
+
+#[test]
+fn like_underscore_is_one_code_point() {
+    assert_eq!((fits("ä", "_"), fits("😀x", "__"), fits("😀", "__")), ("1".to_string(), "1".to_string(), "0".to_string()));
+}
+
+#[test]
+fn like_does_not_fold_other_than_ascii_letters() {
+    assert_eq!(fits("ä", "Ä"), "0");
+}
+
+#[test]
+fn like_percent_runs_over_long_characters() {
+    assert_eq!(fits("x€😀y", "x%y"), "1");
+}

@@ -1,6 +1,6 @@
 # Taulu
 
-An in-memory SQL engine, written four times from one specification: in
+An SQL engine, in memory or in a file that several processes share, written four times from one specification: in
 [Blood](blood), in [Rust](rust), in [Ranger](ranger) (`.rgr`) and in Ranger's
 strict Rust form ([`.rs`](ranger-rs)). The two Ranger versions are also compiled
 to other languages and tested there. All code is written by an AI agent, and the
@@ -17,11 +17,15 @@ The full description is [docs/SPEC.md](docs/SPEC.md). In short:
   `PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `DEFAULT`
 - **Changes:** `INSERT` (values or a query), `UPDATE`, `DELETE`; a statement that fails changes nothing
 - **Transactions:** `BEGIN`, `COMMIT`, `ROLLBACK`, which also undoes CREATE and DROP
+- **Database file:** `taulu db.taulu` keeps the database in a file; several processes can use it at
+  the same time, and their transactions run one after another (`flock`). The file is the same for
+  every version, and a crash in the middle of a commit leaves the file as it was before it
+- **Text** is UTF-8: `LENGTH`, `SUBSTR` and `LIKE` count characters, and texts sort by code point
 - **Queries:** `SELECT`, `DISTINCT`, `WHERE`, `ORDER BY`, `LIMIT`/`OFFSET`, `INNER`, `LEFT` and
   `CROSS JOIN`, subqueries in FROM and in expressions, correlated ones too
 - **Grouping:** `GROUP BY`, `HAVING`, `COUNT`, `COUNT(DISTINCT)`, `SUM`, `AVG`, `MIN`, `MAX`
 - **Set operations:** `UNION`, `UNION ALL`, `EXCEPT`, `INTERSECT`
-- **WITH:** named queries and `WITH RECURSIVE`
+- **WITH:** named queries and `WITH RECURSIVE`, where `LIMIT` also ends an endless recursion
 - **Views:** `CREATE VIEW`, `DROP VIEW`
 - **Window functions:** `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `NTILE`, `LAG`, `LEAD`, `FIRST_VALUE`,
   `LAST_VALUE` and the aggregates, with `PARTITION BY`, `ORDER BY` and `ROWS BETWEEN`
@@ -35,8 +39,9 @@ WITH totals AS (SELECT city, SUM(price) AS s FROM orders GROUP BY city)
 SELECT city, s, RANK() OVER (ORDER BY s DESC) AS place FROM totals ORDER BY place;
 ```
 
-**Not there:** saving to a file, decimals and dates, `CREATE INDEX`, `ALTER TABLE`, foreign keys, `CHECK`,
-`RIGHT` and `FULL JOIN`, `GROUP BY` an expression, parameters, and a database that stays open: one call runs one script.
+**Not there:** decimals and dates, `CREATE INDEX`, `ALTER TABLE`, foreign keys, `CHECK`,
+`RIGHT` and `FULL JOIN`, `GROUP BY` an expression, parameters, and a library interface: one process runs one script. The file is read whole into memory
+when a process starts, and it grows with every change (no compaction yet); see [docs/STORAGE.md](docs/STORAGE.md).
 
 ## Speed against SQLite
 
@@ -64,6 +69,30 @@ The handwritten versions and the `.rs` source in cargo are mostly as fast as SQL
 queries. Rust and C++ written by Ranger mostly take one to four times SQLite's time, JavaScript mostly
 two to six times SQLite's time, apart from `LIKE` in the `.rs` source. SQLite does much more, and it
 also chooses the join order, which this engine does not.
+
+## Database file
+
+`taulu db.taulu` runs `input.sql` against the file. The file is a log of committed
+transactions: the rows each one added and removed, and its CREATE and DROP statements. Opening
+reads the log into memory; a commit appends one record and `fsync`s it, under the file's lock.
+Why it is built so, and the way to readers without a lock, compaction and the browser (OPFS and
+Web Locks): [docs/STORAGE.md](docs/STORAGE.md).
+
+Milliseconds for a whole process, 70,000 rows, SQLite 3.45 with its defaults (`bench/storage_speed.py`):
+
+| Workload, ms | SQLite | Blood | Rust | Ranger `.rs`, cargo | Ranger `.rgr`, Go | Ranger `.rgr`, JS | Ranger `.rs`, JS |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| load 70,000 rows, one commit | 96 | 100 | 138 | 144 | 281 | 395 | 627 |
+| open and count | 2.5 | 39 | 78 | 55 | 119 | 279 | 342 |
+| 1,000 single inserts, each a commit | 536 | 142 | 195 | 175 | 204 | 463 | 537 |
+| 100 transactions of 100 updates | 108 | 93 | 172 | 135 | 237 | 492 | 609 |
+| update every row, one commit | 21 | 91 | 163 | 125 | 278 | 510 | 565 |
+| file after loading, MB | 3.0 | 2.7 | 2.7 | 2.7 | 2.7 | 2.7 | 2.7 |
+
+A commit is one append and one `fsync`, where SQLite writes its journal and the pages and syncs
+several times, so small commits are faster. Opening reads the whole log, where SQLite reads only
+the pages a query needs, so opening a large database is slower, and it gets slower the more
+changes the file holds until compaction exists. An update writes the old and the new row.
 
 ## WebAssembly
 
@@ -104,7 +133,9 @@ Sizes of every build, the rest of the workloads and how to load a module: [docs/
     rust/unit.sh                      # unit tests of one version
     tests/run.py                      # all builds in out/, 20 random scripts
     tests/run.py -n 200 rust          # one build, 200 random scripts
+    tests/storage.py                  # the database file: parts, all builds on one file, processes at once
     bench/speed.py                    # times against the sqlite3 shell
+    bench/storage_speed.py            # the database file against sqlite3 with a file
     bench/wasm.mjs                    # times against SQLite's WebAssembly build
     bench/size.mjs                    # sizes of the builds
 

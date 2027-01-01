@@ -30,6 +30,20 @@ class Group {
   def states:[AggState]
 }
 
+; The rows of a recursive WITH name while they are made in order.
+class Making {
+  def all:boolean false
+  def seen:[string:boolean]
+  ; every row made, the new rows that step has not yet run for among them
+  def made:[Row]
+  def skip:int 0
+  def limit:int -1
+  def taken:int 0
+  def want:int -1
+  def out:[Row]
+  def full:boolean false
+}
+
 class Exec {
   sfn envFor:Env (row:Row outer@(optional):Env) {
     def e:Env (new Env)
@@ -193,6 +207,12 @@ class Exec {
   ; The joined and filtered input rows. The rows of a single table are the rows
   ; of the table itself, which UPDATE and DELETE rely on.
   sfn source:[Row] (run:Run s:SelectPlan outer@(optional):Env need:int) {
+    if s.stream {
+      def only:SourcePlan (itemAt s.sources 0)
+      def c:CtePlan (unwrap only.cte)
+      def reader@(optional):SelectPlan s
+      return Exec.made(run c reader outer need)
+    }
     def rows:[Row]
     push rows (new Row)
     def n:int (array_length s.sources)
@@ -267,6 +287,11 @@ class Exec {
       c.rows = start
       return c.rows
     }
+    if (c.limit >= 0) {
+      def noReader@(optional):SelectPlan
+      c.rows = (Exec.made(run c noReader none -1))
+      return c.rows
+    }
     def step:QueryPlan (unwrap c.step)
     def seen:[string:boolean]
     def found:[Row] start
@@ -289,6 +314,77 @@ class Exec {
       found = (Exec.query(run step none -1))
     }
     return c.rows
+  }
+
+  ; The rows of a recursive WITH name in the order they are made: the rows of
+  ; first, then what step makes from each new row on its own, in turn. The
+  ; name's own LIMIT and OFFSET hold. With the SELECT that reads it alone,
+  ; making stops when `want` rows (not negative) have passed its conditions,
+  ; and those are the rows.
+  sfn made:[Row] (run:Run c:CtePlan reader@(optional):SelectPlan outer@(optional):Env want:int) {
+    def g:Making (new Making)
+    g.all = c.all
+    g.skip = c.offset
+    g.limit = c.limit
+    g.want = want
+    if ((c.limit == 0) || (want == 0)) { return g.out }
+    def none@(optional):Env
+    def first:QueryPlan (unwrap c.first)
+    Exec.make(run g (Exec.query(run first none -1)) reader outer)
+    def step:QueryPlan (unwrap c.step)
+    def p:int 0
+    while ((false == g.full) && ((p < (array_length g.made)) && (run.error == ""))) {
+      def one:[Row]
+      push one (itemAt g.made p)
+      c.fresh = one
+      step.done = false
+      def found:[Row] (Exec.query(run step none -1))
+      Exec.make(run g found reader outer)
+      p = (p + 1)
+    }
+    return g.out
+  }
+
+  sfn make:void (run:Run g:Making rows:[Row] reader@(optional):SelectPlan outer@(optional):Env) {
+    def n:int (array_length rows)
+    def i:int 0
+    while ((i < n) && ((false == g.full) && (run.error == ""))) {
+      def r:Row (itemAt rows i)
+      def isNew:boolean true
+      if (false == g.all) {
+        def k:string (Val.rowKey(r.v))
+        isNew = (false == (has g.seen k))
+        set g.seen k true
+      }
+      if isNew {
+        push g.made r
+        if (g.skip > 0) {
+          g.skip = (g.skip - 1)
+        } {
+          g.taken = (g.taken + 1)
+          if (Exec.read(run reader r outer)) { push g.out r }
+          if ((g.limit >= 0) && (g.taken >= g.limit)) { g.full = true }
+          if ((g.want >= 0) && ((array_length g.out) >= g.want)) { g.full = true }
+        }
+      }
+      i = (i + 1)
+    }
+  }
+
+  ; Does a row of the WITH name pass the conditions of the SELECT that reads it?
+  sfn read:boolean (run:Run reader@(optional):SelectPlan r:Row outer@(optional):Env) {
+    if (null? reader) { return true }
+    def s:SelectPlan (unwrap reader)
+    def sp:SourcePlan (itemAt s.sources 0)
+    def env:Env (Exec.envFor(r outer))
+    if ((array_length sp.probe) > 0) {
+      def key:string (Exec.joinKey(run sp.probe env))
+      if ((key == "") || (key != Exec.joinKey(run sp.build env))) { return false }
+    }
+    if (false == Evaluator.passesAll(run sp.filters env)) { return false }
+    if (false == Evaluator.passesAll(run sp.match env)) { return false }
+    if (false == Evaluator.passesAll(run sp.after env)) { return false }
+    return Evaluator.passesAll(run s.filters env)
   }
 
   sfn buildHash:HashTable (run:Run sp:SourcePlan rows:[Row]) {

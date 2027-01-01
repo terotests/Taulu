@@ -43,3 +43,14 @@ test "functions: LIKE % is any run" { assert is_like("abc", "%") && is_like("", 
 test "functions: LIKE % goes back when needed" { assert is_like("abab", "%ab") && is_like("xaybaz", "%a_") && !is_like("aba", "%ab") }
 test "functions: LIKE of the empty pattern" { assert is_like("", "") && !is_like("a", "") }
 test "functions: LIKE with NULL is NULL" { assert calc(like, "NULL", "%") == "NULL" && calc(like, "a", "NULL") == "NULL" }
+test "functions: LENGTH counts characters, not bytes" { assert show_value(length(.Text("äö€😀"))) == "4" }
+test "functions: SUBSTR counts characters" { assert show_value(substr(.Text("äö€😀"), .Int(2), .Int(2))) == "ö€" }
+test "functions: SUBSTR reaches a character of four bytes" { assert show_value(substr(.Text("a😀b"), .Int(2), .Int(5))) == "😀b" }
+test "functions: SUBSTR past the end of UTF-8 text is empty" { assert show_value(substr(.Text("ä"), .Int(3), .Int(1))) == "" }
+test "functions: UPPER changes only ASCII letters" { assert show_value(upper(.Text("äa"))) == "äA" }
+test "functions: LOWER changes only ASCII letters" { assert show_value(lower(.Text("ÄA"))) == "Äa" }
+test "functions: _ in LIKE matches one character of several bytes" { assert is_like("ä", "_") }
+test "functions: _ in LIKE does not match two characters" { assert !is_like("äö", "_") }
+test "functions: % in LIKE skips whole characters" { assert is_like("€x😀y", "%😀_") }
+test "functions: LIKE folds only ASCII letters" { assert !is_like("ä", "Ä") }
+test "functions: LIKE matches the same character" { assert is_like("Bär", "bä_") }

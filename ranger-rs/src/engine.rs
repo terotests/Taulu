@@ -7,38 +7,53 @@ use crate::binder::Binder;
 use crate::catalog::Catalog;
 use crate::evaluate::Ctx;
 use crate::exec;
+use crate::journal;
 use crate::parser::Parser;
 use crate::plan::*;
 use crate::value;
 use crate::value::{Row, Value};
+use crate::vfs;
+use crate::vfs::Disk;
 
 /// Runs a script from an empty database and returns everything it prints.
 pub fn run(script: &str) -> string {
-    let mut parser = Parser::new(script);
-    let mut engine = Engine { cat: Catalog::new() };
-    let mut out = String::new();
-    while !parser.at_end() {
-        match parser.statement() {
-            Ok(s) => {
-                engine.cat.begin_statement();
-                let result = engine.execute(&s);
-                engine.cat.end_statement(result.is_ok());
-                match result {
-                    Ok(text) => out.push_str(&text),
-                    Err(kind) => out.push_str(&format!("error: {}\n", kind)),
-                }
-            }
-            Err(kind) => {
-                parser.skip();
-                out.push_str(&format!("error: {}\n", kind));
-            }
-        }
-    }
-    out
+    let mut engine = Engine::new();
+    engine.script(script)
 }
 
+/// Runs a script on the database of a file, which is created when it does not
+/// exist. `storage` when the file cannot be used or is not a database; then
+/// nothing of the script has run.
+pub fn run_file(script: &str, path: &str) -> Result<string, string> {
+    let mut engine = Engine::new();
+    engine.attach(path)?;
+    Ok(engine.script(script))
+}
+
+fn storage() -> string {
+    fail("storage")
+}
+
+/// `file`: the database is in `disk`, whose records this process has read up
+/// to `end`. `pending` has the ops of the open transaction; `locked` is true
+/// while the process holds the lock of the file.
 struct Engine {
     cat: Catalog,
+    file: bool,
+    disk: Disk,
+    end: int,
+    pending: string,
+    locked: bool,
+}
+
+fn is_schema(s: &Statement) -> bool {
+    match s {
+        Statement::CreateTable(_) => true,
+        Statement::CreateView(_) => true,
+        Statement::DropTable(_) => true,
+        Statement::DropView(_) => true,
+        _ => false,
+    }
 }
 
 fn done(ok: bool) -> Result<string, string> {
@@ -54,6 +69,198 @@ fn context(b: &Binder) -> Ctx {
 }
 
 impl Engine {
+    fn new() -> Engine {
+        Engine { cat: Catalog::new(), file: false, disk: Disk { fd: -1 }, end: 0, pending: String::new(), locked: false }
+    }
+
+    /// Everything the script prints.
+    fn script(&mut self, script: &str) -> string {
+        let mut parser = Parser::new(script);
+        let mut out = String::new();
+        while !parser.at_end() {
+            match parser.statement() {
+                Ok(s) => {
+                    let text = if is_schema(&s) { parser.text() } else { String::new() };
+                    match self.statement(&s, &text) {
+                        Ok(t) => out.push_str(&t),
+                        Err(kind) => out.push_str(&format!("error: {}\n", kind)),
+                    }
+                }
+                Err(kind) => {
+                    parser.skip();
+                    out.push_str(&format!("error: {}\n", kind));
+                }
+            }
+        }
+        // a transaction still open leaves nothing in the file
+        self.release();
+        out
+    }
+
+    /// Runs a statement; a failed one changes nothing.
+    fn step(&mut self, s: &Statement) -> Result<string, string> {
+        self.cat.begin_statement();
+        let result = self.execute(s);
+        self.cat.end_statement(result.is_ok());
+        result
+    }
+
+    /// Runs a statement with the database file: under its lock, after the
+    /// records of other processes, and with what it commits in the file
+    /// before it returns.
+    fn statement(&mut self, s: &Statement, text: &str) -> Result<string, string> {
+        if !self.file {
+            return self.step(s);
+        }
+        let open = self.cat.in_transaction();
+        match s {
+            Statement::Commit => {
+                if open && !self.save() {
+                    self.cat.rollback();
+                    self.pending = String::new();
+                    self.release();
+                    return Err(storage());
+                }
+                let result = self.step(s);
+                self.release();
+                return result;
+            }
+            Statement::Rollback => {
+                let result = self.step(s);
+                self.pending = String::new();
+                self.release();
+                return result;
+            }
+            _ => {}
+        }
+        if !open {
+            let query = match s {
+                Statement::Select(_) => true,
+                _ => false,
+            };
+            if !self.take(!query) {
+                return Err(storage());
+            }
+        }
+        self.cat.begin_statement();
+        let mut result = self.execute(s);
+        if result.is_ok() {
+            let ops = self.ops(s, text);
+            self.pending.push_str(&ops);
+            if !self.cat.in_transaction() && !self.save() {
+                result = Err(storage());
+            }
+        }
+        self.cat.end_statement(result.is_ok());
+        if !self.cat.in_transaction() {
+            self.pending = String::new();
+            self.release();
+        }
+        result
+    }
+
+    /// The ops of a statement that has just succeeded.
+    fn ops(&self, s: &Statement, text: &str) -> string {
+        match s {
+            Statement::Insert(i) => journal::row_ops(&i.table, &self.cat.changes()),
+            Statement::Update(u) => journal::row_ops(&u.table, &self.cat.changes()),
+            Statement::Delete(d) => journal::row_ops(&d.table, &self.cat.changes()),
+            _ => {
+                if is_schema(s) {
+                    journal::schema_op(text)
+                } else {
+                    String::new()
+                }
+            }
+        }
+    }
+
+    // ---- the database file
+
+    /// Opens the file, gives a new one its first line and reads it all.
+    fn attach(&mut self, path: &str) -> Result<bool, string> {
+        self.disk = vfs::open(path);
+        if self.disk.fd < 0 || !vfs::lock(&self.disk, true) {
+            return Err(storage());
+        }
+        self.file = true;
+        self.locked = true;
+        let size = vfs::size(&self.disk);
+        let made = size == 0 && vfs::append(&self.disk, journal::HEADER) && vfs::flush(&self.disk);
+        let mut reader = journal::read_after(&self.disk, 0);
+        let ok = (size > 0 || made) && reader.header();
+        if ok {
+            self.end = reader.end;
+            self.apply(&mut reader);
+        }
+        self.release();
+        if ok {
+            Ok(true)
+        } else {
+            Err(storage())
+        }
+    }
+
+    /// Takes the lock of the file and reads what other processes have appended.
+    fn take(&mut self, exclusive: bool) -> bool {
+        if !vfs::lock(&self.disk, exclusive) {
+            return false;
+        }
+        self.locked = true;
+        if vfs::size(&self.disk) > self.end {
+            let mut reader = journal::read_after(&self.disk, self.end);
+            self.apply(&mut reader);
+        }
+        true
+    }
+
+    fn release(&mut self) {
+        if self.locked {
+            vfs::unlock(&self.disk);
+            self.locked = false;
+        }
+    }
+
+    /// Applies the records of a reader in order.
+    fn apply(&mut self, reader: &mut journal::Reader) {
+        let mut applier = journal::Applier::new();
+        loop {
+            match reader.next() {
+                Some(ops) => {
+                    for op in ops.iter() {
+                        if op.kind == journal::SCHEMA {
+                            // the statement sees the tables without empty slots
+                            applier.finish(&mut self.cat);
+                            let mut parser = Parser::new(&format!("{};", op.text));
+                            if let Ok(s) = parser.statement() {
+                                let _ = self.step(&s);
+                            }
+                        } else {
+                            applier.apply(&mut self.cat, op);
+                        }
+                    }
+                    self.end = reader.end;
+                }
+                None => break,
+            }
+        }
+        applier.finish(&mut self.cat);
+    }
+
+    /// Appends the record of the ops committed now; false when that failed.
+    fn save(&mut self) -> bool {
+        if self.pending == "" {
+            return true;
+        }
+        let end = journal::append_record(&self.disk, self.end, &self.pending);
+        self.pending = String::new();
+        if end < 0 {
+            return false;
+        }
+        self.end = end;
+        true
+    }
+
     /// What the statement prints, or the kind of its error.
     fn execute(&mut self, s: &Statement) -> Result<string, string> {
         match s {

@@ -66,10 +66,17 @@ after!(aggregate_error, "SELECT id FROM t WHERE COUNT(*) > 1;", "error: aggregat
 // Views
 after!(a_view_works_again_with_a_new_table, "CREATE VIEW v AS SELECT id FROM t; DROP TABLE t; SELECT * FROM v; CREATE TABLE t (id INT); SELECT * FROM v;", "ok\nok\nerror: table\nok\nid\n(0 rows)\n");
 
+/// The example of the repository, where this folder has it.
+fn example(name: &str) -> Option<String> {
+    let here = env!("CARGO_MANIFEST_DIR");
+    let places = [format!("{}/../tests/{}", here, name), format!("{}/.check/tests/{}", here, name)];
+    places.iter().find_map(|p| std::fs::read_to_string(p).ok())
+}
+
 #[test]
 fn the_example_prints_what_it_should() {
-    let want = include_str!("../../tests/example.txt");
-    let got = run(include_str!("../../tests/example.sql"));
+    let (Some(want), Some(script)) = (example("example.txt"), example("example.sql")) else { return };
+    let got = run(&script);
     let different = want.lines().zip(got.lines()).find(|(w, g)| w != g);
     assert!(got == want, "expected and came first differ in {:?}", different);
 }
@@ -85,3 +92,74 @@ fn many_small_changes_to_a_large_table_are_fast() {
     assert!(run(&script).ends_with("c|s\n10000|10000\n(1 rows)\n"));
     assert!(start.elapsed().as_secs() < 20, "expected a few seconds, came {:?}", start.elapsed());
 }
+
+// UTF-8 and recursion
+script!(texts_print_byte_for_byte, "SELECT 'äö€😀' AS t, LENGTH('äö€😀') AS n, SUBSTR('äö€😀', 2, 2) AS s, UPPER('äa') AS u;", "t|n|s|u\näö€😀|4|ö€|äA\n(1 rows)\n");
+script!(texts_sort_by_code_point, "CREATE TABLE w (s TEXT); INSERT INTO w VALUES ('！'), ('😀'), ('z'), ('ä'); SELECT s FROM w ORDER BY s;", "ok\ninserted 4\ns\nz\nä\n！\n😀\n(4 rows)\n");
+script!(equal_texts_group_together, "CREATE TABLE w (s TEXT UNIQUE); INSERT INTO w VALUES ('ä'), ('Ä'); INSERT INTO w VALUES ('ä'); SELECT COUNT(DISTINCT s) AS n FROM w;", "ok\ninserted 2\nerror: constraint\nn\n2\n(1 rows)\n");
+script!(a_limit_stops_endless_recursion, "WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT n FROM r WHERE n % 3 = 0 LIMIT 3 OFFSET 1;", "n\n6\n9\n12\n(3 rows)\n");
+
+// The database file
+
+/// A new path in a temporary folder of its own.
+fn path(name: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("taulu-engine-{}-{}", std::process::id(), name));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join("db.taulu").to_string_lossy().into_owned()
+}
+
+/// What a script prints when run against the file.
+fn run_file(script: &str, path: &str) -> String {
+    let mut out = String::new();
+    if let Err(kind) = run_with(script, Some(path), &mut |text| out.push_str(text)) {
+        out.push_str(&format!("error: {}\n", kind));
+    }
+    out
+}
+
+fn file_size(path: &str) -> u64 {
+    std::fs::metadata(path).unwrap().len()
+}
+
+const PARTS: [&str; 6] = [
+    "CREATE TABLE t (id INT PRIMARY KEY, s TEXT UNIQUE, n INT DEFAULT 7); INSERT INTO t (id, s) VALUES (1, 'a b'), (2, 'ä\n;x'), (3, NULL);",
+    "UPDATE t SET n = n + id WHERE id > 1; DELETE FROM t WHERE id = 1; INSERT INTO t VALUES (1, 'a b', -4);",
+    "BEGIN; UPDATE t SET id = id + 10; CREATE VIEW v AS SELECT id, s FROM t WHERE n > 0; COMMIT; BEGIN; DELETE FROM t; ROLLBACK;",
+    "INSERT INTO t VALUES (12, 'dup', 1); CREATE TABLE u (a INT); DROP TABLE u; CREATE TABLE u (b TEXT); INSERT INTO u VALUES ('x');",
+    "SELECT * FROM t ORDER BY id; SELECT * FROM v ORDER BY id; SELECT * FROM u;",
+    "SELECT * FROM u; SELECT COUNT(*) AS c FROM t WHERE s = 'ä\n;x'; DROP VIEW v; SELECT * FROM v;",
+];
+
+#[test]
+fn a_script_run_in_parts_against_one_file_gives_what_it_gives_in_one_run() {
+    let file = path("parts");
+    let parts: String = PARTS.iter().map(|part| run_file(part, &file)).collect();
+    let whole = run(&PARTS.join(""));
+    assert!(parts == whole, "\na_script_run_in_parts_against_one_file_gives_what_it_gives_in_one_run\n  expected: {:?}\n  came:     {:?}", whole, parts);
+}
+
+case!(a_new_file_starts_empty, run_file("SELECT * FROM t;", &path("new")), "error: table\n");
+case!(a_file_that_is_no_database_runs_nothing, { let p = path("nodb"); std::fs::write(&p, "taulu 2\n").unwrap(); run_file("CREATE TABLE t (a INT);", &p) }, "error: storage\n");
+case!(a_file_that_cannot_be_opened_is_storage, run_file("SELECT 1;", "/nonexistent-taulu/dir/db"), "error: storage\n");
+case!(rollback_leaves_nothing_in_the_file, { let p = path("rollback"); run_file("CREATE TABLE t (a INT);", &p); let size = file_size(&p); run_file("BEGIN; INSERT INTO t VALUES (1); ROLLBACK;", &p); file_size(&p) == size }, true);
+case!(an_open_transaction_leaves_nothing_in_the_file, { let p = path("open"); run_file("CREATE TABLE t (a INT); BEGIN; INSERT INTO t VALUES (1);", &p); run_file("SELECT COUNT(*) AS c FROM t;", &p) }, "c\n0\n(1 rows)\n");
+case!(a_transaction_that_changed_nothing_appends_no_record, { let p = path("empty"); run_file("CREATE TABLE t (a INT NOT NULL);", &p); let size = file_size(&p); run_file("SELECT * FROM t; INSERT INTO t VALUES (NULL); BEGIN; SELECT 1; INSERT INTO t VALUES (NULL); COMMIT;", &p); file_size(&p) == size }, true);
+case!(one_record_per_transaction, { let p = path("records"); run_file("CREATE TABLE t (a INT); BEGIN; INSERT INTO t VALUES (1); INSERT INTO t VALUES (2); UPDATE t SET a = 3; COMMIT; INSERT INTO t VALUES (4);", &p); std::fs::read_to_string(&p).unwrap().lines().filter(|l| l.starts_with("R ")).count() }, 3);
+case!(a_torn_last_record_is_ignored_and_cut_away, {
+    let p = path("torn");
+    run_file("CREATE TABLE t (a INT); INSERT INTO t VALUES (1);", &p);
+    let mut bytes = std::fs::read(&p).unwrap();
+    bytes.extend_from_slice(b"R 40 3\n+ t I2\n");
+    std::fs::write(&p, &bytes).unwrap();
+    let got = run_file("SELECT a FROM t; INSERT INTO t VALUES (3);", &p) + &run_file("SELECT a FROM t ORDER BY a;", &p);
+    (got, String::from_utf8_lossy(&std::fs::read(&p).unwrap()).contains("I2"))
+}, ("a\n1\n(1 rows)\ninserted 1\na\n1\n3\n(2 rows)\n".to_string(), false));
+case!(a_change_of_another_process_is_seen, {
+    let p = path("others");
+    let mut first = String::new();
+    let mut second = String::new();
+    run_with("CREATE TABLE t (a INT);", Some(&p), &mut |t| first.push_str(t)).unwrap();
+    run_with("INSERT INTO t VALUES (5);", Some(&p), &mut |t| second.push_str(t)).unwrap();
+    run_file("SELECT a FROM t;", &p)
+}, "a\n5\n(1 rows)\n");

@@ -1,9 +1,24 @@
 /// Tokens to statements. Whatever is not in the grammar fails with `syntax`.
 namespace taulu
 
-pub struct Parser { toks: Vec<Tok>, at: u64 }
+/// `spans` says where each token is in `script`; `first` is the first token of the latest statement.
+pub struct Parser { toks: Vec<Tok>, at: u64, script: str, spans: Vec<u64>, first: u64 }
 
-pub fn Parser.new(script: str) -> Parser { Parser { toks: tokenize(script), at: 0 } }
+pub fn Parser.new(script: str) -> Parser {
+    let spans: Vec<u64> = []
+    let toks = scan(script, mut spans)
+    Parser { toks, at: 0, script: script.clone(), spans, first: 0 }
+}
+
+/// The latest statement as written, from its first token to the last one before its `;`.
+pub fn Parser.statement_text(p: Parser) -> str {
+    let last = if p.at > p.first && is_sym_at(p, p.at - 1, ";") { p.at - 1 } else { p.at }
+    if last <= p.first { return "" }
+    let b: [u8] = p.script
+    std.text.from_utf8_lossy(b[p.spans[2 * p.first]..p.spans[2 * (last - 1) + 1]])
+}
+
+priv fn is_sym_at(p: Parser, i: u64, s: str) -> bool { p.toks[i] is .Sym(x) && x == s }
 
 priv fn syntax() -> SqlError { SqlError { kind: .Syntax } }
 
@@ -64,6 +79,7 @@ priv fn names_in_parens(mut p: Parser) -> Vec<str> fails { SqlError } {
 pub fn next_statement(mut p: Parser) -> Option<Statement> fails { SqlError } {
     while eat_sym(mut p, ";") {}
     if p.toks[p.at] is .End { return .None }
+    p.first = p.at
     let s = try {
         let s = statement(mut p)?
         if !(p.toks[p.at] is .End) { need_sym(mut p, ";")? }

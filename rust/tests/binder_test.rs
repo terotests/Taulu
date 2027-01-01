@@ -101,6 +101,10 @@ case!(aggregate_types, types("SELECT COUNT(b), MIN(b), MAX(a), AVG(a) FROM t"), 
 case!(window_types, types("SELECT LAG(b) OVER (), FIRST_VALUE(a) OVER (), LEAD(NULL, 1, 'x') OVER (), RANK() OVER () FROM t"),
     Ok(vec![Type::Text, Type::Int, Type::Text, Type::Int]));
 
+passes!(a_recursive_query_may_end_with_limit_and_offset, "WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r LIMIT 3) SELECT n FROM r",
+    "WITH RECURSIVE r (n) AS (SELECT 1 UNION SELECT n + 1 FROM r LIMIT 3 OFFSET 2) SELECT n FROM r LIMIT 1");
+case!(a_limited_recursive_query_keeps_its_names, names("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r LIMIT 3) SELECT * FROM r"), "n");
+
 // table
 fails!(unknown_tables, Table, "SELECT 1 FROM x", "SELECT (SELECT 1 FROM x)", "INSERT INTO x VALUES (1)", "UPDATE x SET a = 1", "DELETE FROM x");
 fails!(unknown_qualifiers, Table, "SELECT x.a FROM t", "SELECT x.* FROM t", "SELECT t.a");

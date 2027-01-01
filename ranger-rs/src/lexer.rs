@@ -16,10 +16,13 @@ pub enum Tok {
 }
 
 /// Words and names are in lower case; `num` is the value of an integer.
+/// `at` and `end` are the byte offsets of the token in the script.
 pub struct Token {
     pub kind: Tok,
     pub text: string,
     pub num: int,
+    pub at: int,
+    pub end: int,
 }
 
 const KEYWORDS: &str = "create table int text primary key not null unique default drop insert into values select update set where delete from begin commit rollback distinct group by having union all except intersect order asc desc limit offset as cross join inner on left outer is in between and like or case when then else end exists with recursive view over partition rows unbounded preceding current row following";
@@ -46,8 +49,13 @@ fn is_letter(c: int) -> bool {
     (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95
 }
 
-fn token(kind: Tok, text: string, num: int) -> Token {
-    Token { kind: kind, text: text, num: num }
+fn token(kind: Tok, text: string, num: int, at: usize, end: usize) -> Token {
+    Token { kind: kind, text: text, num: num, at: at as int, end: end as int }
+}
+
+/// The UTF-8 text of the bytes `from..to`, which start and end at characters.
+pub fn utf8(b: &[u8], from: usize, to: usize) -> string {
+    String::from_utf8_lossy(&b[from..to]).to_string()
 }
 
 /// The tokens of the script; the last one is `End`.
@@ -58,6 +66,7 @@ pub fn tokenize(src: &str) -> Vec<Token> {
     let mut out: Vec<Token> = Vec::new();
     let mut i: usize = 0;
     while i < n {
+        let start = i;
         let c = b[i] as int;
         let d: int = if i + 1 < n { b[i + 1] as int } else { 0 };
         if c == 32 || (c >= 9 && c <= 13) {
@@ -88,7 +97,7 @@ pub fn tokenize(src: &str) -> Vec<Token> {
             } else {
                 Tok::Name
             };
-            out.push(token(kind, s, 0));
+            out.push(token(kind, s, 0, start, i));
         } else if is_digit(c) {
             let mut num: int = 0;
             while i < n && is_digit(b[i] as int) {
@@ -98,24 +107,30 @@ pub fn tokenize(src: &str) -> Vec<Token> {
                 }
                 i += 1;
             }
-            out.push(token(Tok::Int, String::new(), num));
+            out.push(token(Tok::Int, String::new(), num, start, i));
         } else if c == 39 {
+            // the text is cut at quotes, which are never inside a character
             let mut s = String::new();
             let mut closed = false;
             i += 1;
+            let mut piece = i;
             while i < n && !closed {
                 if b[i] as int != 39 {
-                    s.push(b[i] as char);
                     i += 1;
                 } else if i + 1 < n && b[i + 1] as int == 39 {
-                    s.push('\'');
+                    s.push_str(&utf8(b, piece, i + 1));
                     i += 2;
+                    piece = i;
                 } else {
+                    s.push_str(&utf8(b, piece, i));
                     closed = true;
                     i += 1;
                 }
             }
-            out.push(token(if closed { Tok::Text } else { Tok::Bad }, s, 0));
+            if !closed {
+                s.push_str(&utf8(b, piece, n));
+            }
+            out.push(token(if closed { Tok::Text } else { Tok::Bad }, s, 0, start, i));
         } else {
             let two = (c == 124 && d == 124) || (c == 33 && d == 61) || (c == 60 && (d == 61 || d == 62)) || (c == 62 && d == 61);
             let mut s = String::new();
@@ -126,9 +141,9 @@ pub fn tokenize(src: &str) -> Vec<Token> {
             }
             i += 1;
             let known = two || "();,.*/%+-=<>".contains(s.as_str());
-            out.push(token(if known { Tok::Symbol } else { Tok::Bad }, s, 0));
+            out.push(token(if known { Tok::Symbol } else { Tok::Bad }, s, 0, start, i));
         }
     }
-    out.push(token(Tok::End, String::new(), 0));
+    out.push(token(Tok::End, String::new(), 0, n, n));
     out
 }

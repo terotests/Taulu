@@ -1,34 +1,143 @@
-//! Each statement, transactions, and the printed result.
+//! Each statement, transactions, locking and committing to the database file,
+//! and the printed result.
 
 use crate::ast::Statement;
 use crate::binder;
 use crate::catalog::{Catalog, View};
 use crate::eval::{eval, eval_all, Env};
 use crate::exec;
+use crate::journal::{Journal, Op};
 use crate::parser::Parser;
 use crate::plan::InsertSource;
 use crate::value::{Error, Row};
+use crate::vfs::Lock;
 use std::fmt::Write;
 
-/// Runs the statements of a script; gives what they print.
+/// Runs the statements of a script on an empty database in memory; gives what
+/// they print.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn run(script: &str) -> String {
-    let mut parser = Parser::new(script);
-    let mut catalog = Catalog::default();
     let mut out = String::new();
-    while let Some(statement) = parser.next_statement() {
-        let result = statement.and_then(|s| execute(&mut catalog, s));
-        match result {
-            Ok(text) => out.push_str(&text),
-            Err(kind) => {
-                let _ = writeln!(out, "error: {}", kind);
-            }
-        }
-    }
+    let _ = run_with(script, None, &mut |text| out.push_str(text));
     out
 }
 
+/// Runs the statements of a script, on the database file when a path is given,
+/// and prints each result as soon as it is there. `storage` when the file cannot
+/// be opened or is not a database; then nothing runs.
+pub fn run_with(script: &str, path: Option<&str>, print: &mut dyn FnMut(&str)) -> Result<(), Error> {
+    let mut engine = Engine { catalog: Catalog::default(), journal: None, pending: Vec::new() };
+    if let Some(path) = path {
+        let mut journal = Journal::open(path)?;
+        journal.take(Lock::Shared, &mut engine.catalog, &mut run_sql)?;
+        journal.release()?;
+        engine.journal = Some(journal);
+    }
+    let mut parser = Parser::new(script);
+    while let Some(statement) = parser.next_statement() {
+        let result = statement.and_then(|s| engine.statement(s, parser.statement_text()));
+        match result {
+            Ok(text) => print(&text),
+            Err(kind) => print(&format!("error: {}\n", kind)),
+        }
+    }
+    // A transaction still open leaves nothing in the file.
+    if let Some(journal) = &mut engine.journal {
+        let _ = journal.release();
+    }
+    Ok(())
+}
+
+/// Runs the statement of a `Q` op of the file.
+fn run_sql(catalog: &mut Catalog, sql: &str) {
+    let mut parser = Parser::new(sql);
+    while let Some(statement) = parser.next_statement() {
+        if let Ok(statement) = statement {
+            let _ = execute(catalog, statement, "", None);
+        }
+    }
+}
+
+struct Engine {
+    catalog: Catalog,
+    journal: Option<Journal>,
+    /// The changes of the open transaction, for the file.
+    pending: Vec<Op>,
+}
+
+impl Engine {
+    /// Runs a statement; with a file, under its lock, and commits to it.
+    fn statement(&mut self, statement: Statement, text: &str) -> Result<String, Error> {
+        let catalog = &mut self.catalog;
+        let Some(journal) = &mut self.journal else {
+            return execute(catalog, statement, text, None);
+        };
+        let open = catalog.in_transaction();
+        match statement {
+            Statement::Begin if !open => {
+                journal.take(Lock::Exclusive, catalog, &mut run_sql)?;
+                self.pending.clear();
+                execute(catalog, statement, text, None)
+            }
+            Statement::Commit if open => {
+                let written = journal.commit(&self.pending);
+                self.pending.clear();
+                let ended = match written {
+                    Ok(()) => catalog.commit(),
+                    Err(kind) => catalog.rollback().and(Err(kind)),
+                };
+                journal.release()?;
+                ended.map(|_| "ok\n".to_string())
+            }
+            Statement::Rollback if open => {
+                self.pending.clear();
+                let ended = catalog.rollback();
+                journal.release()?;
+                ended.map(|_| "ok\n".to_string())
+            }
+            Statement::Begin | Statement::Commit | Statement::Rollback => Err(Error::Transaction),
+            _ if open => execute(catalog, statement, text, Some(&mut self.pending)),
+            Statement::Query(_) => {
+                journal.take(Lock::Shared, catalog, &mut run_sql)?;
+                let result = execute(catalog, statement, text, None);
+                journal.release()?;
+                result
+            }
+            _ => {
+                journal.take(Lock::Exclusive, catalog, &mut run_sql)?;
+                catalog.begin()?;
+                let mut ops = Vec::new();
+                let mut result = execute(catalog, statement, text, Some(&mut ops));
+                if result.is_ok() {
+                    result = journal.commit(&ops).and(result);
+                }
+                match result {
+                    Ok(_) => catalog.commit()?,
+                    Err(_) => catalog.rollback()?,
+                }
+                journal.release()?;
+                result
+            }
+        }
+    }
+}
+
 /// Runs one statement. All errors come before the first change.
-fn execute(catalog: &mut Catalog, statement: Statement) -> Result<String, Error> {
+/// With `log` the changes it made are added to it, when it succeeds; `text` is the
+/// statement as written.
+fn execute(
+    catalog: &mut Catalog,
+    statement: Statement,
+    text: &str,
+    log: Option<&mut Vec<Op>>,
+) -> Result<String, Error> {
+    let definition = matches!(
+        statement,
+        Statement::CreateTable { .. }
+            | Statement::DropTable(_)
+            | Statement::CreateView { .. }
+            | Statement::DropView(_)
+    );
     match statement {
         Statement::CreateTable { name, columns } => {
             catalog.create_table(&name, binder::bind_columns(&columns)?)?;
@@ -67,11 +176,17 @@ fn execute(catalog: &mut Catalog, statement: Statement) -> Result<String, Error>
                 };
                 given.iter().map(fill).collect()
             };
-            return Ok(format!("inserted {}\n", catalog.insert(&table, rows)?));
+            let added = log.is_some().then(|| rows.clone());
+            let count = catalog.insert(&table, rows)?;
+            if let (Some(log), Some(added)) = (log, added) {
+                log.extend(added.into_iter().map(|row| Op::Add(table.clone(), row)));
+            }
+            return Ok(format!("inserted {}\n", count));
         }
         Statement::Update { table, set, filter } => {
             let plan = binder::bind_update(catalog, &table, &set, &filter)?;
             let mut changes = exec::matching(&table, &plan.joins, catalog)?;
+            let old: Option<Vec<Row>> = log.is_some().then(|| changes.iter().map(|(_, r)| r.clone()).collect());
             for (_, row) in &mut changes {
                 let mut new = row.to_vec();
                 let env = Env { rows: std::slice::from_ref(row), outer: None, catalog };
@@ -80,19 +195,32 @@ fn execute(catalog: &mut Catalog, statement: Statement) -> Result<String, Error>
                 }
                 *row = new.into();
             }
-            return Ok(format!("updated {}\n", catalog.update(&table, changes)?));
+            let new: Option<Vec<Row>> = log.is_some().then(|| changes.iter().map(|(_, r)| r.clone()).collect());
+            let count = catalog.update(&table, changes)?;
+            if let (Some(log), Some(old), Some(new)) = (log, old, new) {
+                log.extend(old.into_iter().map(|row| Op::Remove(table.clone(), row)));
+                log.extend(new.into_iter().map(|row| Op::Add(table.clone(), row)));
+            }
+            return Ok(format!("updated {}\n", count));
         }
         Statement::Delete { table, filter } => {
             let plan = binder::bind_update(catalog, &table, &[], &filter)?;
-            let places: Vec<u32> =
-                exec::matching(&table, &plan.joins, catalog)?.iter().map(|(p, _)| *p).collect();
-            return Ok(format!("deleted {}\n", catalog.delete(&table, &places)?));
+            let found = exec::matching(&table, &plan.joins, catalog)?;
+            let places: Vec<u32> = found.iter().map(|(p, _)| *p).collect();
+            let count = catalog.delete(&table, &places)?;
+            if let Some(log) = log {
+                log.extend(found.into_iter().map(|(_, row)| Op::Remove(table.clone(), row)));
+            }
+            return Ok(format!("deleted {}\n", count));
         }
         Statement::Query(query) => {
             let plan = binder::bind_query(catalog, &query)?;
             let rows = exec::run_query(&plan, None, catalog, None)?;
             return Ok(table_text(&plan.names, &rows));
         }
+    }
+    if let (Some(log), true) = (log, definition) {
+        log.push(Op::Sql(text.to_string()));
     }
     Ok("ok\n".to_string())
 }

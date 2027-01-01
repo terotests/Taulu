@@ -13,6 +13,10 @@ mod evaluate;
 mod exec;
 #[path = "../../ranger-rs/src/functions.rs"]
 mod functions;
+#[path = "../../ranger-rs/src/journal.rs"]
+mod journal;
+#[path = "../../ranger-rs/src/vfs.rs"]
+mod vfs;
 #[path = "../../ranger-rs/src/lexer.rs"]
 mod lexer;
 #[path = "../../ranger-rs/src/parser.rs"]

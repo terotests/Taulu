@@ -4,7 +4,7 @@ namespace taulu
 
 /// Why a statement failed; prints as the word after `error: `.
 @derive(Copy, Eq, Show)
-pub enum Kind { Syntax, Table, Column, Type, Aggregate, Arity, Constraint, Cardinality, Transaction }
+pub enum Kind { Syntax, Table, Column, Type, Aggregate, Arity, Constraint, Cardinality, Transaction, Storage }
 
 @derive(Copy)
 pub struct SqlError { kind: Kind }
@@ -20,6 +20,7 @@ pub fn Kind.word(k: Kind) -> str {
         .Constraint => "constraint"
         .Cardinality => "cardinality"
         .Transaction => "transaction"
+        .Storage => "storage"
     }
 }
 
@@ -35,7 +36,8 @@ pub enum Value {
 @derive(Copy, Eq, Show)
 pub enum Ty { Int, Text, Untyped }
 
-/// The order of ORDER BY: NULL, then integers, then texts by character code.
+/// The order of ORDER BY: NULL, then integers, then texts by code point, which is the order of
+/// their UTF-8 bytes.
 pub fn compare(a: Value, b: Value) -> Ordering {
     match a {
         .Int(x) => match b {

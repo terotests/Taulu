@@ -52,6 +52,7 @@ class BinderTest {
   }
 
   sfn all:void (t:Check) {
+    BinderTest.recursion(t)
     BinderTest.outputs(t)
     BinderTest.tables(t)
     BinderTest.columns(t)
@@ -272,5 +273,34 @@ class BinderTest {
     def qb:QueryPlan (unwrap b.query)
     t.yes("a subquery with an outer column is correlated" qa.correlated)
     t.no("a subquery without one is not" qb.correlated)
+  }
+
+  ; Does the SELECT read its recursive WITH name only as far as its LIMIT needs?
+  sfn streams:boolean (sql:string) {
+    def f:Fixture (BinderTest.fixture())
+    def p:QueryPlan (f.plan(sql))
+    def s:SelectPlan (itemAt p.selects 0)
+    return s.stream
+  }
+
+  sfn recursion:void (t:Check) {
+    def with:string "WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) "
+    t.yes("a SELECT with LIMIT that reads a recursive name alone stops it" BinderTest.streams((with + "SELECT n FROM r LIMIT 2")))
+    t.yes("an alias and WHERE keep it so" BinderTest.streams((with + "SELECT x.n * 2 FROM r x WHERE x.n > 1 LIMIT 2 OFFSET 1")))
+    t.no("without LIMIT it does not" BinderTest.streams((with + "SELECT n FROM r WHERE n < 3")))
+    t.no("ORDER BY reads all" BinderTest.streams((with + "SELECT n FROM r ORDER BY n LIMIT 2")))
+    t.no("DISTINCT reads all" BinderTest.streams((with + "SELECT DISTINCT n FROM r LIMIT 2")))
+    t.no("an aggregate reads all" BinderTest.streams((with + "SELECT COUNT(*) FROM r LIMIT 2")))
+    t.no("GROUP BY reads all" BinderTest.streams((with + "SELECT n FROM r GROUP BY n LIMIT 2")))
+    t.no("a window function reads all" BinderTest.streams((with + "SELECT ROW_NUMBER() OVER () FROM r LIMIT 2")))
+    t.no("a join reads all" BinderTest.streams((with + "SELECT 1 FROM r, u LIMIT 2")))
+    t.no("a name that is not recursive is read as before" BinderTest.streams("WITH a AS (SELECT 1 n) SELECT n FROM a LIMIT 1"))
+    def f:Fixture (BinderTest.fixture())
+    def p:QueryPlan (f.plan("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r LIMIT 3 OFFSET 2) SELECT n FROM r"))
+    def s:SelectPlan (itemAt p.selects 0)
+    def sp:SourcePlan (itemAt s.sources 0)
+    def c:CtePlan (unwrap sp.cte)
+    t.equal("the LIMIT of a recursive query is its own" ((to_string c.limit) + "," + (to_string c.offset)) "3,2")
+    t.equal("a recursive query with LIMIT binds" BinderTest.error("WITH RECURSIVE r (n) AS (SELECT 1 UNION SELECT n + 1 FROM r LIMIT 1) SELECT n FROM r") "ok")
   }
 }

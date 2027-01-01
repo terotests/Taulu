@@ -13,6 +13,7 @@ class FunctionsTest {
   }
 
   sfn all:void (t:Check) {
+    FunctionsTest.texts(t)
     def n:Value (Val.nul())
     def one:Value (Val.int(1))
     def a:Value (Val.text("a"))
@@ -64,5 +65,26 @@ class FunctionsTest {
     t.no("an empty pattern matches nothing else" FunctionsTest.like("a" ""))
     t.yes("there is no escape character" FunctionsTest.like("a\\xb" "a\\%b"))
     t.equal("LIKE with NULL is NULL" Val.show(Funcs.like(n a)) "NULL")
+  }
+
+  sfn one:string (op:Op s:string) {
+    return Val.show(Funcs.unary(op Val.text(s)))
+  }
+
+  ; Characters are code points; only ASCII letters have a case.
+  sfn texts:void (t:Check) {
+    t.equal("LENGTH counts characters" FunctionsTest.one(Op.Length "äö€😀") "4")
+    t.equal("SUBSTR counts characters" FunctionsTest.sub("äö€😀" 2 2) "ö€")
+    t.equal("SUBSTR takes a character above U+FFFF whole" FunctionsTest.sub("a😀b" 2 1) "😀")
+    t.equal("SUBSTR past the end is empty" FunctionsTest.sub("ä😀" 3 1) "")
+    t.equal("UPPER leaves other characters as they are" FunctionsTest.one(Op.Upper "äa") "äA")
+    t.equal("LOWER leaves other characters as they are" FunctionsTest.one(Op.Lower "ÄA") "Äa")
+    t.no("LIKE does not fold non-ASCII letters" FunctionsTest.like("ä" "Ä"))
+    t.yes("LIKE folds ASCII letters next to other characters" FunctionsTest.like("äB" "äb"))
+    t.yes("_ matches one character of two bytes" FunctionsTest.like("ä" "_"))
+    t.yes("_ matches one character above U+FFFF" FunctionsTest.like("😀" "_"))
+    t.no("_ does not match two characters" FunctionsTest.like("äö" "_"))
+    t.yes("% matches a run of characters" FunctionsTest.like("x€😀y" "x%y"))
+    t.yes("% and _ together count characters" FunctionsTest.like("😀😀a" "%_a"))
   }
 }

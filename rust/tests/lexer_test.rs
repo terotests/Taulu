@@ -33,3 +33,6 @@ case!(unknown_characters_are_bad, tokenize("? | !"), vec![Bad, Bad, Bad]);
 case!(a_text_without_end_is_bad, tokenize("'a; b"), vec![Bad]);
 case!(a_name_cannot_begin_with_a_digit, tokenize("12ab"), vec![Bad]);
 case!(newlines_and_tabs_separate_tokens, tokenize("a\n\tb\r\n"), vec![name("a"), name("b")]);
+case!(a_text_may_hold_any_utf8, tokenize("'äö€😀'"), vec![text("äö€😀")]);
+case!(a_character_beyond_ascii_outside_a_text_is_bad, tokenize("ä").iter().all(|t| *t == Bad), true);
+case!(tokens_know_where_they_are, located("ab 'ä' <=").1, vec![(0, 2), (3, 7), (8, 10)]);

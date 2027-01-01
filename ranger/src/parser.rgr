@@ -8,8 +8,10 @@ class Parser {
   def p:int 0
   def failed:boolean false
   def endToken:Token
+  def src:string ""
 
   Constructor (script:string) {
+    src = script
     def lx:Lexer (new Lexer)
     toks = (lx.scan(script))
     endToken = (new Token)
@@ -102,7 +104,13 @@ class Parser {
       none.kind = SK.End
       return none
     }
+    def from:int p
     def st:Stmt (this.statement())
+    if ((false == failed) && (p > from)) {
+      def a:Token (itemAt toks from)
+      def b:Token (itemAt toks (p - 1))
+      st.text = (substring src a.start b.stop)
+    }
     def stop:Token (this.peekAt(0))
     if ((stop.kind != TK.End) && (false == this.isSym(";"))) { this.fail() }
     if failed {

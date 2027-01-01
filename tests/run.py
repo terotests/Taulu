@@ -14,10 +14,10 @@ OUT = os.path.join(HERE, '..', 'out')
 
 def run(cmd, sql, timeout=60):
     with tempfile.TemporaryDirectory() as d:
-        open(d + '/input.sql', 'w').write(sql); t = time.time()
+        open(d + '/input.sql', 'w', encoding='utf-8').write(sql); t = time.time()
         try: r = subprocess.run(cmd, cwd=d, capture_output=True, timeout=timeout)
         except subprocess.TimeoutExpired: return [], 'timeout', timeout
-    text = r.stdout.decode('latin1'); lines = text.split('\n')
+    text = r.stdout.decode('utf-8', 'replace'); lines = text.split('\n')
     return lines[:-1] if lines[-1] == '' else lines, '' if r.returncode == 0 else f'exit {r.returncode}: {r.stderr[-300:].decode("latin1")}', time.time() - t
 
 def split(lines):
@@ -35,7 +35,7 @@ def same(got, want, ordered):
 
 def tests(seeds):
     """(name, sql, [(statement, expected lines, ordered)])"""
-    yield 'example', open(HERE + '/example.sql').read(), [('', g, False) for g in split(open(HERE + '/example.txt').read().rstrip('\n').split('\n'))]
+    yield 'example', open(HERE + '/example.sql', encoding='utf-8').read(), [('', g, False) for g in split(open(HERE + '/example.txt', encoding='utf-8').read().rstrip('\n').split('\n'))]
     for name, sql, want in cases.CASES:
         yield name, cases.SETUP + '\n' + sql + ';\n', [None] * 5 + [(sql, w if isinstance(w, list) else [w], True) for w in want]
     with Pool() as p:

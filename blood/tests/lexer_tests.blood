@@ -34,3 +34,10 @@ test "lexer: operators of one character" { assert show_toks("<>+-*/%=(.)") == "<
 test "lexer: an unknown character is bad" { assert show_toks("a # b") == "N:a bad N:b end" }
 test "lexer: a lone | is bad" { assert show_toks("a|b") == "N:a bad N:b end" }
 test "lexer: a text without an end is bad" { assert show_toks("1 'abc; 2") == "I:1 bad end" }
+test "lexer: a text may hold any UTF-8" { assert show_toks("'äö€😀'") == "T:äö€😀 end" }
+test "lexer: a letter outside ASCII is bad outside a text" { assert show_toks("ä") == "bad bad end" }
+test "lexer: spans say where each token is" {
+    let spans: Vec<u64> = []
+    let _ = scan("ab  'ä' ;", mut spans)
+    assert std.text.join(spans.map { x => "$x" }, " ") == "0 2 4 8 9 10 10 10"
+}

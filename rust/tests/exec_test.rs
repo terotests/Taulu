@@ -63,6 +63,8 @@ const DATA: &str = "
     CREATE TABLE none (x INT);
     CREATE TABLE e (a INT, b INT);
     INSERT INTO e VALUES (1, 2), (2, 3), (3, 4), (4, 2);
+    CREATE TABLE tr (up INT, dn INT);
+    INSERT INTO tr VALUES (1, 2), (1, 3), (2, 4), (3, 5), (2, 6), (5, 7);
     CREATE VIEW heavy (who, total) AS SELECT pid, SUM(qty) FROM o GROUP BY pid;
     CREATE VIEW big AS SELECT who FROM heavy WHERE total > 3;";
 
@@ -168,6 +170,19 @@ case!(recursive_union_stops_in_a_cycle, set("WITH RECURSIVE r (n) AS (SELECT 1 U
 case!(recursive_union_drops_duplicates_of_the_first, set("WITH RECURSIVE r (n) AS (SELECT k FROM g UNION SELECT n FROM r) SELECT n FROM r"), "1 2 NULL");
 case!(recursive_union_all_keeps_duplicates, set("WITH RECURSIVE r (n) AS (SELECT a FROM e WHERE b = 2 UNION ALL SELECT b FROM e JOIN r ON a = n WHERE n > 2) SELECT n FROM r"), "1 2 4");
 case!(recursion_with_left_join, set("WITH RECURSIVE r (n) AS (SELECT 3 UNION ALL SELECT b FROM r LEFT JOIN e ON a = n AND b = 4 WHERE n IS NOT NULL) SELECT n FROM r"), "3 4 NULL");
+case!(recursive_limit_skips_the_offset_and_stops, list("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r LIMIT 3 OFFSET 2) SELECT n FROM r"), "3 4 5");
+case!(recursive_limit_zero_gives_no_rows, list("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r LIMIT 0) SELECT n FROM r"), "");
+case!(recursive_limit_larger_than_the_result, list("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3 LIMIT 9) SELECT n FROM r"), "1 2 3");
+case!(recursive_limit_counts_rows_after_union_drops_duplicates, list("WITH RECURSIVE r (n) AS (SELECT 1 UNION SELECT n % 3 + 1 FROM r LIMIT 5) SELECT n FROM r"), "1 2 3");
+case!(recursive_rows_come_children_of_a_row_before_the_next_rows_children, list("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT dn FROM tr JOIN r ON up = n LIMIT 7) SELECT n FROM r"), "1 2 3 4 6 5 7");
+case!(recursive_rows_in_order_when_the_name_is_joined_last, list("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT dn FROM tr LEFT JOIN r ON up = n WHERE n IS NOT NULL) SELECT n FROM r"), "1 2 3 4 6 5 7");
+case!(a_limit_on_the_reader_stops_endless_recursion, list("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT n FROM r WHERE n % 3 = 0 LIMIT 3 OFFSET 1"), "6 9 12");
+case!(a_limit_on_the_reader_with_an_alias, list("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n * 2 FROM r) SELECT x.n FROM r AS x LIMIT 4"), "1 2 4 8");
+case!(a_reader_limit_zero_gives_no_rows, list("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT n FROM r LIMIT 0"), "");
+case!(a_scalar_subquery_stops_endless_recursion, list("SELECT (WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT n FROM r WHERE n > 4 LIMIT 1)"), "5");
+case!(a_reader_limit_keeps_the_order_made, list("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT dn FROM tr JOIN r ON up = n) SELECT n FROM r LIMIT 5"), "1 2 3 4 6");
+case!(both_limits_together, list("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r LIMIT 4 OFFSET 1) SELECT n FROM r LIMIT 2 OFFSET 1"), "3 4");
+case!(a_grouped_reader_of_a_limited_recursion, list("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r LIMIT 4) SELECT SUM(n) FROM r"), "10");
 case!(recursive_before_a_plain_list, list("WITH RECURSIVE x AS (SELECT 1 AS n UNION SELECT 1) SELECT n FROM x"), "1");
 case!(a_view_runs_its_query, set("SELECT * FROM heavy"), "1|4 3|7 NULL|2");
 case!(a_view_uses_another, set("SELECT name FROM big JOIN p ON id = who"), "ann cy");

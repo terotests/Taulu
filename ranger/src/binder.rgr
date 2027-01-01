@@ -508,6 +508,8 @@ class Binder {
     d.cols = (this.columnNames(w.cols fp))
     def op:SetOpRef (itemAt q.ops 0)
     cp.all = (op.op == SetOp.UnionAll)
+    cp.limit = q.limit
+    cp.offset = q.offset
     if (error != "") { return d }
     def step:Query (new Query)
     push step.selects (itemAt q.selects 1)
@@ -581,8 +583,21 @@ class Binder {
     sp.aggs = s.aggs
     sp.wins = s.wins
     if (error == "") { jp.run(sp) }
+    sp.stream = (single && this.streams(sel q s sp))
     if (s.outerUses > 0) { plan.correlated = true }
     push plan.selects sp
+  }
+
+  ; Does a SELECT with LIMIT read a recursive WITH name alone, in the order its
+  ; rows are made, so that making them can stop at the LIMIT?
+  fn streams:boolean (sel:Select q:Query s:Scope sp:SelectPlan) {
+    if ((q.limit < 0) || (((array_length q.order) > 0) || ((array_length s.sources) != 1))) { return false }
+    if (sel.distinct || (sp.grouped || ((array_length sp.wins) > 0))) { return false }
+    def b:Bound (itemAt s.sources 0)
+    def src:SourcePlan (unwrap b.plan)
+    if ((src.kind != 2) || (null? src.cte)) { return false }
+    def c:CtePlan (unwrap src.cte)
+    return (!null? c.step)
   }
 
   ; Is the query grouped, by what, and HAVING.

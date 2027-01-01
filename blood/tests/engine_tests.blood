@@ -56,3 +56,112 @@ test "engine: a join and a correlated lookup over 20000 rows are not quadratic" 
     s.push("SELECT COUNT(*) FROM b JOIN b c ON b.x = c.x; SELECT SUM((SELECT c.x FROM b c WHERE c.id = b.x)) FROM b;")
     assert printed(s) == "ok/inserted 20000/?/20000/(1 rows)/?/200010000/(1 rows)"
 }
+test "engine: UPDATE and DELETE find rows by a key that is an expression" {
+    assert after_setup("UPDATE t SET a = 5 WHERE id % 2 = 0; DELETE FROM t WHERE id + 0 = 1; $DUMP") == "updated 1/deleted 1/id|a|b/2|5|NULL/(1 rows)"
+}
+test "engine: UTF-8 text is printed byte for byte" { assert printed("SELECT 'äö€😀', LENGTH('äö€😀'), SUBSTR('äö€😀', 2, 2), UPPER('äa');") == "?|?|?|?/äö€😀|4|ö€|äA/(1 rows)" }
+test "engine: LIKE and comparison of UTF-8 text" { assert printed("SELECT 'ä' LIKE 'Ä', 'ä' LIKE '_', '😀' < '！';") == "?|?|?/0|1|0/(1 rows)" }
+test "engine: equal UTF-8 texts group and clash as one" {
+    assert printed("CREATE TABLE u (s TEXT UNIQUE); INSERT INTO u VALUES ('é'), ('e'); INSERT INTO u VALUES ('é'); SELECT COUNT(DISTINCT s) FROM u;") == "ok/inserted 2/error: constraint/?/2/(1 rows)"
+}
+test "engine: a recursive query ends at its LIMIT" { assert printed("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r LIMIT 3 OFFSET 2) SELECT n FROM r;") == "n/3/4/5/(3 rows)" }
+test "engine: the LIMIT of the reading query ends a recursion" { assert printed("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT n FROM r WHERE n % 3 = 0 LIMIT 3 OFFSET 1;") == "n/6/9/12/(3 rows)" }
+
+/// Runs each script in turn against one database file in a temporary folder, and joins what they print.
+priv fn stored(scripts: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs } {
+    let dir = std.test.TempDir.with_prefix("engine") catch { std.sys.IoError { .. } => return "no folder" }
+    let out: Vec<str> = []
+    let path = dir.join("db.taulu") ?? ""
+    for s in scripts {
+        let text = match try run_file(s, path) {
+            .Ok(x) => x
+            .Err(e) => "error: ${e.kind.word()}\n"
+        }
+        out.push(std.text.join(text.trim().split("\n"), "/"))
+    }
+    std.test.TempDir.close_quiet(move dir)
+    std.text.join(out, " | ")
+}
+
+/// The bytes of the database file after running the scripts.
+priv fn file_after(scripts: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs } {
+    let dir = std.test.TempDir.with_prefix("engine") catch { std.sys.IoError { .. } => return "no folder" }
+    let path = dir.join("db.taulu") ?? ""
+    for s in scripts { let _ = try run_file(s, path) }
+    let text = std.sys.Fs.read_text(path) ?? "unreadable"
+    std.test.TempDir.close_quiet(move dir)
+    text
+}
+
+priv const SETUP: str = "CREATE TABLE t (id INT PRIMARY KEY, a INT DEFAULT 7, b TEXT UNIQUE); INSERT INTO t VALUES (1, 10, 'x'), (2, NULL, 'ä\n😀 y');"
+
+test "engine: a script run in parts against one file gives what it gives in one run" {
+    let parts: Vec<str> = [
+        SETUP, "UPDATE t SET a = a + 1; CREATE VIEW v AS SELECT id, b FROM t;",
+        "BEGIN; DELETE FROM t WHERE id = 1; INSERT INTO t (id, b) VALUES (3, 'z'); COMMIT;", "DROP VIEW v; $DUMP",
+    ]
+    let whole = printed(std.text.join(parts, " "))
+    provide { std.sys.Host } { assert stored(parts).replace(" | ", "/") == whole }
+}
+test "engine: a new file starts with taulu 1 and keeps each commit as a record" {
+    let q = "Q T22:CREATE TABLE t (a INT)\n"
+    let want = "taulu 1\nR 29 ${checksum(q)}\n${q}R 7 ${checksum("+ t I1\n")}\n+ t I1\n"
+    provide { std.sys.Host } { assert file_after(["CREATE TABLE t (a INT); INSERT INTO t VALUES (1);"]) == want }
+}
+test "engine: queries and failed statements write nothing" {
+    provide { std.sys.Host } { assert file_after(["SELECT 1; CREATE TABLE t (a INT PRIMARY KEY); INSERT INTO t VALUES (1), (1); SELECT nope;"]).split("\nR ").len() == 2 }
+}
+test "engine: ROLLBACK and an open transaction leave nothing in the file" {
+    let want = "ok/inserted 2 | ok/deleted 2/ok/ok/inserted 1 | ?/2/(1 rows)"
+    provide { std.sys.Host } { assert stored([SETUP, "BEGIN; DELETE FROM t; ROLLBACK; BEGIN; INSERT INTO t VALUES (5, 5, 'e');", "SELECT COUNT(*) FROM t;"]) == want }
+}
+test "engine: a transaction that changed nothing appends no record" {
+    provide { std.sys.Host } { assert file_after(["CREATE TABLE t (a INT); BEGIN; SELECT * FROM t; INSERT INTO t VALUES ('x'); COMMIT;"]).split("\nR ").len() == 2 }
+}
+test "engine: the output with a file is the output without one" {
+    let script = "$SETUP SELECT b, LENGTH(b) FROM t ORDER BY id; BEGIN; BEGIN; UPDATE t SET id = 1; COMMIT; COMMIT;"
+    let want = printed(script)
+    provide { std.sys.Host } { assert stored([script]) == want }
+}
+test "engine: a file that is not a database is a storage error" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("bad.taulu")?
+        std.sys.write_text(path, "hello\n")?
+        assert (try run_file("SELECT 1;", path)) is .Err(e) && e.kind == .Storage
+    }
+}
+test "engine: a torn last record is ignored and cut away by the next writer" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("db.taulu")?
+        let _ = run_file("CREATE TABLE t (a INT);", path)?
+        let good = std.sys.Fs.read_text(path)?
+        let torn = good.clone()
+        torn.push("R 7 1\n+ t I")
+        std.sys.write_text(path, torn)?
+        assert run_file("SELECT COUNT(*) FROM t;", path)? == "?\n0\n(1 rows)\n"
+        let _ = run_file("INSERT INTO t VALUES (2);", path)?
+        good.push("R 7 ${checksum("+ t I2\n")}\n+ t I2\n")
+        assert std.sys.Fs.read_text(path)? == good
+    }
+}
+test "engine: a process reads what another appended since it last read the file" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("db.taulu")?
+        let _ = run_file("CREATE TABLE t (a INT);", path)?
+        let db = Catalog.new()
+        let store = Store { file: DbFile.open(path)?, end: 0, locked: false }
+        open_store(mut store, mut db)?
+        store.file.unlock()?
+        let _ = run_file("INSERT INTO t VALUES (4), (5);", path)?
+        lock(mut store, mut db, .Shared)?
+        unlock(mut store)?
+        store.file.close()
+        assert db.tables[0].rows.len() == 2
+    }
+}

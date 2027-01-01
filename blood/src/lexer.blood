@@ -58,11 +58,20 @@ priv fn text_end(src: [u8], from: u64) -> Option<u64> {
 
 /// The tokens of `script`; the last one is `End`.
 pub fn tokenize(script: str) -> Vec<Tok> {
+    let spans: Vec<u64> = []
+    scan(script, mut spans)
+}
+
+/// The tokens of `script`, and in `spans` where each starts and ends in it, in bytes: token `k`
+/// is `script[spans[2k]..spans[2k + 1]]`.
+pub fn scan(script: str, mut spans: Vec<u64>) -> Vec<Tok> {
     let src: [u8] = script
     let out: Vec<Tok> = []
     let i: u64 = 0
     let n = src.len()
     while i < n {
+        let start = i
+        let count = out.len()
         let c = src[i]
         if c == ' ' || c == '\n' || c == '\t' || c == '\r' {
             i += 1
@@ -102,7 +111,13 @@ pub fn tokenize(script: str) -> Vec<Tok> {
                 i += 1
             }
         }
+        if out.len() > count {
+            spans.push(start)
+            spans.push(i)
+        }
     }
     out.push(.End)
+    spans.push(n)
+    spans.push(n)
     out
 }

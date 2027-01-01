@@ -223,3 +223,18 @@ test "parser: aggregates are counted outside subqueries and windows" {
     let p = Parser.new("SUM(a) + (SELECT SUM(b)) + SUM(COUNT(*)) OVER (ORDER BY MAX(c))")
     assert count_aggregates(expr(mut p, 0)?, false) == 3
 }
+test "parser: the text of a statement is as written, without its ;" {
+    let p = Parser.new("  ;CREATE TABLE t (a TEXT DEFAULT 'x;y')  ;SELECT 1")
+    let _ = next_statement(mut p)?
+    assert p.statement_text() == "CREATE TABLE t (a TEXT DEFAULT 'x;y')"
+}
+test "parser: the text of the last statement without ;" {
+    let p = Parser.new("DROP VIEW v;\nDROP  TABLE  t")
+    let _ = next_statement(mut p)?
+    let _ = next_statement(mut p)?
+    assert p.statement_text() == "DROP  TABLE  t"
+}
+test "parser: LIMIT ends a recursive WITH query" {
+    let q = parse_query("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r LIMIT 3 OFFSET 2) SELECT n FROM r")?
+    assert q.with[0].q.limit == .Some(3) && q.with[0].q.offset == 2
+}

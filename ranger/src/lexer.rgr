@@ -6,6 +6,9 @@ class Token {
   def kind:TK TK.End
   def text:string ""
   def num:int 0
+  ; where it is in the script: units from start up to stop
+  def start:int 0
+  def stop:int 0
 }
 
 class Lexer {
@@ -64,7 +67,11 @@ class Lexer {
             pos = (pos + 1)
           }
         } {
+          def begin:int pos
           this.token(c)
+          def t:Token (itemAt toks ((array_length toks) - 1))
+          t.start = begin
+          t.stop = pos
         }
       }
     }

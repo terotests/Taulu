@@ -9,9 +9,12 @@ use crate::value::{text, Op, Ty, Value};
 /// The level of an operand of `||`.
 const UNARY_LEVEL: int = 8;
 
+/// `start` is the first token of the last statement read.
 pub struct Parser {
+    src: string,
     toks: Vec<Token>,
     pos: usize,
+    start: usize,
 }
 
 fn syntax() -> string {
@@ -28,7 +31,7 @@ fn need(ok: bool) -> Result<bool, string> {
 
 impl Parser {
     pub fn new(src: &str) -> Parser {
-        Parser { toks: tokenize(src), pos: 0 }
+        Parser { src: src.to_string(), toks: tokenize(src), pos: 0, start: 0 }
     }
 
     // ---- tokens
@@ -99,9 +102,17 @@ impl Parser {
 
     /// The next statement with its `;`.
     pub fn statement(&mut self) -> Result<Statement, string> {
+        self.start = self.pos;
         let s = self.statement_body()?;
         need(self.symbol(";"))?;
         Ok(s)
+    }
+
+    /// The last statement read, as written, without its `;`.
+    pub fn text(&self) -> string {
+        let from = self.toks[self.start].at as usize;
+        let to = self.toks[self.pos - 2].end as usize;
+        self.src[from..to].to_string()
     }
 
     /// After a syntax error: moves to after the next `;`.

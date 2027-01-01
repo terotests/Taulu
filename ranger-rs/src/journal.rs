@@ -1,0 +1,397 @@
+//! The file format: encoding a transaction's changes as a record, reading the
+//! records after an offset (a torn last one left out), applying a record to
+//! the catalog.
+//!
+//! The file is `taulu 1` and a line break, then one record per committed
+//! transaction: `R <length> <check>`, a line break and `length` bytes of ops,
+//! each ending with a line break. An op is `Q <text>` (a CREATE or DROP as
+//! written), `+ <table> <value> ...` (a row added) or `- <table> <value> ...`
+//! (a row with these values removed). A value is `N`, `I<decimal>` or
+//! `T<bytes>:<text>`.
+use ranger::prelude::*;
+
+use crate::catalog::{Catalog, Changes};
+use crate::value;
+use crate::value::{KeyTable, Row, Value};
+use crate::vfs;
+use crate::vfs::Disk;
+
+pub const HEADER: &str = "taulu 1\n";
+
+/// The kinds of ops.
+pub const SCHEMA: int = 81;
+pub const ADD: int = 43;
+pub const REMOVE: int = 45;
+
+/// The checksum of bytes: `check * 31 + b` for each byte, modulo 65521.
+pub fn checksum(b: &[u8], from: usize, to: usize) -> int {
+    let mut check: int = 0;
+    for i in from..to {
+        check = (check * 31 + b[i] as int) % 65521;
+    }
+    check
+}
+
+// ---- writing
+
+fn put_value(out: &mut String, v: &Value) {
+    match v {
+        Value::Null => out.push('N'),
+        Value::Int(n) => out.push_str(&format!("I{}", n)),
+        Value::Text(s) => {
+            out.push_str(&format!("T{}:", s.as_bytes().len()));
+            out.push_str(s);
+        }
+    }
+}
+
+/// `Q <text>`: a CREATE or DROP statement as written.
+pub fn schema_op(text: &str) -> string {
+    let mut out = String::new();
+    out.push_str("Q ");
+    put_value(&mut out, &value::text(text));
+    out.push('\n');
+    out
+}
+
+/// `+ <table> <value> ...` or `- <table> <value> ...`.
+pub fn row_op(kind: int, table: &str, row: &Row) -> string {
+    let mut out = String::new();
+    out.push(if kind == ADD { '+' } else { '-' });
+    out.push(' ');
+    out.push_str(table);
+    for v in row.v.iter() {
+        out.push(' ');
+        put_value(&mut out, v);
+    }
+    out.push('\n');
+    out
+}
+
+/// What a statement did to a table: the rows it removed, then the rows it added.
+pub fn row_ops(table: &str, changes: &Changes) -> string {
+    let mut out = String::new();
+    for r in changes.removed.iter() {
+        out.push_str(&row_op(REMOVE, table, r));
+    }
+    for r in changes.added.iter() {
+        out.push_str(&row_op(ADD, table, r));
+    }
+    out
+}
+
+/// The record of a transaction whose ops are `payload`.
+pub fn record(payload: &str) -> string {
+    let b = payload.as_bytes();
+    let mut out = format!("R {} {}\n", b.len(), checksum(b, 0, b.len()));
+    out.push_str(payload);
+    out
+}
+
+/// Appends the record of `payload` to a file whose records end at `end`,
+/// after cutting away a torn record behind them, and flushes it to the disk.
+/// The new end, or -1 when it failed (and then nothing is left of it).
+pub fn append_record(d: &Disk, end: int, payload: &str) -> int {
+    let rec = record(payload);
+    if vfs::size(d) != end && !vfs::cut(d, end) {
+        return -1;
+    }
+    if !vfs::append(d, &rec) || !vfs::flush(d) {
+        vfs::cut(d, end);
+        return -1;
+    }
+    end + rec.as_bytes().len() as int
+}
+
+// ---- reading
+
+/// NULL, also where a value is broken.
+fn nothing() -> Value {
+    Value::Null
+}
+
+// (a value made inside a method of `Reader` comes out broken in JavaScript)
+fn integer(n: int) -> Value {
+    Value::Int(n)
+}
+
+/// A reader of what the file has after `offset`.
+pub fn read_after(d: &Disk, offset: int) -> Reader {
+    Reader::new(&vfs::read(d, offset), offset)
+}
+
+/// An op read from a record: `row` for `+` and `-`, `text` for `Q`.
+pub struct Op {
+    pub kind: int,
+    pub table: string,
+    pub text: string,
+    pub row: Row,
+}
+
+/// Reads the records of the bytes of a file from offset `base` on. `end` is
+/// the offset after the last whole record read so far; reading stops at the
+/// end or at a torn record.
+pub struct Reader {
+    b: Vec<u8>,
+    pos: usize,
+    base: int,
+    pub end: int,
+}
+
+impl Reader {
+    pub fn new(data: &str, base: int) -> Reader {
+        Reader { b: data.as_bytes().to_vec(), pos: 0, base: base, end: base }
+    }
+
+    /// Reads the first line of the file; false when it is not a database.
+    pub fn header(&mut self) -> bool {
+        let h = HEADER.as_bytes();
+        if self.b.len() < h.len() {
+            return false;
+        }
+        for i in 0..h.len() {
+            if self.b[i] != h[i] {
+                return false;
+            }
+        }
+        self.pos = h.len();
+        self.end = self.base + self.pos as int;
+        true
+    }
+
+    /// A decimal number ending at `stop`, or -1.
+    fn number(&mut self, stop: u8) -> int {
+        let mut n: int = 0;
+        let mut digits = 0;
+        while self.pos < self.b.len() && self.b[self.pos] >= 48 && self.b[self.pos] <= 57 && digits < 12 {
+            n = n * 10 + (self.b[self.pos] as int - 48);
+            self.pos += 1;
+            digits += 1;
+        }
+        if digits == 0 || self.pos >= self.b.len() || self.b[self.pos] != stop {
+            return -1;
+        }
+        self.pos += 1;
+        n
+    }
+
+    /// The ops of the next record, or None at the end or at a torn record.
+    pub fn next(&mut self) -> Option<Vec<Op>> {
+        if self.pos + 2 > self.b.len() || self.b[self.pos] != 82 || self.b[self.pos + 1] != 32 {
+            return None;
+        }
+        self.pos += 2;
+        let length = self.number(32);
+        let check = if length < 0 { -1 } else { self.number(10) };
+        if check < 0 || self.pos as int + length > self.b.len() as int {
+            return None;
+        }
+        let from = self.pos;
+        let to = from + length as usize;
+        if checksum(&self.b, from, to) != check {
+            return None;
+        }
+        let mut ops: Vec<Op> = Vec::new();
+        while self.pos < to {
+            match self.op(to) {
+                Some(op) => ops.push(op),
+                None => return None,
+            }
+        }
+        self.end = self.base + to as int;
+        Some(ops)
+    }
+
+    /// One op that ends before `to`.
+    fn op(&mut self, to: usize) -> Option<Op> {
+        if self.pos + 2 > to || self.b[self.pos + 1] != 32 {
+            return None;
+        }
+        let kind = self.b[self.pos] as int;
+        self.pos += 2;
+        let mut op = Op { kind: kind, table: String::new(), text: String::new(), row: value::row(vec![]) };
+        if kind == SCHEMA {
+            match self.field(to) {
+                Value::Text(s) => op.text = s.to_string(),
+                _ => return None,
+            }
+        } else if kind == ADD || kind == REMOVE {
+            let start = self.pos;
+            while self.pos < to && self.b[self.pos] != 32 && self.b[self.pos] != 10 {
+                self.pos += 1;
+            }
+            op.table = crate::lexer::utf8(&self.b, start, self.pos);
+            let mut v: Vec<Value> = Vec::new();
+            while self.pos < to && self.b[self.pos] == 32 {
+                self.pos += 1;
+                v.push(self.field(to));
+            }
+            op.row = value::row(v);
+        } else {
+            return None;
+        }
+        if self.pos >= to || self.b[self.pos] != 10 {
+            return None;
+        }
+        self.pos += 1;
+        Some(op)
+    }
+
+    /// A value; a broken one leaves `pos` where the line break is looked for.
+    fn field(&mut self, to: usize) -> Value {
+        if to <= self.pos {
+            return nothing();
+        }
+        let c = self.b[self.pos];
+        self.pos += 1;
+        if c == 73 {
+            let negative = self.pos < to && self.b[self.pos] == 45;
+            if negative {
+                self.pos += 1;
+            }
+            let mut n: int = 0;
+            while self.pos < to && self.b[self.pos] >= 48 && self.b[self.pos] <= 57 {
+                n = n * 10 + (self.b[self.pos] as int - 48);
+                self.pos += 1;
+            }
+            if negative {
+                n = -n;
+            }
+            return integer(n);
+        }
+        if c == 84 {
+            let n = self.number(58);
+            if n < 0 || self.pos as int + n > to as int {
+                self.pos = to;
+                return nothing();
+            }
+            let start = self.pos;
+            self.pos += n as usize;
+            return value::text(&crate::lexer::utf8(&self.b, start, self.pos));
+        }
+        nothing()
+    }
+}
+
+// ---- applying
+
+/// The live slots of a table by their whole row, built the first time a row
+/// without a key value is removed. Only loads and unloads change the table
+/// while it is in use, so its slots stay where they are.
+struct RowIndex {
+    built: bool,
+    keys: KeyTable,
+    /// the last slot added for each distinct row, and the slot added before each slot
+    last: Vec<int>,
+    before: Vec<int>,
+}
+
+impl RowIndex {
+    fn new() -> RowIndex {
+        RowIndex { built: false, keys: KeyTable::new(), last: vec![], before: vec![] }
+    }
+
+    fn add(&mut self, slot: usize, row: &Row) {
+        let e = self.keys.add(row) as usize;
+        if e == self.last.len() {
+            self.last.push(-1);
+        }
+        while self.before.len() <= slot {
+            self.before.push(-1);
+        }
+        self.before[slot] = self.last[e];
+        self.last[e] = slot as int;
+    }
+
+    /// Takes a slot whose row equals `row` out of the index; -1 when there is none.
+    fn take(&mut self, row: &Row) -> int {
+        let e = self.keys.find(row);
+        if e < 0 || self.last[e as usize] < 0 {
+            return -1;
+        }
+        let slot = self.last[e as usize];
+        self.last[e as usize] = self.before[slot as usize];
+        slot
+    }
+}
+
+/// Applies the `+` and `-` ops of the records read in one go. A `-` finds
+/// its row by the table's key index, or else by an index of whole rows that
+/// costs one pass over the table the first time; so applying costs the size
+/// of the records plus at most one pass over each table they change. Empty
+/// slots are dropped at the end, by `finish`.
+pub struct Applier {
+    indexes: Vec<RowIndex>,
+    touched: Vec<int>,
+}
+
+impl Applier {
+    pub fn new() -> Applier {
+        Applier { indexes: vec![], touched: vec![] }
+    }
+
+    /// Applies a `+` or `-` op; false when its table does not exist.
+    pub fn apply(&mut self, cat: &mut Catalog, op: &Op) -> bool {
+        let table = cat.table(&op.table);
+        if table < 0 {
+            return false;
+        }
+        let t = table as usize;
+        while self.indexes.len() <= t {
+            self.indexes.push(RowIndex::new());
+        }
+        if op.kind == ADD {
+            let slot = cat.tables[t].rows.len();
+            cat.load(table, &op.row);
+            if self.indexes[t].built {
+                self.indexes[t].add(slot, &op.row);
+            }
+            return true;
+        }
+        let slot = self.find(cat, table, &op.row);
+        if slot >= 0 {
+            cat.unload(table, slot);
+            self.touched.push(table);
+        }
+        true
+    }
+
+    /// The live slot of a row with these values, or -1.
+    fn find(&mut self, cat: &Catalog, table: int, row: &Row) -> int {
+        let t = &cat.tables[table as usize];
+        if t.keys.len() > 0 && row.v.len() == t.cols.len() {
+            let v = &row.v[t.keys[0].col as usize];
+            if !value::is_null(v) {
+                let slot = t.find(0, v);
+                if slot >= 0 && value::same_row(&t.rows[slot as usize], row) {
+                    return slot;
+                }
+                return -1;
+            }
+        }
+        let index = &mut self.indexes[table as usize];
+        if !index.built {
+            index.built = true;
+            for slot in 0..t.rows.len() {
+                if t.alive[slot] {
+                    index.add(slot, &t.rows[slot]);
+                }
+            }
+        }
+        // a slot whose row was removed through the key index may still be here
+        let mut slot = index.take(row);
+        while slot >= 0 && !t.alive[slot as usize] {
+            slot = index.take(row);
+        }
+        slot
+    }
+
+    /// Drops the empty slots of the tables that lost rows.
+    pub fn finish(&mut self, cat: &mut Catalog) {
+        for i in 0..self.touched.len() {
+            cat.tidy(self.touched[i]);
+        }
+        self.touched = vec![];
+        self.indexes = vec![];
+    }
+}

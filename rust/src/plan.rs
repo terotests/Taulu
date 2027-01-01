@@ -132,7 +132,18 @@ pub struct Common {
 
 pub enum CommonBody {
     Plain(Query),
-    Recursive { first: Select, step: Select, all: bool, working: Rc<RefCell<Rows>> },
+    Recursive(Recursion),
+}
+
+/// `first UNION [ALL] step [LIMIT n [OFFSET m]]` of a name that reads itself.
+pub struct Recursion {
+    pub first: Select,
+    pub step: Select,
+    pub all: bool,
+    /// The rows the name stands for in `step`: the new ones.
+    pub working: Rc<RefCell<Rows>>,
+    pub limit: Option<usize>,
+    pub offset: usize,
 }
 
 /// How the rows of the sources are put together and filtered.

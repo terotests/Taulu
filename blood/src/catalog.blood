@@ -1,11 +1,12 @@
-/// The tables with their rows, constraints and key indexes, the views, and the log that
-/// ROLLBACK undoes: it costs what the transaction changed, not what the tables hold.
+/// The tables with their rows, constraints and key indexes, the views, the log that ROLLBACK
+/// undoes, and, with a database file, the changes that a commit writes to it. Both logs cost what
+/// the transaction changed, not what the tables hold.
 namespace taulu
 
 /// The rows of a PRIMARY KEY or UNIQUE column by value, without the NULLs.
 pub struct KeyIndex { col: u32, map: Map<Value, u32> }
 
-pub struct TableData { cols: Vec<ColumnDef>, rows: Vec<Vec<Value>>, keys: Vec<KeyIndex> }
+pub struct TableData { name: str, cols: Vec<ColumnDef>, rows: Vec<Vec<Value>>, keys: Vec<KeyIndex> }
 
 pub struct View { cols: Vec<str>, q: Query }
 
@@ -20,6 +21,14 @@ pub enum Undo {
     Updated { table: u32, rows: Vec<u32>, old: Vec<Vec<Value>> }
 }
 
+/// A change as the database file keeps it. A table is named as in the file, in lower case.
+pub enum Change {
+    /// A CREATE TABLE, DROP TABLE, CREATE VIEW or DROP VIEW statement as written.
+    Define(str)
+    Add { table: str, row: Vec<Value> }
+    Remove { table: str, row: Vec<Value> }
+}
+
 /// The rows of a WITH query, a view or a subquery in FROM, for one statement.
 pub struct Temp { rows: Vec<Vec<Value>>, failed: Option<SqlError> }
 
@@ -30,12 +39,13 @@ pub struct Catalog {
     undo: Vec<Undo>
     open: bool
     temps: Vec<Temp>
-    /// The new rows while a recursive query runs.
-    delta: Vec<Vec<Value>>
+    /// Whether changes are kept in `changes`, as they are with a database file.
+    recording: bool
+    changes: Vec<Change>
 }
 
 pub fn Catalog.new() -> Catalog {
-    Catalog { names: Map.new(), tables: [], views: [], undo: [], open: false, temps: [], delta: [] }
+    Catalog { names: Map.new(), tables: [], views: [], undo: [], open: false, temps: [], recording: false, changes: [] }
 }
 
 priv fn violated() -> SqlError { SqlError { kind: .Constraint } }
@@ -64,7 +74,7 @@ pub fn Catalog.create_table(mut c: Catalog, name: str, cols: Vec<ColumnDef>) fai
     for i in 0..cols.len() {
         if cols[i].unique { keys.push(KeyIndex { col: i.to_u32(), map: Map.new() }) }
     }
-    c.tables.push(TableData { cols: cols.clone(), rows: [], keys })
+    c.tables.push(TableData { name: name.clone(), cols: cols.clone(), rows: [], keys })
 }
 
 pub fn Catalog.create_view(mut c: Catalog, name: str, cols: Vec<str>, move q: Query) fails { SqlError } {
@@ -139,6 +149,10 @@ pub fn Catalog.insert_rows(mut c: Catalog, table: u32, move rows: Vec<Vec<Value>
         add_keys(mut c.tables[table], id)
         done += 1
     }
+    if c.recording {
+        let t = c.tables[table]
+        for id in t.rows.len() - count..t.rows.len() { c.changes.push(.Add { table: t.name.clone(), row: t.rows[id].clone() }) }
+    }
     log(mut c, .Inserted { table, count })
 }
 
@@ -169,6 +183,7 @@ pub fn Catalog.delete_rows(mut c: Catalog, table: u32, ids: Vec<u32>) {
     for i in 0..ids.len() {
         let row = ids[ids.len() - 1 - i]
         let old = take_row(mut c.tables[table], row.to_u64())
+        if c.recording { c.changes.push(.Remove { table: c.tables[table].name.clone(), row: old.clone() }) }
         log(mut c, .Deleted { table, row, old })
     }
 }
@@ -203,6 +218,11 @@ pub fn Catalog.update_rows(mut c: Catalog, table: u32, move ids: Vec<u32>, move 
         if key_breaks(c.tables[table], k, ids, rows) { fail violated() }
     }
     exchange(mut c.tables[table], ids, mut rows)
+    if c.recording {
+        let t = c.tables[table]
+        for old in rows { c.changes.push(.Remove { table: t.name.clone(), row: old.clone() }) }
+        for id in ids { c.changes.push(.Add { table: t.name.clone(), row: t.rows[id].clone() }) }
+    }
     log(mut c, .Updated { table, rows: ids, old: rows })
 }
 
@@ -237,4 +257,53 @@ priv fn undo_one(mut c: Catalog, move u: Undo) {
         .Deleted { table, row, old } => put_row_back(mut c.tables[table], row.to_u64(), move old)
         .Updated { table, rows, old } => exchange(mut c.tables[table], rows, mut old)
     }
+}
+
+/// Applies what a database file says was done to table `table`: removes one row equal to each
+/// of `gone` (NULL equals NULL) in one pass, then adds `added`. Constraints are not checked;
+/// the key indexes are kept up to date. Nothing is logged.
+pub fn Catalog.load_rows(mut c: Catalog, table: u32, gone: Vec<Vec<Value>>, move added: Vec<Vec<Value>>) {
+    let found = by_key(c.tables[table], gone)
+    if found.len() == gone.len() {
+        found.sort()
+        for i in 0..found.len() { let _ = take_row(mut c.tables[table], found[found.len() - 1 - i].to_u64()) }
+    } else {
+        let wanted = RowSet.new(c.tables[table].cols.len())
+        let counts: Vec<u64> = []
+        for r in gone {
+            if wanted.find(r) is .Some(at) { counts[at] += 1 } else {
+                let _ = wanted.insert(r.clone())
+                counts.push(1)
+            }
+        }
+        let ids: Vec<u64> = []
+        let t = c.tables[table]
+        for id in 0..t.rows.len() {
+            if wanted.find(t.rows[id]) is .Some(at) && counts[at] > 0 {
+                counts[at] -= 1
+                ids.push(id)
+            }
+        }
+        for i in 0..ids.len() { let _ = take_row(mut c.tables[table], ids[ids.len() - 1 - i]) }
+    }
+    for row in move added {
+        let id = c.tables[table].rows.len()
+        c.tables[table].rows.push(move row)
+        add_keys(mut c.tables[table], id)
+    }
+}
+
+/// The places of `rows` found by the first key index, without reading the table; fewer when a
+/// row is not found so.
+priv fn by_key(t: TableData, rows: Vec<Vec<Value>>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if t.keys.is_empty() { return out }
+    let k = t.keys[0]
+    let seen: Set<u32> = Set.new()
+    for r in rows {
+        let .Some(id) = k.map.lookup(r[k.col]) else { return out }
+        if !same_row(r, t.rows[id]) || !seen.insert(id) { return out }
+        out.push(id)
+    }
+    out
 }

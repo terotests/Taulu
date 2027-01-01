@@ -67,25 +67,69 @@ pub fn abs(v: &Value) -> Value {
     }
 }
 
+// Texts are worked on as their UTF-8 bytes, which every target has at once:
+// a character is a first byte and the continuation bytes (0b10xxxxxx) after it.
+
+fn continues(b: u8) -> bool {
+    b >= 128 && b < 192
+}
+
+/// The number of characters (code points), not of bytes.
 pub fn length(v: &Value) -> Value {
     match v {
-        Value::Text(s) => Value::Int(s.as_bytes().len() as int),
+        Value::Text(s) => {
+            let mut n: int = 0;
+            for b in s.bytes() {
+                if !continues(b) {
+                    n += 1;
+                }
+            }
+            Value::Int(n)
+        }
         _ => Value::Null,
     }
 }
 
+/// The text with the ASCII letters in `lo..=hi` turned to the other case;
+/// every other character stays as it is.
+fn ascii_case(s: &str, lo: u8, hi: u8, up: bool) -> string {
+    let mut b = s.as_bytes().to_vec();
+    for i in 0..b.len() {
+        if b[i] >= lo && b[i] <= hi {
+            b[i] = if up { b[i] - 32 } else { b[i] + 32 };
+        }
+    }
+    String::from_utf8_lossy(&b).to_string()
+}
+
+/// Only `a`-`z` change.
 pub fn upper(v: &Value) -> Value {
     match v {
-        Value::Text(s) => value::text(&s.to_uppercase()),
+        Value::Text(s) => value::text(&ascii_case(s, 97, 122, true)),
         _ => Value::Null,
     }
 }
 
+/// Only `A`-`Z` change.
 pub fn lower(v: &Value) -> Value {
     match v {
-        Value::Text(s) => value::text(&s.to_lowercase()),
+        Value::Text(s) => value::text(&ascii_case(s, 65, 90, false)),
         _ => Value::Null,
     }
+}
+
+/// The byte offset of character `n` (from 0) of `b`, or its length.
+fn char_at(b: &[u8], n: int) -> usize {
+    let mut seen: int = -1;
+    for i in 0..b.len() {
+        if !continues(b[i]) {
+            seen += 1;
+            if seen == n {
+                return i;
+            }
+        }
+    }
+    b.len()
 }
 
 /// `len` characters from `start`, which counts from 1.
@@ -94,13 +138,22 @@ pub fn substr(v: &Value, start: &Value, len: &Value) -> Value {
         Value::Text(s) => match start {
             Value::Int(from) => match len {
                 Value::Int(count) => {
-                    let size = s.as_bytes().len() as int;
-                    let lo = if *from < 1 { 0 } else { *from - 1 };
-                    if lo >= size || *count <= 0 {
+                    if *count <= 0 {
                         return value::text("");
                     }
-                    let hi = if *count > size - lo { size } else { lo + *count };
-                    value::text(&s[lo as usize..hi as usize])
+                    let lo = if *from < 1 { 0 } else { *from - 1 };
+                    let b = s.as_bytes();
+                    let first = char_at(b, lo);
+                    let mut end = first;
+                    let mut left = *count;
+                    while end < b.len() && left > 0 {
+                        end += 1;
+                        while end < b.len() && continues(b[end]) {
+                            end += 1;
+                        }
+                        left -= 1;
+                    }
+                    value::text(&crate::lexer::utf8(b, first, end))
                 }
                 _ => Value::Null,
             },
@@ -110,6 +163,7 @@ pub fn substr(v: &Value, start: &Value, len: &Value) -> Value {
     }
 }
 
+/// Only ASCII letters have another case.
 fn fold(c: u8) -> int {
     if c >= 65 && c <= 90 {
         c as int + 32
@@ -118,7 +172,7 @@ fn fold(c: u8) -> int {
     }
 }
 
-/// `%` is any run of characters, `_` exactly one, letters match in either case.
+/// `%` is any run of characters, `_` exactly one, ASCII letters match in either case.
 pub fn like(v: &Value, pattern: &Value) -> Value {
     match v {
         Value::Text(s) => match pattern {
@@ -130,6 +184,9 @@ pub fn like(v: &Value, pattern: &Value) -> Value {
 }
 
 /// Goes back only to the last `%`, so the work is at most text times pattern.
+/// A character of the pattern is its bytes, which equal the text's bytes only
+/// where the text has the same character; `_` takes one whole character, and
+/// after a `%` the match is tried again from the next character.
 fn matches(text: &str, pattern: &str) -> bool {
     let s = text.as_bytes();
     let p = pattern.as_bytes();
@@ -142,11 +199,20 @@ fn matches(text: &str, pattern: &str) -> bool {
             star = j as int;
             retry = i;
             j += 1;
-        } else if j < p.len() && (p[j] == 95 || fold(p[j]) == fold(s[i])) {
+        } else if j < p.len() && p[j] == 95 {
+            i += 1;
+            while i < s.len() && continues(s[i]) {
+                i += 1;
+            }
+            j += 1;
+        } else if j < p.len() && fold(p[j]) == fold(s[i]) {
             i += 1;
             j += 1;
         } else if star >= 0 {
             retry += 1;
+            while retry < s.len() && continues(s[retry]) {
+                retry += 1;
+            }
             i = retry;
             j = star as usize + 1;
         } else {

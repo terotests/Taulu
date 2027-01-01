@@ -41,6 +41,11 @@ test "value: two NULLs sort as equal" { assert order_word("NULL", "NULL") == "eq
 test "value: integers sort by size" { assert order_word("9", "10") == "less" }
 test "value: texts sort by character code" { assert order_word("Z", "a") == "less" }
 test "value: a longer text sorts after its beginning" { assert order_word("ab", "a") == "greater" }
+test "value: texts sort by code point, as their UTF-8 bytes do" { assert order_word("😀", "！") == "greater" }
+test "value: a character of two bytes sorts after ASCII" { assert order_word("ä", "z") == "greater" }
+test "value: equal UTF-8 texts are equal values" { assert val("äö") == val("äö") }
+test "value: equal UTF-8 texts hash alike" { assert hash_value(0, val("€")) == hash_value(0, .Text("€")) }
+test "value: storage prints as its word" { assert Kind.Storage.word() == "storage" }
 test "value: two NULLs are the same key" { assert val("NULL") == val("NULL") }
 test "value: equal rows have equal hashes" { assert hash_row(vals("1|a|NULL")) == hash_row(vals("1|a|NULL")) }
 test "value: a row differs from its mirror in hash" { assert hash_row(vals("1|2")) != hash_row(vals("2|1")) }

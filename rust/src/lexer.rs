@@ -37,9 +37,16 @@ fn is_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn tokenize(script: &str) -> Vec<Token> {
+    located(script).0
+}
+
+/// The tokens with where each starts and ends in the script (in bytes).
+pub fn located(script: &str) -> (Vec<Token>, Vec<(usize, usize)>) {
     let src = script.as_bytes();
     let mut out = Vec::new();
+    let mut spans = Vec::new();
     let mut at = 0;
     while at < src.len() {
         let b = src[at];
@@ -71,8 +78,11 @@ pub fn tokenize(script: &str) -> Vec<Token> {
             out.push(symbol);
             at += len;
         }
+        if out.len() > spans.len() {
+            spans.push((start, at));
+        }
     }
-    out
+    (out, spans)
 }
 
 /// A text literal that starts at `at`; moves `at` behind it.

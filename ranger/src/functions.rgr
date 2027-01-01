@@ -55,41 +55,51 @@ class Funcs {
   sfn unary:Value (op:Op a:Value) {
     if (a.kind == 0) { return Val.nul() }
     switch op {
-      case Op.Length { return Val.int((strlen a.s)) }
-      case Op.Upper { return Val.text((to_uppercase a.s)) }
-      case Op.Lower { return Val.text((to_lowercase a.s)) }
+      case Op.Length { return Val.int(Text.length(a.s)) }
+      case Op.Upper { return Val.text(Text.upper(a.s)) }
+      case Op.Lower { return Val.text(Text.lower(a.s)) }
     }
     if (a.i < 0) { return Val.int((0 - a.i)) }
     return a
   }
 
+  ; Counts characters (code points).
   sfn substr:Value (t:Value start:Value count:Value) {
     if ((t.kind == 0) || ((start.kind == 0) || (count.kind == 0))) { return Val.nul() }
-    def n:int (strlen t.s)
-    def lo:int (start.i - 1)
-    if (lo >= n) { return Val.text("") }
-    def hi:int n
-    if (count.i < (n - lo)) { hi = (lo + count.i) }
-    return Val.text((substring t.s lo hi))
+    return Val.text(Text.slice(t.s (start.i - 1) count.i))
   }
 
+  ; Characters are code points; only ASCII letters match in either case.
   sfn like:Value (t:Value pattern:Value) {
     if ((t.kind == 0) || (pattern.kind == 0)) { return Val.nul() }
-    return Val.bool(Funcs.matches((to_lowercase t.s) (to_lowercase pattern.s)))
+    return Val.bool(Funcs.matches(Funcs.folded(t.s) Funcs.folded(pattern.s)))
+  }
+
+  ; The code points with A-Z made a-z.
+  sfn folded:[int] (s:string) {
+    def out:[int] (Text.codes(s))
+    def n:int (array_length out)
+    def i:int 0
+    while (i < n) {
+      def c:int (itemAt out i)
+      if ((c >= 65) && (c <= 90)) { set_at out i (c + 32) }
+      i = (i + 1)
+    }
+    return out
   }
 
   ; After a mismatch only the last % has to take one character more.
-  sfn matches:boolean (t:string p:string) {
-    def n:int (strlen t)
-    def m:int (strlen p)
+  sfn matches:boolean (t:[int] p:[int]) {
+    def n:int (array_length t)
+    def m:int (array_length p)
     def i:int 0
     def j:int 0
     def star:int -1
     def mark:int 0
     while (i < n) {
       def pc:int 0
-      if (j < m) { pc = (charAt p j) }
-      def tc:int (charAt t i)
+      if (j < m) { pc = (itemAt p j) }
+      def tc:int (itemAt t i)
       if (pc == 37) {
         star = j
         mark = i
@@ -107,7 +117,7 @@ class Funcs {
       }
     }
     while (j < m) {
-      def rest:int (charAt p j)
+      def rest:int (itemAt p j)
       if (rest != 37) { return false }
       j = (j + 1)
     }

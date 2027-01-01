@@ -15,10 +15,12 @@ pub struct Run {
     sets: Vec<Option<InSet>>
     indexes: Vec<Option<ScanIndex>>
     scanned: Vec<bool>
+    /// The new rows while a recursive query runs.
+    delta: Vec<Vec<Value>>
 }
 
 pub fn Run.new(c: Common) -> Run {
-    let r = Run { outer: [], values: [], sets: [], indexes: [], scanned: [] }
+    let r = Run { outer: [], values: [], sets: [], indexes: [], scanned: [], delta: [] }
     for _ in 0..c.subs {
         r.values.push(.None)
         r.sets.push(.None)

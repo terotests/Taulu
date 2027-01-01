@@ -1,12 +1,26 @@
-/// The program: runs `input.sql` of the current directory and prints the results.
+/// The program: runs `input.sql` of the current directory and prints the results, against the
+/// database file named by the optional argument, or in memory without one.
 namespace taulu
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         try {
             let script = std.sys.Fs.read_text("input.sql")?
-            std.sys.Stdio.write_out(run(script))?
-            0
+            let args = std.os.args()
+            if args.is_empty() {
+                std.sys.Stdio.write_out(run(script))?
+                return 0
+            }
+            match try run_file(script, args[0]) {
+                .Ok(out) => {
+                    std.sys.Stdio.write_out(out)?
+                    0
+                }
+                .Err(e) => {
+                    std.sys.Stdio.write_out("error: ${e.kind.word()}\n")?
+                    1
+                }
+            }
         } catch {
             std.sys.IoError { .. } => {
                 std.sys.Stdio.eprintln("cannot read input.sql")

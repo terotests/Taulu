@@ -127,8 +127,14 @@ pub fn combine(op: SetOp, a: Vec<Row>, b: Vec<Row>) -> Vec<Row> {
     out
 }
 
-/// The first rows are new; the step runs on the new rows until it gives none.
+/// The rows of a recursive query. Without LIMIT they may come in any order:
+/// the first rows are new, and the step runs on all new rows at once until it
+/// gives none.
 fn recursive(ctx: &mut Ctx, cat: &Catalog, q: &PQuery) -> Vec<Row> {
+    if q.limit >= 0 {
+        let none: Vec<PExpr> = vec![];
+        return made(ctx, cat, q, &none, &none, -1);
+    }
     let work = q.work as usize;
     let union = q.parts[1].op == SetOp::Union;
     let mut seen = KeyTable::new();
@@ -150,6 +156,55 @@ fn recursive(ctx: &mut Ctx, cat: &Catalog, q: &PQuery) -> Vec<Row> {
     }
     ctx.work[work] = value::no_rows();
     all
+}
+
+/// The rows of a recursive query in the order they are made: the rows of the
+/// first part, then what the step makes from each new row on its own, in
+/// order. With the query's LIMIT the first `offset` made rows are skipped and
+/// making stops after `offset + limit`. Of the rows of the name, those that
+/// pass `filter` and `more` (conditions of the query that reads it) are kept;
+/// making also stops when `want` are kept, if `want` is not -1.
+pub fn made(ctx: &mut Ctx, cat: &Catalog, q: &PQuery, filter: &Vec<PExpr>, more: &Vec<PExpr>, want: int) -> Vec<Row> {
+    let mut kept: Vec<Row> = Vec::new();
+    let end = if q.limit >= 0 { q.offset + q.limit } else { -1 };
+    if end == 0 || want == 0 {
+        return kept;
+    }
+    let outer = ctx.base;
+    let inner = ctx.stack.len();
+    let work = q.work as usize;
+    let union = q.parts[1].op == SetOp::Union;
+    let mut seen = KeyTable::new();
+    let mut all: Vec<Row> = Vec::new();
+    let mut next: usize = 0;
+    let mut enough = false;
+    ctx.base = inner;
+    let mut result = select(ctx, cat, &q.parts[0].select, -1);
+    loop {
+        for r in result.iter() {
+            if enough || (union && !seen.insert(r)) {
+                continue;
+            }
+            all.push(Rc::clone(r));
+            if all.len() as int > q.offset {
+                ctx.base = outer;
+                if ctx.passes(cat, filter, r) && ctx.passes(cat, more, r) {
+                    kept.push(Rc::clone(r));
+                }
+                ctx.base = inner;
+            }
+            enough = (end >= 0 && all.len() as int >= end) || (want >= 0 && kept.len() as int >= want);
+        }
+        if enough || ctx.failed() || next >= all.len() {
+            break;
+        }
+        ctx.work[work] = Rc::new(Rows { list: vec![Rc::clone(&all[next])] });
+        next += 1;
+        result = select(ctx, cat, &q.parts[1].select, -1);
+    }
+    ctx.work[work] = value::no_rows();
+    ctx.base = outer;
+    kept
 }
 
 // ---- one SELECT
@@ -325,6 +380,10 @@ fn scan(ctx: &mut Ctx, cat: &Catalog, src: &PSource, more: &Vec<PExpr>, cap: int
     let mut out: Vec<Row> = Vec::new();
     let table = src.kind == SourceKind::Table;
     let rows = if let Some(q) = &src.query {
+        if q.recursive && cap >= 0 {
+            // LIMIT of the query that reads a recursive name alone stops it
+            return made(ctx, cat, q, &src.filter, more, cap);
+        }
         ctx.rows_of(cat, q, -1)
     } else if table {
         value::no_rows()

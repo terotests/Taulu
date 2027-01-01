@@ -130,6 +130,14 @@ impl Table {
         old
     }
 
+    /// Removes the row at the place.
+    fn take(&mut self, place: u32) {
+        if let Some(row) = self.rows[place as usize].take() {
+            self.unindex_row(place, &row);
+            self.live -= 1;
+        }
+    }
+
     /// Drops the empty places when they are the most.
     fn compact(&mut self) {
         if self.rows.len() < 64 || self.live * 2 > self.rows.len() {
@@ -276,6 +284,45 @@ impl Catalog {
         }
         self.record(|| Change::Deleted(name.to_string(), old));
         Ok(count)
+    }
+
+    /// Removes rows equal to `removed` (one for each) and adds `added`, without
+    /// checking constraints: a change another process committed. A row found by a
+    /// key costs nothing; the others take one pass over the table together.
+    pub fn apply(&mut self, name: &str, removed: Vec<Row>, added: Vec<Row>) {
+        let Ok(table) = self.table_mut(name) else { return };
+        let mut rest: HashMap<Row, usize, FastBuild> = HashMap::default();
+        let key = table.indexes.iter().position(Option::is_some);
+        for row in removed {
+            let found = key.filter(|&c| !row[c].is_null()).and_then(|c| table.lookup(c, &row[c]));
+            match found {
+                Some((place, old)) if *old == row => {
+                    table.take(place);
+                }
+                _ => *rest.entry(row).or_insert(0) += 1,
+            }
+        }
+        if !rest.is_empty() {
+            for place in 0..table.rows.len() {
+                let Some(row) = &table.rows[place] else { continue };
+                if let Some(count) = rest.get_mut(row).filter(|n| **n > 0) {
+                    *count -= 1;
+                    table.take(place as u32);
+                }
+            }
+        }
+        for row in added {
+            table.index_row(table.rows.len() as u32, &row);
+            table.rows.push(Some(row));
+            table.live += 1;
+        }
+        if self.changes.is_none() {
+            self.table_mut(name).map(Table::compact).ok();
+        }
+    }
+
+    pub fn in_transaction(&self) -> bool {
+        self.changes.is_some()
     }
 
     pub fn begin(&mut self) -> Result<(), Error> {

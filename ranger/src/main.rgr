@@ -1,14 +1,34 @@
-; Runs input.sql of the current directory.
+; Runs input.sql of the current directory, against the database file given as
+; the argument, or in memory without one.
 Import "engine.rgr"
+
+operators {
+  ; Makes the printed text UTF-8 where the target would print it otherwise.
+  utf8_output _:void () {
+    templates {
+      java7 ("System.setOut(new java.io.PrintStream(new java.io.FileOutputStream(java.io.FileDescriptor.out), true, java.nio.charset.StandardCharsets.UTF_8));")
+      * ("")
+    }
+  }
+}
 
 class Main {
   sfn main:void () {
+    utf8_output
     def script@(optional):string (read_file "." "input.sql")
     if (null? script) {
       print "input.sql cannot be read"
       return
     }
-    def out:string (Engine.run((unwrap script)))
+    def en:Engine (new Engine)
+    if ((shell_arg_cnt) > 0) {
+      if (false == en.attach((shell_arg 0))) {
+        print "error: storage"
+        exit 1
+        return
+      }
+    }
+    def out:string (en.script((unwrap script)))
     if (out != "") { print out }
   }
 }

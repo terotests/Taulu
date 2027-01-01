@@ -209,6 +209,13 @@ impl Table {
     }
 }
 
+/// What the running statement did to the rows of a table, in order: the rows
+/// it took away and the rows it put in (an UPDATE does both for each row).
+pub struct Changes {
+    pub removed: Vec<Row>,
+    pub added: Vec<Row>,
+}
+
 pub struct View {
     pub cols: Vec<string>,
     pub query: Rc<Query>,
@@ -347,7 +354,49 @@ impl Catalog {
         true
     }
 
+    // ---- rows read from the database file: checked when they were first
+    // stored, and never taken back
+
+    /// Adds a row without checking it.
+    pub fn load(&mut self, table: int, row: &Row) {
+        let t = &mut self.tables[table as usize];
+        let slot = t.rows.len();
+        t.rows.push(Rc::clone(row));
+        t.alive.push(true);
+        t.link(slot);
+    }
+
+    /// Takes the row of a slot away; `tidy` drops the empty slots.
+    pub fn unload(&mut self, table: int, slot: int) {
+        self.tables[table as usize].set_alive(slot as usize, false);
+    }
+
+    pub fn tidy(&mut self, table: int) {
+        self.tables[table as usize].compact();
+    }
+
+    /// The changes of the running statement to rows.
+    pub fn changes(&self) -> Changes {
+        let mut out = Changes { removed: vec![], added: vec![] };
+        for i in self.mark..self.undo.len() {
+            let u = &self.undo[i];
+            if u.change == Change::Inserted {
+                out.added.push(Rc::clone(&u.row));
+            } else if u.change == Change::Deleted {
+                out.removed.push(Rc::clone(&u.row));
+            } else if u.change == Change::Updated {
+                out.removed.push(Rc::clone(&u.row));
+                out.added.push(Rc::clone(&self.tables[u.object as usize].rows[u.slot as usize]));
+            }
+        }
+        out
+    }
+
     // ---- statements and transactions
+
+    pub fn in_transaction(&self) -> bool {
+        self.in_transaction
+    }
 
     fn undo_to(&mut self, mark: usize) {
         while self.undo.len() > mark {

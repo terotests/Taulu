@@ -13,6 +13,10 @@ mod eval;
 mod exec;
 #[path = "../../rust/src/functions.rs"]
 mod functions;
+#[path = "../../rust/src/journal.rs"]
+mod journal;
+#[path = "../../rust/src/vfs.rs"]
+mod vfs;
 #[path = "../../rust/src/lexer.rs"]
 mod lexer;
 #[path = "../../rust/src/parser.rs"]

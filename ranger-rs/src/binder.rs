@@ -239,7 +239,7 @@ impl Binder {
         self.low = low;
         let parts = vec![PPart { op: SetOp::First, select: first.select }, PPart { op: c.query.parts[1].op, select: step.select }];
         self.queries += 1;
-        Ok(PQuery { id: self.queries - 1, correlated: false, isolated: true, recursive: true, work: work, cols: cols, parts: parts, order: vec![], desc: vec![], limit: -1, offset: 0 })
+        Ok(PQuery { id: self.queries - 1, correlated: false, isolated: true, recursive: true, work: work, cols: cols, parts: parts, order: vec![], desc: vec![], limit: c.query.limit, offset: c.query.offset })
     }
 
     /// The query of a view, checked as if it stood alone; the columns get the view's names.

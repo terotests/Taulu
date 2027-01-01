@@ -100,3 +100,19 @@ fn characters_of_no_statement_are_bad() {
 fn an_empty_script_has_only_the_end() {
     assert_eq!(tokenize(" -- nothing").len(), 1);
 }
+
+#[test]
+fn a_text_keeps_its_utf8_characters() {
+    assert_eq!(show("'äö€😀' 'x''ä'"), "Text:äö€😀 Text:x'ä");
+}
+
+#[test]
+fn a_character_outside_a_text_is_bad() {
+    assert_eq!(tokenize("ä")[0].kind, Tok::Bad);
+}
+
+#[test]
+fn a_token_knows_its_byte_offsets() {
+    let t = tokenize("  'ä' x");
+    assert_eq!((t[0].at, t[0].end, t[1].at, t[1].end), (2, 6, 7, 8));
+}

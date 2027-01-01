@@ -4,7 +4,7 @@ import re, random, sqlite3, sys, copy
 import collections
 MSG=collections.Counter()
 I,T='INT','TEXT'; T_=T
-TXT=['','a','b','ab','Ab','B','abc','x y',"it's",'a;b','a--b','10','9','zz','ABC','_','a%']
+TXT=['','a','b','ab','Ab','B','abc','x y',"it's",'a;b','a--b','10','9','zz','ABC','_','a%','ä','Ä','äö€','😀','！','é x','a_ö','%ß','ÿ','Ω']
 class G:
   def __init__(s,seed):
     s.r=random.Random(seed); s.tabs={}; s.out=[]; s.db=sqlite3.connect(':memory:',isolation_level=None); s.snap=None; s.n=0; s.tags=set(); s.views={}; s.ctes=[]

@@ -98,12 +98,15 @@ pub struct QueryPlan {
     limit: Option<u64>
     offset: u64
     cols: Vec<ColInfo>
+    /// The recursive WITH query that this query reads alone, made only until its LIMIT is reached.
+    lazy: Vec<TempPlan>
 }
 
 pub struct ColInfo { name: str, ty: Ty }
 
-/// A query whose rows are computed once, before the statement's own; `step` when it is recursive.
-pub struct TempPlan { q: QueryPlan, step: Vec<SelectPlan>, all: bool }
+/// A query whose rows are computed once, before the statement's own; `step` when it is recursive,
+/// with its own LIMIT and OFFSET. `reads` counts the queries that need all its rows.
+pub struct TempPlan { q: QueryPlan, step: Vec<SelectPlan>, all: bool, limit: Option<u64>, offset: u64, reads: u32 }
 
 /// What a statement needs besides its own plan.
 pub struct Common { temps: Vec<TempPlan>, subs: u32, scans: u32 }

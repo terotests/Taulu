@@ -37,3 +37,13 @@ case!(underscore_is_exactly_one, (is_like("abc", "a_c"), is_like("ac", "a_c"), i
 case!(percent_and_underscore_together, (is_like("abcd", "%_d"), is_like("d", "%_d")), (Some(true), Some(false)));
 case!(like_is_fast_with_many_percents, is_like(&"a".repeat(5000), &format!("{}b", "%a".repeat(50))), Some(false));
 case!(like_with_null_is_unknown, (like(&Null, &t("%")), like(&t("a"), &Null)), (None, None));
+
+// UTF-8
+case!(length_counts_code_points, length(&t("äö€😀")), Int(4));
+case!(substr_counts_code_points, substr(&t("äö€😀"), &Int(2), &Int(2)), t("ö€"));
+case!(substr_of_the_last_character_beyond_ascii, substr(&t("a😀"), &Int(2), &Int(5)), t("😀"));
+case!(substr_behind_the_end_beyond_ascii, substr(&t("ä"), &Int(3), &Int(1)), t(""));
+case!(upper_and_lower_change_only_ascii_letters, (upper(&t("äa")), lower(&t("ÄA"))), (t("äA"), t("Äa")));
+case!(underscore_is_one_code_point, (is_like("ä", "_"), is_like("😀x", "__"), is_like("😀", "__")), (Some(true), Some(true), Some(false)));
+case!(like_ignores_case_only_for_ascii, (is_like("ä", "Ä"), is_like("äB", "äb")), (Some(false), Some(true)));
+case!(percent_runs_over_code_points, is_like("€a€b", "%€b"), Some(true));

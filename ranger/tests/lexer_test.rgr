@@ -22,6 +22,7 @@ class LexerTest {
   }
 
   sfn all:void (t:Check) {
+    LexerTest.texts(t)
     t.equal("an empty script is only the end" LexerTest.show("") "end")
     t.equal("keywords are known in any case" LexerTest.show("SeLeCT") "k:select end")
     t.equal("names become lower case" LexerTest.show("User_1 _x") "n:user_1 n:_x end")
@@ -41,5 +42,14 @@ class LexerTest {
     t.equal("an unfinished text is bad" LexerTest.show("'abc; d") "bad end")
     t.equal("an unknown character is bad" LexerTest.show("a # b") "n:a bad n:b end")
     t.equal("a single bar is bad" LexerTest.show("|") "bad end")
+  }
+
+  sfn texts:void (t:Check) {
+    t.equal("a text keeps UTF-8 as it was given" LexerTest.show("'äö€😀'") "t:äö€😀 end")
+    t.equal("a non-ASCII character outside a text is not a token" LexerTest.show("ä") "bad end")
+    def lx:Lexer (new Lexer)
+    def toks:[Token] (lx.scan("  select 'x'"))
+    def tk:Token (itemAt toks 1)
+    t.equal("a token knows where it is in the script" ((to_string tk.start) + "-" + (to_string tk.stop)) "9-12")
   }
 }

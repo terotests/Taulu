@@ -492,3 +492,15 @@ fn an_equality_in_a_left_join_becomes_a_pair() {
 fn where_judges_a_left_join_after_it_is_made() {
     assert_eq!(sources("SELECT 1 FROM t LEFT JOIN u ON a = b WHERE b IS NULL;"), "key-1 pairs0 filter0 on0 after0, key-1 pairs1 filter0 on0 after1");
 }
+
+#[test]
+fn a_recursive_query_keeps_its_limit_and_offset() {
+    let got = match bind("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r LIMIT 3 OFFSET 2) SELECT n FROM r;") {
+        Ok(q) => match &q.parts[0].select.sources[0].query {
+            Some(p) => (p.recursive, p.limit, p.offset),
+            None => (false, -1, -1),
+        },
+        Err(_) => (false, -1, -1),
+    };
+    assert_eq!(got, (true, 3, 2));
+}

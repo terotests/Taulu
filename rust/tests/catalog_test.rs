@@ -155,3 +155,17 @@ fn a_view_is_no_table() {
     c.create_view("v", view()).unwrap();
     assert_eq!((c.drop_table("v"), c.insert("v", Vec::new())), (Err(Error::Table), Err(Error::Table)));
 }
+
+// Applying what another process committed
+case!(apply_removes_one_equal_row_for_each, { let mut c = catalog(&[[1, 0], [2, 5], [3, 0]]); c.apply("t", vec![row([2, 5]), row([3, 0])], vec![]); rows(&c) }, vec![row([1, 0])]);
+case!(apply_adds_rows_without_checking_constraints, { let mut c = catalog(&[[1, 1]]); c.apply("t", vec![], vec![row([1, 1])]); rows(&c).len() }, 2);
+case!(apply_keeps_the_key_indexes, { let mut c = catalog(&[[1, 5]]); c.apply("t", vec![row([1, 5])], vec![row([1, 6])]); (place(&c, 0, 1).is_some(), place(&c, 1, 5), place(&c, 1, 6).is_some()) }, (true, None, true));
+case!(apply_finds_rows_without_a_key, {
+    let mut c = Catalog::default();
+    c.create_table("n", vec![column("a", false, false), column("b", false, false)]).unwrap();
+    c.insert("n", vec![row([1, 0]), row([1, 0]), row([2, 0])]).unwrap();
+    c.apply("n", vec![row([1, 0])], vec![]);
+    c.table("n").unwrap().rows().count()
+}, 2);
+case!(apply_to_an_unknown_table_does_nothing, { let mut c = catalog(&[]); c.apply("x", vec![row([1, 1])], vec![]); rows(&c).len() }, 0);
+case!(in_transaction_between_begin_and_commit, { let mut c = catalog(&[]); let before = c.in_transaction(); c.begin().unwrap(); let inside = c.in_transaction(); c.commit().unwrap(); (before, inside, c.in_transaction()) }, (false, true, false));

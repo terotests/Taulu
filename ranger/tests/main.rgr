@@ -8,6 +8,8 @@ Import "functions_test.rgr"
 Import "eval_test.rgr"
 Import "exec_test.rgr"
 Import "window_test.rgr"
+Import "vfs_test.rgr"
+Import "journal_test.rgr"
 Import "engine_test.rgr"
 
 class Check {
@@ -158,6 +160,10 @@ class TestMain {
     ExecTest.all(c)
     c.module = "window"
     WindowTest.all(c)
+    c.module = "vfs"
+    VfsTest.all(c)
+    c.module = "journal"
+    JournalTest.all(c)
     c.module = "engine"
     EngineTest.all(c)
     if (c.failed > 0) {

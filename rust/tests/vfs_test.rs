@@ -1,0 +1,45 @@
+use super::*;
+
+/// A new path in a temporary folder of its own.
+fn path(name: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("taulu-vfs-{}-{}", std::process::id(), name));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join("db").to_string_lossy().into_owned()
+}
+
+fn with_bytes(name: &str, bytes: &[u8]) -> Vfs {
+    let mut vfs = Vfs::open(&path(name)).unwrap();
+    vfs.append(bytes).unwrap();
+    vfs
+}
+
+case!(open_creates_an_empty_file, Vfs::open(&path("create")).and_then(|v| v.len()), Ok(0));
+case!(open_keeps_what_is_there, { let p = path("keep"); Vfs::open(&p).unwrap().append(b"abc").unwrap(); Vfs::open(&p).unwrap().len() }, Ok(3));
+case!(open_of_a_folder_that_is_not_there_fails, Vfs::open("/nonexistent-taulu/x/db").err(), Some(Error::Storage));
+case!(append_writes_at_the_end, { let mut v = with_bytes("append", b"ab"); v.append(b"cd").unwrap(); v.read_from(0) }, Ok(b"abcd".to_vec()));
+case!(read_from_an_offset_gives_the_rest, with_bytes("from", b"abcd").read_from(1), Ok(b"bcd".to_vec()));
+case!(read_from_the_end_gives_nothing, with_bytes("end", b"ab").read_from(2), Ok(Vec::new()));
+case!(read_gives_at_most_the_length, (with_bytes("read", b"abcd").read(1, 2), with_bytes("short", b"ab").read(0, 9)), (Ok(b"bc".to_vec()), Ok(b"ab".to_vec())));
+case!(cut_shortens_the_file, { let mut v = with_bytes("cut", b"abcd"); v.cut(1).unwrap(); v.read_from(0) }, Ok(b"a".to_vec()));
+case!(flush_succeeds_on_a_file, with_bytes("flush", b"a").flush(), Ok(()));
+case!(take_and_release_the_lock, {
+    let mut v = with_bytes("lock", b"");
+    let kinds = [Lock::Shared, Lock::Exclusive, Lock::None].map(|l| { v.take(l).unwrap(); v.lock() });
+    v.take(Lock::Exclusive).unwrap();
+    v.release().unwrap();
+    (kinds, v.lock())
+}, ([Lock::Shared, Lock::Exclusive, Lock::None], Lock::None));
+case!(two_shared_locks_go_together, {
+    let p = path("shared");
+    let (mut a, mut b) = (Vfs::open(&p).unwrap(), Vfs::open(&p).unwrap());
+    (a.take(Lock::Shared), b.take(Lock::Shared))
+}, (Ok(()), Ok(())));
+case!(an_exclusive_lock_keeps_others_out, {
+    let p = path("exclusive");
+    let (mut a, b) = (Vfs::open(&p).unwrap(), Vfs::open(&p).unwrap());
+    a.take(Lock::Exclusive).unwrap();
+    let blocked = b.file.try_lock_shared().is_err();
+    a.release().unwrap();
+    (blocked, b.file.try_lock_shared().is_ok())
+}, (true, true));

@@ -8,7 +8,7 @@ use crate::plan::*;
 use crate::value::{Error, FastBuild, KeyTable, Row, Value};
 use crate::window;
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// Gets each joined row (one row of each source); says whether to go on.
@@ -91,6 +91,11 @@ fn run_select(
     };
     if select.windows.is_empty() {
         match &select.grouping {
+            // A recursive name alone with a LIMIT is made only as far as needed.
+            None if cap.is_some() && select.sources.len() == 1 => match recursion_of(&select.sources[0]) {
+                Some(recursion) => filtered(select, recursion, outer, catalog, &mut project)?,
+                None => join(select, outer, catalog, &mut project)?,
+            },
             None => join(select, outer, catalog, &mut project)?,
             Some(grouping) => {
                 for row in groups(select, grouping, outer, catalog)? {
@@ -119,6 +124,32 @@ fn run_select(
         }
     }
     Ok(out)
+}
+
+/// The rows of a recursive name that pass the conditions of a SELECT that reads it
+/// alone, as they are made.
+fn filtered(
+    select: &Select,
+    recursion: &Recursion,
+    outer: Option<&Env>,
+    catalog: &Catalog,
+    sink: &mut Sink,
+) -> Result<(), Error> {
+    let joins = &select.joins;
+    if !all_pass(&joins.before, &Env { rows: &[], outer, catalog })? {
+        return Ok(());
+    }
+    let step = &joins.steps[0];
+    recurse(recursion, catalog, &mut |row| {
+        let rows = std::slice::from_ref(row);
+        let env = Env { rows, outer, catalog };
+        let passes = all_pass(&step.gate, &env)?
+            && own_conditions(step, &env)?
+            && all_pass(&step.on, &env)?
+            && all_pass(&step.after, &env)?
+            && all_pass(&joins.last, &env)?;
+        if passes { sink(rows) } else { Ok(true) }
+    })
 }
 
 // Sources
@@ -155,28 +186,96 @@ fn common_rows(common: &Common, catalog: &Catalog) -> Result<Rows, Error> {
     }
     let rows = Rc::new(match &common.body {
         CommonBody::Plain(query) => run_query(query, None, catalog, None)?,
-        CommonBody::Recursive { first, step, all, working } => {
-            let mut seen = (!all).then(|| KeyTable::new(common.types.len()));
-            let mut keep_new = |rows: &mut Vec<Row>| {
-                if let Some(seen) = &mut seen {
-                    rows.retain(|r| seen.insert(r).1);
-                }
-            };
-            let mut new = run_select(first, None, catalog, None)?;
-            keep_new(&mut new);
-            let mut result = new.clone();
-            while !new.is_empty() {
-                *working.borrow_mut() = Rc::new(new);
-                new = run_select(step, None, catalog, None)?;
-                keep_new(&mut new);
-                result.extend_from_slice(&new);
-            }
-            *working.borrow_mut() = Rows::default();
-            result
+        CommonBody::Recursive(recursion) => {
+            let mut rows = Vec::new();
+            recurse(recursion, catalog, &mut |row| {
+                rows.push(row.clone());
+                Ok(true)
+            })?;
+            rows
         }
     });
     *common.cache.borrow_mut() = Some(rows.clone());
     Ok(rows)
+}
+
+/// The recursive query of a source that may be read only as far as needed.
+fn recursion_of(source: &Source) -> Option<&Recursion> {
+    match &source.kind {
+        SourceKind::Common(common) if common.cache.borrow().is_none() => match &common.body {
+            CommonBody::Recursive(recursion) => Some(recursion),
+            CommonBody::Plain(_) => None,
+        },
+        _ => None,
+    }
+}
+
+/// Makes the rows of a recursive name in the order they are made and gives each
+/// to `each` (after its OFFSET, up to its LIMIT), until `each` says to stop.
+pub fn recurse(
+    recursion: &Recursion,
+    catalog: &Catalog,
+    each: &mut dyn FnMut(&Row) -> Result<bool, Error>,
+) -> Result<(), Error> {
+    let (mut skip, mut left) = (recursion.offset, recursion.limit.unwrap_or(usize::MAX));
+    if left == 0 {
+        return Ok(());
+    }
+    let mut seen = (!recursion.all).then(|| KeyTable::new(recursion.first.output.len()));
+    let mut new = run_select(&recursion.first, None, catalog, None)?;
+    loop {
+        if let Some(seen) = &mut seen {
+            new.retain(|r| seen.insert(r).1);
+        }
+        for row in &new {
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            left -= 1;
+            if !each(row)? || left == 0 {
+                return Ok(());
+            }
+        }
+        if new.is_empty() {
+            return Ok(());
+        }
+        new = step_rows(recursion, new, catalog)?;
+    }
+}
+
+/// What the step makes from the new rows: the rows of each new row together, in
+/// the order of the new rows.
+fn step_rows(recursion: &Recursion, new: Vec<Row>, catalog: &Catalog) -> Result<Vec<Row>, Error> {
+    let step = &recursion.step;
+    let set = |rows: Vec<Row>| *recursion.working.borrow_mut() = Rc::new(rows);
+    if !step.windows.is_empty() {
+        let mut made = Vec::new();
+        for row in new {
+            set(vec![row]);
+            made.extend(run_select(step, None, catalog, None)?);
+        }
+        return Ok(made);
+    }
+    let working = step.sources.iter().position(|s| matches!(s.kind, SourceKind::Working(_)));
+    let outermost = step.joins.steps.first().map(|s| s.source);
+    if working == outermost {
+        set(new);
+        return run_select(step, None, catalog, None);
+    }
+    let places: HashMap<*const Value, usize, FastBuild> =
+        new.iter().enumerate().map(|(i, r)| (r.as_ptr(), i)).collect();
+    set(new);
+    let working = working.unwrap_or(0);
+    let mut made: Vec<(usize, Row)> = Vec::new();
+    join(step, None, catalog, &mut |rows| {
+        let parent = places.get(&rows[working].as_ptr()).copied().unwrap_or(usize::MAX);
+        let env = Env { rows, outer: None, catalog };
+        made.push((parent, eval_all(&step.output, &env)?.into()));
+        Ok(true)
+    })?;
+    made.sort_by_key(|(parent, _)| *parent);
+    Ok(made.into_iter().map(|(_, row)| row).collect())
 }
 
 // Joins
@@ -332,6 +431,7 @@ impl<'a> Joiner<'a> {
             rows: Vec::new(),
         };
         let mut key = Vec::new();
+        let mut tails: Vec<u32> = Vec::new();
         self.each_filtered(step, rows, |env, row| {
             key.clear();
             for (_, own) in &step.keys {
@@ -340,15 +440,17 @@ impl<'a> Joiner<'a> {
             if key.iter().any(Value::is_null) {
                 return Ok(());
             }
+            // The rows of a key are chained in the order of the source.
             let place = index.rows.len() as u32;
             index.rows.push(row.clone());
+            index.next.push(u32::MAX);
             let (id, new) = index.keys.insert(&key);
             if new {
                 index.heads.push(place);
-                index.next.push(u32::MAX);
+                tails.push(place);
             } else {
-                index.next.push(index.heads[id]);
-                index.heads[id] = place;
+                index.next[tails[id] as usize] = place;
+                tails[id] = place;
             }
             Ok(())
         })?;

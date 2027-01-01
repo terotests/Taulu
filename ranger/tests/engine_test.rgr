@@ -12,7 +12,36 @@ class EngineTest {
     EngineTest.is(t name (start + script) ("ok/inserted 2/" + expected))
   }
 
+  ; A script against a database file, with / for the line ends.
+  sfn stored:string (path:string script:string) {
+    def lines:[string] (strsplit (Engine.runFile(script path)) "\n")
+    return (join lines "/")
+  }
+  ; An empty file of the temporary folder.
+  sfn emptied:string (name:string) {
+    def path:string ("bin/" + name)
+    def f:Vfs (new Vfs)
+    if ((false == f.open(path)) || (false == f.cut(0))) { print ("cannot empty " + path) }
+    f.close()
+    return path
+  }
+  sfn bytes:int (path:string) {
+    def f:Vfs (new Vfs)
+    if (false == f.open(path)) { return -1 }
+    def n:int (f.size())
+    f.close()
+    return n
+  }
+  sfn content:string (path:string) {
+    def f:Vfs (new Vfs)
+    if (false == f.open(path)) { return "" }
+    def text:string (f.readFrom(0))
+    f.close()
+    return text
+  }
+
   sfn all:void (t:Check) {
+    EngineTest.round4(t)
     EngineTest.is(t "an empty script prints nothing" " ; -- nothing\n ;" "")
     EngineTest.is(t "a query prints names, rows and their number" "SELECT 1 a, NULL, 'x y';" "a|?|?/1|NULL|x y/(1 rows)")
     EngineTest.is(t "a query without rows prints its names" "SELECT 1 a WHERE 0;" "a/(0 rows)")
@@ -48,5 +77,53 @@ class EngineTest {
     EngineTest.after(t "a view of a dropped table is an error until it is back" "CREATE VIEW v AS SELECT id FROM t; BEGIN; DROP TABLE t; SELECT * FROM v; ROLLBACK; SELECT * FROM v WHERE id = 1;" "ok/ok/ok/error: table/ok/id/1/(1 rows)")
     EngineTest.after(t "a dropped view is unknown" "CREATE VIEW v AS SELECT 1; DROP VIEW v; SELECT * FROM v;" "ok/ok/error: table")
     EngineTest.after(t "a failed CREATE VIEW creates nothing" "CREATE VIEW v AS SELECT nope FROM t; DROP VIEW v;" "error: column/error: table")
+  }
+
+  sfn round4:void (t:Check) {
+    EngineTest.is(t "text in and out is UTF-8 as given" "SELECT 'äö€😀' x, LENGTH('äö€😀'), SUBSTR('äö€😀', 2, 2), UPPER('äa');" "x|?|?|?/äö€😀|4|ö€|äA/(1 rows)")
+    EngineTest.is(t "texts sort by code point" "CREATE TABLE s (v TEXT); INSERT INTO s VALUES ('！'), ('😀'), ('z'); SELECT v FROM s ORDER BY v;" "ok/inserted 3/v/z/！/😀/(3 rows)")
+    EngineTest.is(t "equal UTF-8 texts group together" "SELECT COUNT(DISTINCT x) FROM (SELECT 'ä' x UNION ALL SELECT 'ä' UNION ALL SELECT 'a') q;" "?/2/(1 rows)")
+    EngineTest.is(t "LIMIT ends an endless recursive query" "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r LIMIT 3 OFFSET 2) SELECT n FROM r;" "n/3/4/5/(3 rows)")
+    EngineTest.is(t "the reader's LIMIT ends an endless recursive query" "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT n FROM r WHERE n % 3 = 0 LIMIT 3 OFFSET 1;" "n/6/9/12/(3 rows)")
+
+    def whole:string "CREATE TABLE t (id INT PRIMARY KEY, s TEXT); INSERT INTO t VALUES (1, 'ä b'), (2, NULL); CREATE VIEW v AS SELECT id FROM t WHERE id > 1; UPDATE t SET s = 'x\ny' WHERE id = 2; DELETE FROM t WHERE id = 1; INSERT INTO t VALUES (3, '😀'); SELECT * FROM t ORDER BY id; SELECT * FROM v ORDER BY id;"
+    def inOne:string (EngineTest.stored(EngineTest.emptied("engine-one.taulu") whole))
+    def path:string (EngineTest.emptied("engine-parts.taulu"))
+    def parts:[string] (strsplit whole ";")
+    def outs:[string]
+    for parts part:string i {
+      if ((trim part) != "") { push outs (EngineTest.stored(path (part + ";"))) }
+    }
+    t.equal("a script run in parts against one file gives what it gives in one run" (join outs "/") inOne)
+    t.equal("the output with a file is the same as without it" inOne (join (strsplit (Engine.run(whole)) "\n") "/"))
+    t.equal("a file that was empty becomes a database" (substring (EngineTest.content(path)) 0 8) "taulu 1\n")
+
+    def p2:string (EngineTest.emptied("engine-tx.taulu"))
+    def made:string (EngineTest.stored(p2 "CREATE TABLE a (n INT); BEGIN; INSERT INTO a VALUES (1); COMMIT; BEGIN; INSERT INTO a VALUES (2); ROLLBACK; BEGIN; INSERT INTO a VALUES (3);"))
+    t.equal("COMMIT keeps, ROLLBACK and an open transaction leave nothing" EngineTest.stored(p2 "SELECT n FROM a;") "n/1/(1 rows)")
+    def size:int (EngineTest.bytes(p2))
+    def failed:string (EngineTest.stored(p2 "INSERT INTO a VALUES ('x'); SELECT n FROM a; BEGIN; SELECT 1; COMMIT; UPDATE a SET n = 5 WHERE n > 9; BEGIN; INSERT INTO nope VALUES (1); COMMIT;"))
+    t.int("failed statements, queries and changes of no rows append nothing" EngineTest.bytes(p2) size)
+    def dropped:string (EngineTest.stored(p2 "DROP TABLE a; CREATE TABLE a (m TEXT); INSERT INTO a VALUES ('y');"))
+    t.equal("CREATE and DROP are in the file" EngineTest.stored(p2 "SELECT * FROM a;") "m/y/(1 rows)")
+    t.equal("a transaction sees what a run before it committed" EngineTest.stored(p2 "BEGIN; SELECT COUNT(*) FROM a; COMMIT;") "ok/?/1/(1 rows)/ok")
+
+    def p3:string (EngineTest.emptied("engine-bad.taulu"))
+    def f:Vfs (new Vfs)
+    if (f.open(p3)) {
+      if (f.writeAt(0 "not a database\n")) { f.close() }
+    }
+    t.equal("a file that does not start with taulu 1 is not a database" EngineTest.stored(p3 "SELECT 1;") "error: storage")
+    t.equal("a file that cannot be opened is error: storage" EngineTest.stored("bin/no-such-folder/x.taulu" "SELECT 1;") "error: storage")
+
+    def p4:string (EngineTest.emptied("engine-torn.taulu"))
+    def first:string (EngineTest.stored(p4 "CREATE TABLE b (n INT); INSERT INTO b VALUES (1);"))
+    def g:Vfs (new Vfs)
+    if (g.open(p4)) {
+      if (g.writeAt(g.size() "R 9 1\n+ b I")) { g.close() }
+    }
+    t.equal("a torn last record is ignored" EngineTest.stored(p4 "SELECT n FROM b;") "n/1/(1 rows)")
+    def again:string (EngineTest.stored(p4 "INSERT INTO b VALUES (2);"))
+    t.equal("the next commit cuts a torn record away" EngineTest.stored(p4 "SELECT n FROM b ORDER BY n;") "n/1/2/(2 rows)")
   }
 }

@@ -161,3 +161,20 @@ fn a_descending_key_turns_only_its_own_order() {
 fn has_null_sees_a_null_in_any_place() {
     assert_eq!((has_null(&row(vec![Value::Int(1), Value::Null])), has_null(&ints(vec![1]))), (true, false));
 }
+
+// ---- UTF-8 text
+
+#[test]
+fn texts_compare_by_code_point() {
+    assert_eq!(compare(&text("😀"), &text("！")), 1);
+}
+
+#[test]
+fn compare_text_orders_like_the_utf8_bytes() {
+    assert_eq!((compare_text("ä", "z"), compare_text("a", "ä"), compare_text("äö", "äö")), (1, -1, 0));
+}
+
+#[test]
+fn equal_texts_hash_alike() {
+    assert_eq!(hash(&text("äö€😀")), hash(&text(&format!("{}{}", "äö", "€😀"))));
+}

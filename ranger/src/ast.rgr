@@ -151,6 +151,8 @@ Enum SK ( Bad End CreateTable DropTable CreateView DropView Insert Update Delete
 ; cols: the column list of INSERT and CREATE VIEW, the assigned columns of UPDATE.
 class Stmt {
   def kind:SK SK.Bad
+  ; the statement as written, without its `;`
+  def text:string ""
   def name:string ""
   def cols:[string]
   def defs:[ColDef]

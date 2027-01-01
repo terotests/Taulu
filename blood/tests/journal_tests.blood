@@ -1,0 +1,145 @@
+namespace taulu
+
+/// The record of `changes` as text.
+priv fn record_text(changes: Vec<Change>) -> str { encode(changes.view_of()).into_str_lossy() }
+
+/// A record holding `payload`, with its right length and checksum.
+priv fn record_of(payload: str) -> str {
+    let b: [u8] = payload
+    "R ${b.len()} ${checksum(b)}\n$payload"
+}
+
+/// The records read from `data`, one per `;`, their ops by `/`, and where the last whole one ends.
+priv fn read_text(data: str) -> str fails { SqlError } {
+    let found = read_records(data)?
+    let out: Vec<str> = []
+    for r in found.records {
+        out.push(std.text.join(r.map { c => show_change(c) }, "/"))
+    }
+    let end: u64 = if found.ends.is_empty() { 0 } else { found.ends[found.ends.len() - 1] }
+    "${std.text.join(out, ";")} @$end"
+}
+
+priv fn show_change(c: Change) -> str {
+    match c {
+        .Define(text) => "Q $text"
+        .Add { table, row } => "+ $table ${show_rows([row.clone()])}"
+        .Remove { table, row } => "- $table ${show_rows([row.clone()])}"
+    }
+}
+
+test "journal: the checksum of nothing is 0" { assert checksum([]) == 0 }
+test "journal: the checksum multiplies by 31 and wraps at 65521" {
+    let b: [u8] = "ab"
+    assert checksum(b) == (97 * 31 + 98) % 65521
+    let long: [u8] = "the quick brown fox jumps over the lazy dog"
+    let c: u64 = 0
+    for x in long { c = (c * 31 + x.to_u64()) % 65521 }
+    assert checksum(long) == c
+}
+test "journal: a file is a database when it starts with taulu 1" { assert is_database("taulu 1\nR 0 0\n") }
+test "journal: another start is not a database" { assert !is_database("taulu 2\n") }
+test "journal: an empty file is not a database" { assert !is_database("") }
+test "journal: a record starts with its length and checksum" { assert record_text([.Add { table: "t", row: [.Int(1)] }]) == record_of("+ t I1\n") }
+test "journal: NULL is N" { assert record_text([.Add { table: "t", row: [.Null] }]) == record_of("+ t N\n") }
+test "journal: a negative integer has a minus" { assert record_text([.Remove { table: "t", row: [.Int(-5)] }]) == record_of("- t I-5\n") }
+test "journal: a text has its length in bytes" { assert record_text([.Add { table: "t", row: [.Text("ä b\n")] }]) == record_of("+ t T5:ä b\n\n") }
+test "journal: an empty text" { assert record_text([.Add { table: "t", row: [.Text(""), .Int(0)] }]) == record_of("+ t T0: I0\n") }
+test "journal: a CREATE is a Q op with the statement as a text" { assert record_text([.Define("CREATE TABLE t (a INT)")]) == record_of("Q T22:CREATE TABLE t (a INT)\n") }
+test "journal: ops keep their order" {
+    assert record_text([.Define("DROP VIEW v"), .Remove { table: "t", row: [.Int(1)] }, .Add { table: "t", row: [.Int(2)] }]) == record_of("Q T11:DROP VIEW v\n- t I1\n+ t I2\n")
+}
+test "journal: every op and value form reads back" {
+    let changes: Vec<Change> = [
+        .Define("CREATE TABLE t (a INT, b TEXT)"), .Add { table: "t", row: [.Int(-7), .Text("x y\nz 😀")] },
+        .Remove { table: "t", row: [.Null, .Text("")] }, .Add { table: "t", row: [.Int(2147483647), .Null] },
+    ]
+    let data = record_text(changes)
+    assert read_text(data)? == "${std.text.join(changes.map { c => show_change(c) }, "/")} @${data.len()}"
+}
+test "journal: records follow each other" {
+    let data = record_of("+ t I1\n")
+    data.push(record_of("- t I1\n"))
+    assert read_text(data)? == "+ t 1;- t 1 @${data.len()}"
+}
+test "journal: nothing to read" { assert read_text("")? == " @0" }
+test "journal: a record cut inside its first line is torn" {
+    let whole = record_of("+ t I1\n")
+    let data = whole.clone()
+    data.push("R 12 3")
+    assert read_text(data)? == "+ t 1 @${whole.len()}"
+}
+test "journal: a record cut inside its payload is torn" {
+    let whole = record_of("+ t I1\n")
+    let data = whole.clone()
+    data.push("R 7 999\n+ t")
+    assert read_text(data)? == "+ t 1 @${whole.len()}"
+}
+test "journal: a record whose length is too long is torn" {
+    let data = "R 9 ${checksum("+ t I1\n")}\n+ t I1\n"
+    assert read_text(data)? == " @0"
+}
+test "journal: a record whose checksum does not match is torn" {
+    let whole = record_of("+ t I1\n")
+    let data = whole.clone()
+    data.push("R 7 ${checksum("+ t I2\n")}\n+ t I3\n")
+    assert read_text(data)? == "+ t 1 @${whole.len()}"
+}
+test "journal: a record without its R is torn" { assert read_text("X 7 0\n+ t I1\n")? == " @0" }
+test "journal: a whole record with a bad op is a storage error" {
+    assert (try read_records(record_of("* t I1\n"))) is .Err(e) && e.kind == .Storage
+}
+test "journal: a text whose length runs past the op is a storage error" {
+    assert (try read_records(record_of("+ t T9:ab\n"))) is .Err(e) && e.kind == .Storage
+}
+
+/// `t (id key, a INT, b TEXT)` with three rows.
+priv fn journal_db() -> Catalog fails { SqlError } {
+    let db = Catalog.new()
+    make_table(mut db, "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT)", "1|10|x;2|20|y;3|NULL|NULL")?
+    db
+}
+
+/// Applies a record's changes, as the engine does when it has no `Define` to run.
+priv fn apply_all(mut db: Catalog, changes: Vec<Change>) fails { SqlError } {
+    let at = apply_rows(mut db, changes, 0)?
+    assert at == changes.len()
+}
+
+test "journal: applying what a transaction wrote gives the same tables" {
+    let db = journal_db()?
+    let copy = journal_db()?
+    db.recording = true
+    db.insert_rows(0, rows_from("4|40|d;5|50|e"))?
+    db.update_rows(0, [0, 1], rows_from("1|11|x;2|NULL|z"))?
+    db.delete_rows(0, [2, 4])
+    db.insert_rows(0, rows_from("3|33|w"))?
+    let found = read_records(encode(db.changes.view_of()).view_of())?
+    apply_all(mut copy, found.records[0])?
+    assert sorted_rows(copy) == sorted_rows(db)
+    assert keys_hold(copy)
+}
+test "journal: a - after a + of the same row takes the new row back" {
+    let db = journal_db()?
+    apply_all(mut db, [.Add { table: "t", row: vals("9|9|a") }, .Remove { table: "t", row: vals("9|9|a") }])?
+    assert sorted_rows(db) == "1|10|x;2|20|y;3|NULL|NULL"
+}
+test "journal: - finds a row with NULLs" {
+    let db = journal_db()?
+    apply_all(mut db, [.Remove { table: "t", row: vals("3|NULL|NULL") }])?
+    assert sorted_rows(db) == "1|10|x;2|20|y"
+}
+test "journal: applying stops at a Define" {
+    let db = journal_db()?
+    let changes: Vec<Change> = [.Add { table: "t", row: vals("4|4|a") }, .Define("DROP TABLE t"), .Add { table: "t", row: vals("5|5|a") }]
+    assert apply_rows(mut db, changes, 0)? == 1
+    assert sorted_rows(db) == "1|10|x;2|20|y;3|NULL|NULL;4|4|a"
+}
+test "journal: an op on an unknown table is a storage error" {
+    let db = journal_db()?
+    assert (try apply_rows(mut db, [.Add { table: "nope", row: vals("1") }], 0)) is .Err(e) && e.kind == .Storage
+}
+test "journal: an op with the wrong number of values is a storage error" {
+    let db = journal_db()?
+    assert (try apply_rows(mut db, [.Add { table: "t", row: vals("1|2") }], 0)) is .Err(e) && e.kind == .Storage
+}

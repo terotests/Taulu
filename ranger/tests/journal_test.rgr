@@ -1,0 +1,193 @@
+Import "../src/journal.rgr"
+
+class JournalTest {
+  ; The values of a row from "I1,N,Tä b" (an empty text is "T").
+  sfn vals:[Value] (text:string) {
+    def out:[Value]
+    for (strsplit text ",") c:string i {
+      if (c == "N") {
+        push out (Val.nul())
+      } {
+        if ((substring c 0 1) == "I") {
+          push out (Val.int((unwrap (str2int (substring c 1 (strlen c))))))
+        } {
+          push out (Val.text((substring c 1 (strlen c))))
+        }
+      }
+    }
+    return out
+  }
+
+  ; The ops of records as text: "+t:1,NULL|Q:CREATE ..." per record, records by "/".
+  sfn show:string (jr:JournalRead) {
+    def recs:[string]
+    for jr.records rec:JournalRecord i {
+      def ops:[string]
+      for rec.ops op:JournalOp j {
+        if (op.kind == 0) {
+          push ops ("Q:" + op.text)
+        } {
+          def sign:string "+"
+          if (op.kind == 2) { sign = "-" }
+          def cells:[string]
+          for op.vals v:Value k {
+            push cells (Val.show(v))
+          }
+          push ops (sign + op.table + ":" + (join cells ","))
+        }
+      }
+      push recs (join ops "|")
+    }
+    return (join recs "/")
+  }
+
+  sfn read:string (text:string) {
+    return JournalTest.show(Journal.read(text 8))
+  }
+  sfn endOf:int (text:string) {
+    def jr:JournalRead (Journal.read(text 8))
+    return jr.end
+  }
+
+  ; A catalog with p (id INT PRIMARY KEY, n INT, s TEXT) and q (a INT).
+  sfn catalog:Catalog () {
+    def c:Catalog (new Catalog)
+    c.addTable(Fixture.table("CREATE TABLE p (id INT PRIMARY KEY, n INT, s TEXT)"))
+    c.addTable(Fixture.table("CREATE TABLE q (a INT)"))
+    return c
+  }
+  sfn table:Table (c:Catalog name:string) {
+    def e:Entry (c.find(name))
+    return (unwrap e.table)
+  }
+  ; Applies the records of a text to the catalog.
+  sfn apply:void (c:Catalog text:string) {
+    def jr:JournalRead (Journal.read(text 0))
+    for jr.records rec:JournalRecord i {
+      def at:int (Journal.apply(c rec 0))
+    }
+  }
+  sfn rows:string (c:Catalog name:string) {
+    def t:Table (JournalTest.table(c name))
+    def lines:[string] (strsplit (Fixture.show(t.rows)) ";")
+    def sorted:[string] (sort lines (fn:int (a:string b:string) {
+      return Val.cmpText(a b)
+    }))
+    return (join sorted ";")
+  }
+
+  sfn all:void (t:Check) {
+    JournalTest.encoding(t)
+    JournalTest.reading(t)
+    JournalTest.torn(t)
+    JournalTest.applying(t)
+  }
+
+  sfn encoding:void (t:Check) {
+    t.equal("NULL is N" Journal.value(Val.nul()) "N")
+    t.equal("an INT is I and its decimal" Journal.value(Val.int(42)) "I42")
+    t.equal("a negative INT has -" Journal.value(Val.int(-5)) "I-5")
+    t.equal("a TEXT has its length in bytes" Journal.value(Val.text("ä😀")) "T6:ä😀")
+    t.equal("a TEXT may hold spaces and newlines" Journal.value(Val.text("a b\n")) "T4:a b\n")
+    t.equal("an empty TEXT has length 0" Journal.value(Val.text("")) "T0:")
+    t.equal("an added row is + with its values" Journal.row("+" "p" JournalTest.vals("I1,N,Tx")) "+ p I1 N T1:x\n")
+    t.equal("a removed row is - with its values" Journal.row("-" "q" JournalTest.vals("I-3")) "- q I-3\n")
+    t.equal("a CREATE or DROP is Q with its text" Journal.query("DROP TABLE q") "Q T12:DROP TABLE q\n")
+    t.int("the length of a text counts UTF-8 bytes" Journal.bytes("aä€😀") 10)
+    t.int("the checksum of no bytes is 0" Journal.check("") 0)
+    t.int("the checksum goes over each byte" Journal.check("ab") ((97 * 31) + 98))
+    t.int("the checksum stays below 65521" Journal.check("zzzzzzzz") 30517)
+    t.int("the checksum takes the bytes of UTF-8" Journal.check("ä") ((195 * 31) + 164))
+    t.equal("a record has R, the length and the checksum" Journal.record("+ q I1\n") "R 7 60663\n+ q I1\n")
+  }
+
+  sfn reading:void (t:Check) {
+    def one:string (Journal.record("+ p I1 N T3:a\nb\n- q I2\n"))
+    def two:string (Journal.record("Q T12:DROP TABLE q\n+ p I-7 T2:é N\n"))
+    def file:string ("taulu 1\n" + one + two)
+    def text:string (substring file 8 (strlen file))
+    t.equal("records are read with their ops in order" JournalTest.read(text) "+p:1,NULL,a\nb|-q:2/Q:DROP TABLE q|+p:-7,é,NULL")
+    t.int("the end is after the last record, in bytes" JournalTest.endOf(text) (8 + Journal.bytes(text)))
+    t.equal("nothing after the offset is no records" JournalTest.read("") "")
+    t.int("the end of nothing is the offset" JournalTest.endOf("") 8)
+    def jr:JournalRead (Journal.read(text 8))
+    t.no("whole records are not torn" jr.torn)
+  }
+
+  sfn torn:void (t:Check) {
+    def good:string (Journal.record("+ q I1\n"))
+    def last:string (Journal.record("+ q I2\n"))
+    def cut:string (substring last 0 ((strlen last) - 3))
+    t.equal("a record that the file ends inside is left out" JournalTest.read((good + cut)) "+q:1")
+    t.int("the end stays before the torn record" JournalTest.endOf((good + cut)) (8 + (strlen good)))
+    t.equal("a record whose header the file ends inside is left out" JournalTest.read((good + "R 7")) "+q:1")
+    t.equal("a record with a wrong checksum is left out" JournalTest.read((good + "R 7 13824\n+ q I2\n")) "+q:1")
+    t.equal("a record with a wrong length is left out" JournalTest.read((good + "R 6 13854\n+ q I2\n")) "+q:1")
+    t.equal("a record longer than the file is left out" JournalTest.read((good + "R 70 13854\n+ q I2\n")) "+q:1")
+    t.equal("bytes that are not a record are left out" JournalTest.read((good + "xyz")) "+q:1")
+    def jr:JournalRead (Journal.read((good + cut) 8))
+    t.yes("a torn record is noticed" jr.torn)
+  }
+
+  sfn applying:void (t:Check) {
+    def c:Catalog (JournalTest.catalog())
+    def p:Table (JournalTest.table(c "p"))
+    def q:Table (JournalTest.table(c "q"))
+    def ops:[string]
+    def rows:[Row] (Fixture.rows(p "1,10,a;2,,b b;3,30,ä"))
+    t.yes("the rows go in" c.insert(p rows))
+    for rows r:Row i {
+      push ops (Journal.row("+" "p" r.v))
+    }
+    def qs:[Row] (Fixture.rows(q "5;5;6"))
+    t.yes("rows without a key go in" c.insert(q qs))
+    for qs r2:Row i2 {
+      push ops (Journal.row("+" "q" r2.v))
+    }
+    def pr:Row (itemAt p.rows 1)
+    def qr:Row (itemAt q.rows 0)
+    push ops (Journal.row("-" "p" pr.v))
+    push ops (Journal.row("-" "q" qr.v))
+    def pgone:[Row]
+    push pgone pr
+    c.remove(p pgone)
+    def qgone:[Row]
+    push qgone qr
+    c.remove(q qgone)
+    def old:Row (itemAt p.rows 2)
+    push ops (Journal.row("-" "p" old.v))
+    def changed:[Row]
+    push changed old
+    def fresh:[Row] (Fixture.rows(p "3,31,ö"))
+    t.yes("a row changes" c.update(p changed fresh))
+    push ops (Journal.row("+" "p" old.v))
+    push ops (Journal.row("+" "q" JournalTest.vals("I9")))
+    push ops (Journal.row("-" "q" JournalTest.vals("I9")))
+    def file:string (Journal.record((join ops "")))
+    def d:Catalog (JournalTest.catalog())
+    JournalTest.apply(d file)
+    t.equal("applying what a transaction wrote gives the same keyed table" JournalTest.rows(d "p") JournalTest.rows(c "p"))
+    t.equal("applying what a transaction wrote gives the same plain table" JournalTest.rows(d "q") JournalTest.rows(c "q"))
+    def dp:Table (JournalTest.table(d "p"))
+    def hit@(optional):Row (dp.lookup(0 Val.int(3)))
+    t.yes("the key index finds an applied row" (!null? hit))
+    def miss@(optional):Row (dp.lookup(0 Val.int(2)))
+    t.yes("the key index does not find a removed row" (null? miss))
+    t.int("the live rows are counted" dp.liveRows 2)
+
+    def e:Catalog (JournalTest.catalog())
+    def payload:string "+ q I1\nQ T12:DROP TABLE q\n+ p I4 N N\n"
+    def rec:JournalRecord (Journal.ops(payload 0 (strlen payload)))
+    t.int("applying stops at a Q op and says where it is" Journal.apply(e rec 0) 1)
+    t.int("applying after it goes to the end" Journal.apply(e rec 2) 3)
+    t.equal("the ops before the Q op are applied" JournalTest.rows(e "q") "1")
+    t.equal("the ops after it too" JournalTest.rows(e "p") "4,NULL,NULL")
+    def dup:Catalog (JournalTest.catalog())
+    JournalTest.apply(dup (Journal.record("+ q I7\n+ q I7\n+ q I8\n")))
+    JournalTest.apply(dup (Journal.record("- q I7\n- q I8\n+ q I8\n")))
+    t.equal("- removes one row of equal values" JournalTest.rows(dup "q") "7;8")
+    def nul:Catalog (JournalTest.catalog())
+    JournalTest.apply(nul (Journal.record("+ p I1 N N\n+ p I2 N N\n- p I1 N N\n")))
+    t.equal("NULL equals NULL when a row is removed" JournalTest.rows(nul "p") "2,NULL,NULL")
+  }
+}
