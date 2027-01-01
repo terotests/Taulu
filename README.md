@@ -60,7 +60,8 @@ Ranger targets and what the numbers do not say: [docs/SPEED.md](docs/SPEED.md).
 | update every row | 5.3 | 11 | 9.9 | 7.4 | 54 | 36 | 16 | 41 | 23 |
 | 40,000 single inserts | 77 | 62 | 96 | 89 | 250 | 196 | 296 | 269 | 291 |
 
-The native builds are mostly as fast as SQLite or faster on these queries, and JavaScript takes about
+The handwritten versions and the `.rs` source in cargo are mostly as fast as SQLite or faster on these
+queries. Rust and C++ written by Ranger mostly take one to four times SQLite's time, JavaScript mostly
 two to six times SQLite's time, apart from `LIKE` in the `.rs` source. SQLite does much more, and it
 also chooses the join order, which this engine does not.
 
