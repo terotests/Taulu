@@ -32,25 +32,26 @@ source compiled by cargo directly, as strict `.rs` is also plain Rust:
 
 | Workload, ms | Rust: `.rgr` | `.rs` | C++: `.rgr` | `.rs` | Go: `.rgr` | `.rs` | JS: `.rgr` | `.rs` | Java: `.rgr` | `.rs` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| load 70,000 rows | 241 | 95 | 187 | 306 | 258 | 581 | 353 | 371 | 388 | 652 |
-| filter and sum | 10 | 3.0 | 8.5 | 11 | 13 | 8.0 | 7.1 | 11 | 15 | 16 |
-| LIKE scan | 2.4 | 1.0 | 4.7 | 3.5 | 3.0 | 1.6 | 2.9 | 86 | 4.8 | 5.6 |
-| group by, 20,000 groups | 37 | 12 | 27 | 16 | 39 | 20 | 66 | 40 | 55 | 61 |
-| join on a key | 63 | 28 | 46 | 61 | 68 | 84 | 65 | 92 | 74 | 75 |
-| left join without a key | 57 | 35 | 60 | 54 | 65 | 83 | 82 | 75 | 74 | 81 |
-| correlated lookup | 50 | 17 | 38 | 33 | 76 | 64 | 86 | 67 | 80 | 74 |
-| IN (query) | 24 | 7.4 | 15 | 12 | 25 | 12 | 30 | 21 | 35 | 39 |
-| sort 50,000 rows | 57 | 45 | 39 | 82 | 66 | 78 | 121 | 167 | 123 | 184 |
-| window running sum | 125 | 46 | 106 | 82 | 108 | 108 | 136 | 179 | 114 | 199 |
-| recursive, 50,000 steps | 31 | 13 | 16 | 12 | 31 | 17 | 28 | 31 | 51 | 43 |
-| 40,000 lookups by key | 209 | 122 | 221 | 221 | 273 | 609 | 253 | 366 | 441 | 4,494 |
-| update every row | 54 | 7.4 | 26 | 13 | 33 | 22 | 41 | 23 | 33 | 30 |
-| 40,000 single inserts | 250 | 89 | 132 | 211 | 216 | 424 | 269 | 291 | 239 | 1,973 |
+| load 70,000 rows | 241 | 95 | 160 | 227 | 258 | 581 | 353 | 371 | 388 | 652 |
+| filter and sum | 10 | 3.0 | 7.8 | 10 | 13 | 8.0 | 7.1 | 11 | 15 | 16 |
+| LIKE scan | 2.4 | 1.0 | 4.7 | 2.6 | 3.0 | 1.6 | 2.9 | 86 | 4.8 | 5.6 |
+| group by, 20,000 groups | 37 | 12 | 32 | 16 | 39 | 20 | 66 | 40 | 55 | 61 |
+| join on a key | 63 | 28 | 57 | 52 | 68 | 84 | 65 | 92 | 74 | 75 |
+| left join without a key | 57 | 35 | 56 | 44 | 65 | 83 | 82 | 75 | 74 | 81 |
+| correlated lookup | 50 | 17 | 41 | 27 | 76 | 64 | 86 | 67 | 80 | 74 |
+| IN (query) | 24 | 7.4 | 19 | 6.5 | 25 | 12 | 30 | 21 | 35 | 39 |
+| sort 50,000 rows | 57 | 45 | 42 | 75 | 66 | 78 | 121 | 167 | 123 | 184 |
+| window running sum | 125 | 46 | 111 | 70 | 108 | 108 | 136 | 179 | 114 | 199 |
+| recursive, 50,000 steps | 31 | 13 | 21 | 18 | 31 | 17 | 28 | 31 | 51 | 43 |
+| 40,000 lookups by key | 209 | 122 | 144 | 266 | 273 | 609 | 253 | 366 | 441 | 4,494 |
+| update every row | 54 | 7.4 | 31 | 13 | 33 | 22 | 41 | 23 | 33 | 30 |
+| 40,000 single inserts | 250 | 89 | 146 | 157 | 216 | 424 | 269 | 291 | 239 | 1,973 |
 
 Python and PHP are not in the table; they are several times slower.
 
-The two C++ columns were measured again with ranger-compiler 4.3.1, which writes small unchanging classes as
-C++ values (before, with the 4.3.0 compiler: load 234 and 349 ms, sorting 77 and 107 ms). The engine had gained indexes by then. The other
+The two C++ columns, also in the table of indexes below, were measured again with ranger-compiler 4.3.2 after round 6.
+It makes a counted pointer one word and creates no object for an unset `Result` value (load: 234 and 349 ms with 4.3.0,
+187 and 306 ms with 4.3.1, 160 and 227 ms now). The other
 Ranger columns are from 4.3.0. The C++ and Rust builds were made with `-native-fast-alloc` (freed blocks go to lists for reuse and not back to the system)
 and C++ with `-cpp-single-thread` (reference counts without atomics). The first round used
 ranger-compiler 4.2.0 without these flags: loading took 391 ms in C++ and 415 ms in Rust, sorting
@@ -67,11 +68,11 @@ and reads `ord` for each customer: 39 s for one run. The next row is the same af
 
 | Workload, ms | SQLite | Blood | Rust | `.rs` cargo | `.rgr` JS | `.rgr` C++ | `.rgr` Rust | `.rgr` Go | `.rs` JS | `.rs` C++ | `.rs` Go |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| correlated lookup by key | 34 | 17 | 23 | 23 | 101 | 61 | 53 | 68 | 66 | 56 | 74 |
-| correlated lookup, no index | 38,800 | 17 | 17 | 19 | 82 | 47 | 41 | 48 | 54 | 38 | 54 |
-| same with CREATE INDEX | 25 | 17 | 22 | 21 | 77 | 51 | 50 | 57 | 64 | 46 | 67 |
-| 20,000 lookups by indexed text | 201 | 54 | 72 | 77 | 239 | 154 | 166 | 135 | 263 | 234 | 333 |
-| 2,000 updates by indexed column | 228 | 85 | 98 | 79 | 549 | 927 | 487 | 382 | 349 | 207 | 268 |
+| correlated lookup by key | 34 | 17 | 23 | 23 | 101 | 41 | 53 | 68 | 66 | 27 | 74 |
+| correlated lookup, no index | 38,800 | 17 | 17 | 19 | 82 | 28 | 41 | 48 | 54 | 12 | 54 |
+| same with CREATE INDEX | 25 | 17 | 22 | 21 | 77 | 39 | 50 | 57 | 64 | 24 | 67 |
+| 20,000 lookups by indexed text | 201 | 54 | 72 | 77 | 239 | 100 | 166 | 135 | 263 | 155 | 333 |
+| 2,000 updates by indexed column | 228 | 85 | 98 | 79 | 549 | 520 | 487 | 382 | 349 | 179 | 268 |
 
 The last row changes about 100 rows per statement. It is slow in C++ from `.rgr` for the reason below:
 each row is a heap object, and an UPDATE makes new ones.

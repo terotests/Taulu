@@ -5,7 +5,7 @@
 # RGRC is the Ranger compiler, default `npx ranger-compiler`.
 set -u
 cd "$(dirname "$0")/.."; ROOT=$PWD
-RGRC=${RGRC:-npx --yes ranger-compiler@4.3.1}
+RGRC=${RGRC:-npx --yes ranger-compiler@4.3.2}
 RANGER="js go cpp rust python php java"
 ALL="blood rust rangerrs-cargo"
 for t in $RANGER; do ALL="$ALL ranger-$t"; done
