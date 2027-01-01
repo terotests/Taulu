@@ -32,26 +32,26 @@ source compiled by cargo directly, as strict `.rs` is also plain Rust:
 
 | Workload, ms | Rust: `.rgr` | `.rs` | C++: `.rgr` | `.rs` | Go: `.rgr` | `.rs` | JS: `.rgr` | `.rs` | Java: `.rgr` | `.rs` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| load 70,000 rows | 241 | 95 | 234 | 349 | 258 | 581 | 353 | 371 | 388 | 652 |
-| filter and sum | 10 | 3.0 | 12 | 11 | 13 | 8.0 | 7.1 | 11 | 15 | 16 |
-| LIKE scan | 2.4 | 1.0 | 2.8 | 4.4 | 3.0 | 1.6 | 2.9 | 86 | 4.8 | 5.6 |
-| group by, 20,000 groups | 37 | 12 | 39 | 22 | 39 | 20 | 66 | 40 | 55 | 61 |
-| join on a key | 63 | 28 | 50 | 58 | 68 | 84 | 65 | 92 | 74 | 75 |
-| left join without a key | 57 | 35 | 70 | 62 | 65 | 83 | 82 | 75 | 74 | 81 |
-| correlated lookup | 50 | 17 | 57 | 31 | 76 | 64 | 86 | 67 | 80 | 74 |
-| IN (query) | 24 | 7.4 | 25 | 15 | 25 | 12 | 30 | 21 | 35 | 39 |
-| sort 50,000 rows | 57 | 45 | 77 | 107 | 66 | 78 | 121 | 167 | 123 | 184 |
-| window running sum | 125 | 46 | 145 | 101 | 108 | 108 | 136 | 179 | 114 | 199 |
-| recursive, 50,000 steps | 31 | 13 | 28 | 24 | 31 | 17 | 28 | 31 | 51 | 43 |
-| 40,000 lookups by key | 209 | 122 | 237 | 367 | 273 | 609 | 253 | 366 | 441 | 4,494 |
-| update every row | 54 | 7.4 | 36 | 16 | 33 | 22 | 41 | 23 | 33 | 30 |
-| 40,000 single inserts | 250 | 89 | 196 | 296 | 216 | 424 | 269 | 291 | 239 | 1,973 |
+| load 70,000 rows | 241 | 95 | 187 | 306 | 258 | 581 | 353 | 371 | 388 | 652 |
+| filter and sum | 10 | 3.0 | 8.5 | 11 | 13 | 8.0 | 7.1 | 11 | 15 | 16 |
+| LIKE scan | 2.4 | 1.0 | 4.7 | 3.5 | 3.0 | 1.6 | 2.9 | 86 | 4.8 | 5.6 |
+| group by, 20,000 groups | 37 | 12 | 27 | 16 | 39 | 20 | 66 | 40 | 55 | 61 |
+| join on a key | 63 | 28 | 46 | 61 | 68 | 84 | 65 | 92 | 74 | 75 |
+| left join without a key | 57 | 35 | 60 | 54 | 65 | 83 | 82 | 75 | 74 | 81 |
+| correlated lookup | 50 | 17 | 38 | 33 | 76 | 64 | 86 | 67 | 80 | 74 |
+| IN (query) | 24 | 7.4 | 15 | 12 | 25 | 12 | 30 | 21 | 35 | 39 |
+| sort 50,000 rows | 57 | 45 | 39 | 82 | 66 | 78 | 121 | 167 | 123 | 184 |
+| window running sum | 125 | 46 | 106 | 82 | 108 | 108 | 136 | 179 | 114 | 199 |
+| recursive, 50,000 steps | 31 | 13 | 16 | 12 | 31 | 17 | 28 | 31 | 51 | 43 |
+| 40,000 lookups by key | 209 | 122 | 221 | 221 | 273 | 609 | 253 | 366 | 441 | 4,494 |
+| update every row | 54 | 7.4 | 26 | 13 | 33 | 22 | 41 | 23 | 33 | 30 |
+| 40,000 single inserts | 250 | 89 | 132 | 211 | 216 | 424 | 269 | 291 | 239 | 1,973 |
 
 Python and PHP are not in the table; they are several times slower.
 
-The Ranger builds were made with the compiler of
-[Ranger PR #1365](https://github.com/terotests/Ranger/pull/1365), which is not on npm yet, and the C++ and
-Rust ones with `-native-fast-alloc` (freed blocks go to lists for reuse and not back to the system)
+The two C++ columns were measured again with ranger-compiler 4.3.1, which writes small unchanging classes as
+C++ values (before, with the 4.3.0 compiler: load 234 and 349 ms, sorting 77 and 107 ms). The engine had gained indexes by then. The other
+Ranger columns are from 4.3.0. The C++ and Rust builds were made with `-native-fast-alloc` (freed blocks go to lists for reuse and not back to the system)
 and C++ with `-cpp-single-thread` (reference counts without atomics). The first round used
 ranger-compiler 4.2.0 without these flags: loading took 391 ms in C++ and 415 ms in Rust, sorting
 130 and 98 ms.

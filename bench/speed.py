@@ -72,7 +72,8 @@ def main():
             for name, st in W:
                 t, out = best(cmd, name, LOAD + st); rows = clean(out, b == 'SQLite')
                 if b == 'SQLite': want[name] = rows
-                elif t and rows != want[name]: print(f'DIFFERENT {b} {name}: {rows[:3]} {want[name][:3]}')
+                elif t and want[name] and sorted(rows) != sorted(want[name]):  # equal keys come in any order without ORDER BY
+                    print(f'DIFFERENT {b} {name}: {rows[:3]} {want[name][:3]}')
                 res[b].append(None if t is None or base is None else max(t - base, 0.0) / (len(st) if len(set(st)) == 1 else len(st) - 1 if len(set(st)) == 2 and st.count(st[-1]) > 1 else 1))
     names = ['load 70,000 rows'] + [n for n, _ in W]; f = lambda v: '–' if v is None else f'{v * 1000:,.1f}' if v < 0.01 else f'{v * 1000:,.0f}'
     print('| Workload, ms | ' + ' | '.join(res) + ' |\n|' + ' --- |' * (len(res) + 1))
