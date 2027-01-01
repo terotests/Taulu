@@ -9,6 +9,9 @@ tokens each language costs are measured for every feature: [docs/TOKENS.md](docs
 All four have [the same files and the same kind of unit tests](docs/STRUCTURE.md),
 and every build passes the same tests against SQLite.
 
+**Try it in the browser:** [terotests.github.io/taulu](https://terotests.github.io/taulu/), a playground
+with example data, charts and CSV import, running the WebAssembly builds ([playground/](playground)).
+
 ## What it can do
 
 The full description is [docs/SPEC.md](docs/SPEC.md). In short:
@@ -116,6 +119,19 @@ Milliseconds against SQLite's official WebAssembly build, both in Node:
 | 40,000 single inserts | 73 | 225 | 93 | 92 | 710 |
 
 Sizes of every build, the rest of the workloads and how to load a module: [docs/WASM.md](docs/WASM.md).
+
+### Playground
+
+[terotests.github.io/taulu](https://terotests.github.io/taulu/) runs the Rust, Ranger `.rs` and Ranger `.rgr`
+WebAssembly builds in a web worker: example databases (a web shop, a weather year, an org chart), SQL
+with results as tables or bar charts, CSV import, a link to share a query, and time for each statement, so
+the engines can be compared on the same query. Blood is not there, as its toolchain is not on GitHub's runners.
+
+The engine starts from an empty database on every call, so the page keeps the statements that changed
+the data (in the browser's local storage) and runs them again before each query; the time of that is
+shown. `playground/build.sh` builds the site into `out/site`, and `.github/workflows/pages.yml` publishes
+it from `main`. `node playground/test.mjs <taulu.wasm>...` runs every example on the given builds and
+checks that they agree.
 
 ## Versions
 
