@@ -68,8 +68,8 @@ after!(a_view_works_again_with_a_new_table, "CREATE VIEW v AS SELECT id FROM t; 
 
 #[test]
 fn the_example_prints_what_it_should() {
-    let want = include_str!("example.txt");
-    let got = run(include_str!("example.sql"));
+    let want = include_str!("../../tests/example.txt");
+    let got = run(include_str!("../../tests/example.sql"));
     let different = want.lines().zip(got.lines()).find(|(w, g)| w != g);
     assert!(got == want, "expected and came first differ in {:?}", different);
 }

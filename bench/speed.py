@@ -9,7 +9,7 @@ Each program runs a whole script from a file: it parses, runs and prints, in mem
 time of a query is that of a script that loads the tables and repeats it, minus a script that
 only loads them, divided by the repeats: the best of several runs. The outputs must be the same as SQLite's.
 """
-import argparse, glob, os, random, subprocess, tempfile, time
+import argparse, glob, json, os, random, subprocess, tempfile, time
 HERE = os.path.dirname(os.path.abspath(__file__)); OUT = HERE + '/../out'
 CUST, ORD = 20000, 50000
 r = random.Random(1)
@@ -40,7 +40,8 @@ def clean(text, lite):
     L = text.split('\n')[:-1]
     return L if lite else [l for l in L if not (l == 'ok' or l[0] == '(' and l.endswith(' rows)') or l.startswith(('inserted ', 'updated ')))]
 def main():
-    a = argparse.ArgumentParser(); a.add_argument('builds', nargs='*'); a.add_argument('--md', action='store_true'); a.add_argument('-n', type=int, default=3); a = a.parse_args()
+    a = argparse.ArgumentParser(); a.add_argument('builds', nargs='*'); a.add_argument('--md', action='store_true'); a.add_argument('-n', type=int, default=3); a.add_argument('--json', action='store_true', help='print the workloads, for bench/wasm.mjs'); a = a.parse_args()
+    if a.json: return print(json.dumps({'load': LOAD, 'workloads': W}))
     builds = a.builds or sorted(os.path.basename(os.path.dirname(p)) for p in glob.glob(OUT + '/*/run'))
     cmds = {'SQLite': ['sqlite3', '-batch', '-header', '-nullvalue', 'NULL', '-cmd', '.changes off', ':memory:', '.read input.sql']}
     cmds.update({b: open(f'{OUT}/{b}/run').read().split() for b in builds})

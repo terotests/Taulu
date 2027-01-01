@@ -170,8 +170,8 @@ fn commit_and_rollback_outside_a_transaction_are_errors() {
 
 #[test]
 fn the_example_prints_what_it_should() {
-    let script = std::fs::read_to_string("tests/example.sql").unwrap_or_default();
-    let expected = std::fs::read_to_string("tests/example.txt").unwrap_or_default();
+    let script = std::fs::read_to_string("../tests/example.sql").unwrap_or_default();
+    let expected = std::fs::read_to_string("../tests/example.txt").unwrap_or_default();
     assert_eq!(run(&script), expected);
 }
 

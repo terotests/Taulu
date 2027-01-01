@@ -1,0 +1,20 @@
+[package]
+name = "taulu-wasm"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+ranger = { path = "../../third_party/ranger" }
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+strip = true
+
+[workspace]

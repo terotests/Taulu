@@ -1,0 +1,16 @@
+/// The engine as a WebAssembly module.
+namespace taulu
+
+/// The imports of the module.
+extern service Host {
+    fn out(text: [u8]) = "taulu_out"
+}
+
+/// Runs a script; the text it prints goes to `taulu_out`.
+@export("taulu_run")
+pub fn taulu_run(script: [u8]) {
+    let out = run(std.text.from_utf8_lossy(script))
+    provide { Host } {
+        Host.out(std.bytes.of_str(out))
+    }
+}

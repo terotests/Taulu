@@ -12,6 +12,7 @@ jobs:
       - uses: actions/setup-node@v5
         with: { node-version: 22 }
       - run: npm install -g ranger-compiler@4.2.0 --omit=optional
+      - run: rustup target add wasm32-unknown-unknown
       - run: scripts/build.sh
         env: { RGRC: rgrc }
       - run: rust/unit.sh

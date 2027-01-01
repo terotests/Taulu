@@ -1,0 +1,9 @@
+Package {
+    name: "taulu"
+    version: "0.1.0"
+    entry: "taulu.main"
+    ffi: Ffi {
+        symbols: ["taulu_out", "taulu_run"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}

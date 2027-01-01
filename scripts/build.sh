@@ -10,6 +10,7 @@ RANGER="js go cpp rust python php java"
 ALL="blood rust rangerrs-cargo"
 for t in $RANGER; do ALL="$ALL ranger-$t"; done
 for t in js go cpp python php java; do ALL="$ALL rangerrs-$t"; done
+ALL="$ALL blood-wasm rust-wasm rangerrs-wasm ranger-wasm"
 
 # ranger <source> <target> <dir>: source -> target language -> program
 ranger() {
@@ -35,12 +36,34 @@ ranger() {
   esac
 }
 cargo_() { (cd "$1" && CARGO_TARGET_DIR=$2/target cargo build --release -q) && cp "$2/target/release/taulu" "$2/taulu" && echo "$2/taulu" > "$2/run"; }
-need() { case $1 in blood) echo blood;; *-js) echo node;; *-go) echo go;; *-cpp) echo "${CXX:-g++}";; *-python) echo python3;; *-php) echo php;; *-java) echo javac;; *) echo cargo;; esac; }
+# the WebAssembly modules, see wasm/: taulu.wasm for speed, taulu-small.wasm for size
+wasm() {
+  local b=$1 d=$2 p=$1 o f
+  case $b in
+    blood) mkdir -p "$d/pkg" && cp -r blood/src wasm/blood/package.blood "$d/pkg/" && cp wasm/blood/wasm.blood "$d/pkg/src/" || return 1;;
+    rangerrs) p=ranger-rs;;
+    ranger) # Ranger writes Rust; its `#![allow]` lines go as the file is included in another
+      $RGRC -l=rust ranger/src/main.rgr -d="$d" -o=main.rs -nodecli > "$d/rgrc.log" 2>&1
+      grep -v '^#!\[' "$d/main.rs" > "$d/taulu.rs" || return 1;;
+  esac
+  for o in 3 z; do
+    f=$d/taulu.wasm; [ $o = z ] && f=$d/taulu-small.wasm
+    if [ "$b" = blood ]; then
+      (cd "$d/pkg" && blood build . --release --opt $o --target wasm32-unknown-unknown --emit cdylib --wasm-stack-size 16777216 -o "$f") || return 1
+    else
+      (cd "wasm/$p" && TAULU_RGR=$d/taulu.rs CARGO_PROFILE_RELEASE_OPT_LEVEL=$o CARGO_TARGET_DIR=$d/target RUSTFLAGS="-A warnings -C link-arg=-zstack-size=16777216" \
+        cargo build --release -q --target wasm32-unknown-unknown) && cp "$d/target/wasm32-unknown-unknown/release/taulu_wasm.wasm" "$f" || return 1
+    fi
+  done
+  echo "node $ROOT/wasm/run.mjs $d/taulu.wasm" > "$d/run"
+}
+need() { case $1 in blood|blood-wasm) echo blood;; *-js) echo node;; *-go) echo go;; *-cpp) echo "${CXX:-g++}";; *-python) echo python3;; *-php) echo php;; *-java) echo javac;; *) echo cargo;; esac; }
 one() {
   local b=$1 d=$ROOT/out/$1
   if ! command -v "$(need "$b")" > /dev/null; then echo "skip $b: no $(need "$b")"; return 0; fi
   mkdir -p "$d"; find "$d" -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +
   case $b in
+    *-wasm) wasm "${b%-wasm}" "$d";;
     blood) (cd blood && blood build --release -o "$d/taulu") && echo "$d/taulu" > "$d/run";;
     rust) cargo_ rust "$d";;
     rangerrs-cargo) cargo_ ranger-rs "$d";;
@@ -50,6 +73,6 @@ one() {
   esac > "$d/build.log" 2>&1
   if [ -f "$d/run" ]; then echo "ok   $b"; else echo "FAIL $b"; tail -15 "$d/build.log"; return 1; fi
 }
-export -f one ranger cargo_ need; export ROOT RGRC
+export -f one ranger wasm cargo_ need; export ROOT RGRC
 # shellcheck disable=SC2086
 printf '%s\n' ${@:-$ALL} | xargs -P "${JOBS:-4}" -I{} bash -c 'one {}'

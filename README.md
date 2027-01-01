@@ -36,7 +36,7 @@ SELECT city, s, RANK() OVER (ORDER BY s DESC) AS place FROM totals ORDER BY plac
 ```
 
 **Not there:** saving to a file, decimals and dates, `CREATE INDEX`, `ALTER TABLE`, foreign keys, `CHECK`,
-`RIGHT` and `FULL JOIN`, `GROUP BY` an expression, parameters, and use as a library: the program runs a script.
+`RIGHT` and `FULL JOIN`, `GROUP BY` an expression, parameters, and a database that stays open: one call runs one script.
 
 ## Speed against SQLite
 
@@ -64,14 +64,37 @@ The native builds are mostly as fast as SQLite or faster on these queries, and J
 two to six times SQLite's time, apart from `LIKE` in the `.rs` source. SQLite does much more, and it
 also chooses the join order, which this engine does not.
 
+## WebAssembly
+
+| | SQLite | Blood | Rust | Ranger `.rs` | Ranger `.rgr` |
+| --- | --- | --- | --- | --- | --- |
+| kB, built for speed | 909 | 295 | 332 | 250 | 389 |
+| kB, built for size | – | 244 | 187 | 157 | 242 |
+| the small one, gzip | 417 | 95 | 76 | 62 | 85 |
+
+Milliseconds against SQLite's official WebAssembly build, both in Node:
+
+| Workload, ms | SQLite 3.55.0 | Blood | Rust | Ranger `.rs` | Ranger `.rgr` |
+| --- | --- | --- | --- | --- | --- |
+| load 70,000 rows | 67 | 243 | 109 | 94 | 633 |
+| filter and sum | 3.5 | 5.1 | 5.5 | 3.8 | 16 |
+| group by, 20,000 groups | 23 | 23 | 8.9 | 9.9 | 48 |
+| join on a key | 42 | 35 | 16 | 35 | 60 |
+| sort 50,000 rows | 41 | 54 | 29 | 48 | 91 |
+| window running sum | 52 | 80 | 25 | 48 | 126 |
+| 40,000 lookups by key | 150 | 249 | 134 | 138 | 369 |
+| 40,000 single inserts | 73 | 225 | 93 | 92 | 710 |
+
+Sizes of every build, the rest of the workloads and how to load a module: [docs/WASM.md](docs/WASM.md).
+
 ## Versions
 
 | Source | Builds |
 | --- | --- |
-| `blood/` | `blood` |
-| `rust/` | `rust` |
-| `ranger/` | `ranger-js`, `-go`, `-cpp`, `-rust`, `-python`, `-php`, `-java` |
-| `ranger-rs/` | `rangerrs-cargo`, and through Ranger `rangerrs-js`, `-go`, `-cpp`, `-python`, `-php`, `-java` |
+| `blood/` | `blood`, `blood-wasm` |
+| `rust/` | `rust`, `rust-wasm` |
+| `ranger/` | `ranger-js`, `-go`, `-cpp`, `-rust`, `-python`, `-php`, `-java`, `-wasm` |
+| `ranger-rs/` | `rangerrs-cargo`, `rangerrs-wasm`, and through Ranger `rangerrs-js`, `-go`, `-cpp`, `-python`, `-php`, `-java` |
 
 ## Build and test
 
@@ -81,6 +104,8 @@ also chooses the join order, which this engine does not.
     tests/run.py                      # all builds in out/, 20 random scripts
     tests/run.py -n 200 rust          # one build, 200 random scripts
     bench/speed.py                    # times against the sqlite3 shell
+    bench/wasm.mjs                    # times against SQLite's WebAssembly build
+    bench/size.mjs                    # sizes of the builds
 
 The Ranger compiler comes from npm (`ranger-compiler`); set `RGRC` to use another
 one. A build runs `input.sql` from the current directory: `cd` to the script's
