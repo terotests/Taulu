@@ -11,7 +11,8 @@ library.
 Statements end with `;`. White space and newlines separate tokens; `--` starts
 a comment that runs to the end of the line. Keywords, function, table, column
 and alias names are case-insensitive. Names are `[A-Za-z_][A-Za-z0-9_]*` and
-never a keyword. Literals: non-negative integers, `'text'` (`''` inside is one
+never a keyword. Keywords are the capitalised words of this document other than
+function names and error kinds; no name is the name of a function either. Literals: non-negative integers, `'text'` (`''` inside is one
 quote; a text may contain `;` and `--`), `NULL`. Everything is ASCII. Empty
 statements are ignored and print nothing.
 
@@ -208,6 +209,24 @@ Errors:
 - `syntax`: ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG, LEAD, FIRST_VALUE or LAST_VALUE without
   OVER, OVER after any other function, `COUNT(DISTINCT x) OVER`, something else than a
   literal for k or n.
+
+## Speed
+
+The answers come first, but the work must not grow with the square of the rows where
+it does not have to. With 20,000 rows in each table:
+
+- a join whose ON (or WHERE, for `,` and CROSS JOIN) says `a.x = b.y` finds the matching
+  rows by hashing, in LEFT JOIN too;
+- `WHERE key = value` on a PRIMARY KEY or UNIQUE column finds the row without reading the
+  table, also in a correlated subquery, UPDATE and DELETE;
+- GROUP BY, DISTINCT, set operations and `IN (query)` hash;
+- a subquery that uses no outer column runs once per statement;
+- inserting a row, and checking its UNIQUE columns, costs the same however large the
+  table is;
+- a window function costs a sort and one pass, except for frames that start at
+  `n PRECEDING` or `n FOLLOWING`, which may cost the size of the frame per row.
+
+Expressions nested 300 parentheses deep and chains of 1,000 operators work.
 
 ## Errors
 
