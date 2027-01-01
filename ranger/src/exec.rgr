@@ -656,7 +656,7 @@ class Exec {
     if ((op == Op.CountStar) || (op == Op.Count)) { return Val.int(st.count) }
     if (st.count == 0) { return Val.nul() }
     if (op == Op.Sum) { return Val.int(st.sum) }
-    if (op == Op.Avg) { return Val.int(Funcs.quot(st.sum st.count)) }
+    if (op == Op.Avg) { return Val.int((idiv st.sum st.count)) }
     return (unwrap st.best)
   }
 }

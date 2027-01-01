@@ -38,7 +38,6 @@ class Val {
   ; Texts by code point, which is the order of their UTF-8 bytes: below 0, 0 or
   ; above 0. Where a unit is UTF-16, the units from U+D800 up are put in code
   ; point order first; bytes and code points stay as they are.
-  ; No `a == b` here: PHP compares numeric strings as numbers ('0' == '00').
   sfn cmpText:int (a:string b:string) {
     def n:int (strlen a)
     def m:int (strlen b)
@@ -74,8 +73,7 @@ class Val {
   sfn same:boolean (a:Value b:Value) {
     if (a.kind != b.kind) { return false }
     if (a.kind == 1) { return (a.i == b.i) }
-    ; not `==`, which PHP answers as numbers for numeric strings
-    return ((Val.cmpText(a.s b.s)) == 0)
+    return (a.s == b.s)
   }
 
   ; A hash key; different values have different keys, NULL has its own.

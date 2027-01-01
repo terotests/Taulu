@@ -3,21 +3,6 @@ Import "value.rgr"
 Import "ast.rgr"
 
 class Funcs {
-  ; Truncates towards zero on every target; b is not 0.
-  sfn quot:int (a:int b:int) {
-    def x:int a
-    def y:int b
-    if (x < 0) { x = (0 - x) }
-    if (y < 0) { y = (0 - y) }
-    def q:int (idiv x y)
-    if ((a < 0) != (b < 0)) { return (0 - q) }
-    return q
-  }
-  ; The remainder with the sign of a.
-  sfn rem:int (a:int b:int) {
-    return (a - (Funcs.quot(a b) * b))
-  }
-
   ; + - * / % ||
   sfn arith:Value (op:Op a:Value b:Value) {
     if ((a.kind == 0) || (b.kind == 0)) { return Val.nul() }
@@ -28,8 +13,8 @@ class Funcs {
       case Op.Concat { return Val.text((Val.show(a) + Val.show(b))) }
     }
     if (b.i == 0) { return Val.nul() }
-    if (op == Op.Div) { return Val.int(Funcs.quot(a.i b.i)) }
-    return Val.int(Funcs.rem(a.i b.i))
+    if (op == Op.Div) { return Val.int((idiv a.i b.i)) }
+    return Val.int((a.i % b.i))
   }
 
   ; The comparison operators: NULL when either side is.

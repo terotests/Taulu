@@ -5,11 +5,7 @@
 //! Each operation is written for every target. Rust, Go, C++, Python and PHP
 //! keep the file open and lock it with `flock`; JavaScript and Java have no
 //! advisory file lock in their standard library, so there locking does
-//! nothing and one process at a time may use the file. Go's standard library
-//! has `flock` only in `syscall`, which code written here cannot import (a
-//! Go polyfill's `import` lands after declarations): Go runs the `flock`
-//! utility on the same open file, which locks it for this process too, as
-//! `flock` in a shell script does.
+//! nothing and one process at a time may use the file.
 use ranger::prelude::*;
 
 /// An open database file; `fd` is the operating system's number for it (or
@@ -37,6 +33,7 @@ pub fn open(path: &str) -> Disk {
         es6: "taulu_open({path})",
         es6_polyfill: "function taulu_open(p) { try { return require('fs').openSync(p, 'a+'); } catch (e) { return -1; } }",
         go: "taulu_open({path})",
+        go_import: "os",
         go_polyfill: "var taulu_files []*os.File\nfunc taulu_open(p string) int64 { f, err := os.OpenFile(p, os.O_RDWR|os.O_APPEND|os.O_CREATE, 0666); if err != nil { return -1 }; taulu_files = append(taulu_files, f); return int64(len(taulu_files) - 1) }",
         cpp: "taulu_open({path})",
         cpp_polyfill: "#include <fcntl.h>\n#include <unistd.h>\n#include <sys/file.h>\n#include <sys/stat.h>\nstatic int taulu_open(const std::string& p) { return open(p.c_str(), O_RDWR | O_APPEND | O_CREAT, 0666); }",
@@ -182,8 +179,9 @@ pub fn lock(d: &Disk, exclusive: bool) -> bool {
             }
         },
         es6: "({fd} >= 0)",
-        go: "taulu_flock({fd}, {exclusive}, false)",
-        go_polyfill: "func taulu_flock(fd int64, exclusive bool, release bool) bool { mode := \"-s\"; if exclusive { mode = \"-x\" }; if release { mode = \"-u\" }; for _, tool := range []string{\"/usr/bin/flock\", \"/bin/flock\"} { if _, err := os.Stat(tool); err != nil { continue }; p, err := os.StartProcess(tool, []string{\"flock\", mode, \"3\"}, &os.ProcAttr{Files: []*os.File{os.Stdin, os.Stdout, os.Stderr, taulu_files[fd]}}); if err != nil { return false }; st, err := p.Wait(); return err == nil && st.Success() }; return false }",
+        go: "taulu_flock({fd}, taulu_how({exclusive}))",
+        go_import: "syscall",
+        go_polyfill: "func taulu_flock(fd int64, how int) bool { for { err := syscall.Flock(int(taulu_files[fd].Fd()), how); if err != syscall.EINTR { return err == nil } } }\nfunc taulu_how(exclusive bool) int { if exclusive { return syscall.LOCK_EX }; return syscall.LOCK_SH }",
         cpp: "(flock({fd}, {exclusive} ? LOCK_EX : LOCK_SH) == 0)",
         python: "taulu_lock({fd}, {exclusive})",
         python_polyfill: "def taulu_lock(fd, exclusive):\n    try:\n        fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)\n        return True\n    except OSError:\n        return False\n",
@@ -199,7 +197,8 @@ pub fn unlock(d: &Disk) -> bool {
     let ok: bool = ranger::native!(
         rust: { FILES.lock().unwrap()[fd as usize].unlock().is_ok() },
         es6: "({fd} >= 0)",
-        go: "taulu_flock({fd}, false, true)",
+        go: "taulu_flock({fd}, syscall.LOCK_UN)",
+        go_import: "syscall",
         cpp: "(flock({fd}, LOCK_UN) == 0)",
         python: "taulu_unlock({fd})",
         python_polyfill: "def taulu_unlock(fd):\n    try:\n        fcntl.flock(fd, fcntl.LOCK_UN)\n        return True\n    except OSError:\n        return False\n",
