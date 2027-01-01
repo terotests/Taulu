@@ -43,22 +43,22 @@ SELECT city, s, RANK() OVER (ORDER BY s DESC) AS place FROM totals ORDER BY plac
 Milliseconds, 20,000 customers and 50,000 orders in memory. How it is measured, the other
 Ranger targets and what the numbers do not say: [docs/SPEED.md](docs/SPEED.md).
 
-| Workload, ms | SQLite | Blood | Rust | Ranger `.rs`, cargo | Ranger `.rgr`, JS | Ranger `.rs`, JS |
-| --- | --- | --- | --- | --- | --- | --- |
-| load 70,000 rows | 101 | 76 | 105 | 98 | 341 | 391 |
-| filter and sum | 3.3 | 3.8 | 4.5 | 3.1 | 8.0 | 10 |
-| LIKE scan | 1.0 | 0.9 | 0.9 | 0.9 | 2.5 | 85 |
-| group by, 20,000 groups | 13 | 9.2 | 11 | 10 | 65 | 42 |
-| join on a key | 30 | 14 | 16 | 27 | 72 | 87 |
-| left join without a key | 32 | 15 | 11 | 32 | 85 | 85 |
-| correlated lookup | 29 | 15 | 16 | 16 | 82 | 67 |
-| IN (query) | 11 | 7.0 | 5.9 | 7.2 | 29 | 19 |
-| sort 50,000 rows | 30 | 34 | 25 | 46 | 127 | 174 |
-| window running sum | 40 | 42 | 32 | 51 | 143 | 174 |
-| recursive, 50,000 steps | 6.9 | 8.2 | 8.1 | 12 | 34 | 33 |
-| 40,000 lookups by key | 214 | 81 | 103 | 119 | 328 | 435 |
-| update every row | 7.2 | 11 | 8.6 | 7.1 | 42 | 25 |
-| 40,000 single inserts | 75 | 62 | 91 | 85 | 301 | 316 |
+| Workload, ms | SQLite | Blood | Rust | Ranger `.rs`, cargo | Ranger `.rgr`, Rust | Ranger `.rgr`, C++ | Ranger `.rs`, C++ | Ranger `.rgr`, JS | Ranger `.rs`, JS |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| load 70,000 rows | 103 | 80 | 111 | 95 | 241 | 234 | 349 | 353 | 371 |
+| filter and sum | 3.3 | 3.0 | 4.3 | 3.0 | 10 | 12 | 11 | 7.1 | 11 |
+| LIKE scan | 1.0 | 0.8 | 0.7 | 1.0 | 2.4 | 2.8 | 4.4 | 2.9 | 86 |
+| group by, 20,000 groups | 14 | 11 | 9.9 | 12 | 37 | 39 | 22 | 66 | 40 |
+| join on a key | 34 | 14 | 16 | 28 | 63 | 50 | 58 | 65 | 92 |
+| left join without a key | 26 | 15 | 9.6 | 35 | 57 | 70 | 62 | 82 | 75 |
+| correlated lookup | 29 | 15 | 16 | 17 | 50 | 57 | 31 | 86 | 67 |
+| IN (query) | 11 | 7.5 | 5.1 | 7.4 | 24 | 25 | 15 | 30 | 21 |
+| sort 50,000 rows | 31 | 39 | 24 | 45 | 57 | 77 | 107 | 121 | 167 |
+| window running sum | 40 | 41 | 31 | 46 | 125 | 145 | 101 | 136 | 179 |
+| recursive, 50,000 steps | 3.6 | 7.3 | 11 | 13 | 31 | 28 | 24 | 28 | 31 |
+| 40,000 lookups by key | 295 | 79 | 104 | 122 | 209 | 237 | 367 | 253 | 366 |
+| update every row | 5.3 | 11 | 9.9 | 7.4 | 54 | 36 | 16 | 41 | 23 |
+| 40,000 single inserts | 77 | 62 | 96 | 89 | 250 | 196 | 296 | 269 | 291 |
 
 The native builds are mostly as fast as SQLite or faster on these queries, and JavaScript takes about
 two to six times SQLite's time, apart from `LIKE` in the `.rs` source. SQLite does much more, and it

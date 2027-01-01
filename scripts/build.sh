@@ -16,8 +16,10 @@ ALL="$ALL blood-wasm rust-wasm rangerrs-wasm ranger-wasm"
 ranger() {
   local src=$1 t=$2 d=$3 l=$2 f=main.$2
   case $t in js) l=es6;; rust) f=main.rs;; python) f=main.py;; java) l=java7; f=Main.java;; esac
+  # one thread: reference counts need no atomics, and freed blocks are kept in lists for reuse
+  local x=; case $t in cpp) x="-cpp-single-thread -native-fast-alloc";; rust) x=-native-fast-alloc;; esac
   # rgrc exits with 0 also when it fails, so look at what it says
-  $RGRC -l=$l "$src" -d="$d" -o=$f -nodecli > "$d/rgrc.log" 2>&1
+  $RGRC -l=$l $x "$src" -d="$d" -o=$f -nodecli > "$d/rgrc.log" 2>&1
   if grep -q FAIL "$d/rgrc.log"; then grep -A3 FAIL "$d/rgrc.log"; return 1; fi
   cd "$d" || return 1
   case $t in

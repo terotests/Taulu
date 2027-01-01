@@ -83,7 +83,22 @@ Measured 2027-01-01 on the same shared machine as SPEED.md, best of four, millis
 
 The modules built for size, best of two:
 
-
+| Workload, ms | SQLite 3.55.0 | Blood | Rust | Ranger `.rs` | Ranger `.rgr` |
+| --- | --- | --- | --- | --- | --- |
+| load 70,000 rows | 69 | 275 | 195 | 170 | 1041 |
+| filter and sum | 3.8 | 7.4 | 8.4 | 7.0 | 38 |
+| LIKE scan | 2.0 | 1.2 | 1.6 | 1.5 | 7.1 |
+| group by, 20,000 groups | 24 | 27 | 14 | 16 | 80 |
+| join on a key | 48 | 42 | 20 | 53 | 112 |
+| left join without a key | 45 | 48 | 19 | 57 | 149 |
+| correlated lookup | 36 | 44 | 36 | 36 | 116 |
+| IN (query) | 17 | 12 | 11 | 10.0 | 59 |
+| sort 50,000 rows | 41 | 58 | 36 | 65 | 167 |
+| window running sum | 60 | 93 | 41 | 79 | 225 |
+| recursive, 50,000 steps | 9.8 | 34 | 28 | 24 | 193 |
+| 40,000 lookups by key | 180 | 335 | 218 | 250 | 820 |
+| update every row | 8.9 | 25 | 14 | 15 | 119 |
+| 40,000 single inserts | 93 | 274 | 147 | 172 | 1045 |
 
 - The Ranger `.rgr` module is slow because of the Rust that Ranger writes: it copies and allocates much more
   than handwritten Rust, and is slower as a native program too (`ranger-rust` in SPEED.md).

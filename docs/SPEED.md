@@ -8,45 +8,68 @@ query, minus a script that only loads them, divided by the repeats. The two rows
 2.1 GHz Xeon cloud machine, so differences under about 20 % mean nothing, and the load row and the two
 rows of 40,000 statements vary more than the others.
 
-Milliseconds, best of four:
+The handwritten versions and SQLite, milliseconds, best of three:
 
-| Workload, ms | SQLite | Blood | Rust | Ranger `.rs`, cargo | Ranger `.rgr`, JS | Ranger `.rs`, JS |
-| --- | --- | --- | --- | --- | --- | --- |
-| load 70,000 rows | 101 | 76 | 105 | 98 | 341 | 391 |
-| filter and sum | 3.3 | 3.8 | 4.5 | 3.1 | 8.0 | 10 |
-| LIKE scan | 1.0 | 0.9 | 0.9 | 0.9 | 2.5 | 85 |
-| group by, 20,000 groups | 13 | 9.2 | 11 | 10 | 65 | 42 |
-| join on a key | 30 | 14 | 16 | 27 | 72 | 87 |
-| left join without a key | 32 | 15 | 11 | 32 | 85 | 85 |
-| correlated lookup | 29 | 15 | 16 | 16 | 82 | 67 |
-| IN (query) | 11 | 7.0 | 5.9 | 7.2 | 29 | 19 |
-| sort 50,000 rows | 30 | 34 | 25 | 46 | 127 | 174 |
-| window running sum | 40 | 42 | 32 | 51 | 143 | 174 |
-| recursive, 50,000 steps | 6.9 | 8.2 | 8.1 | 12 | 34 | 33 |
-| 40,000 lookups by key | 214 | 81 | 103 | 119 | 328 | 435 |
-| update every row | 7.2 | 11 | 8.6 | 7.1 | 42 | 25 |
-| 40,000 single inserts | 75 | 62 | 91 | 85 | 301 | 316 |
+| Workload, ms | SQLite | Blood | Rust |
+| --- | --- | --- | --- |
+| load 70,000 rows | 103 | 80 | 111 |
+| filter and sum | 3.3 | 3.0 | 4.3 |
+| LIKE scan | 1.0 | 0.8 | 0.7 |
+| group by, 20,000 groups | 14 | 11 | 9.9 |
+| join on a key | 34 | 14 | 16 |
+| left join without a key | 26 | 15 | 9.6 |
+| correlated lookup | 29 | 15 | 16 |
+| IN (query) | 11 | 7.5 | 5.1 |
+| sort 50,000 rows | 31 | 39 | 24 |
+| window running sum | 40 | 41 | 31 |
+| recursive, 50,000 steps | 3.6 | 7.3 | 11 |
+| 40,000 lookups by key | 295 | 79 | 104 |
+| update every row | 5.3 | 11 | 9.9 |
+| 40,000 single inserts | 77 | 62 | 96 |
 
-The other Ranger targets, best of two:
+The two Ranger sources side by side on each target. The Rust column of the `.rs` source is that
+source compiled by cargo directly, as strict `.rs` is also plain Rust:
 
-| Workload, ms | ranger-go | ranger-cpp | ranger-rust | ranger-java | rangerrs-go | rangerrs-cpp | rangerrs-java |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| load 70,000 rows | 305 | 391 | 415 | 396 | 592 | 554 | 692 |
-| filter and sum | 12 | 27 | 20 | 14 | 7.8 | 14 | 19 |
-| LIKE scan | 2.3 | 4.5 | 4.0 | 4.7 | 1.6 | 2.6 | 5.4 |
-| group by, 20,000 groups | 50 | 60 | 62 | 51 | 25 | 28 | 58 |
-| join on a key | 71 | 95 | 92 | 78 | 90 | 85 | 78 |
-| left join without a key | 63 | 92 | 93 | 71 | 85 | 75 | 76 |
-| correlated lookup | 74 | 78 | 73 | 85 | 68 | 48 | 71 |
-| IN (query) | 26 | 52 | 40 | 37 | 14 | 21 | 34 |
-| sort 50,000 rows | 68 | 130 | 98 | 124 | 79 | 118 | 186 |
-| window running sum | 117 | 183 | 152 | 108 | 111 | 110 | 186 |
-| recursive, 50,000 steps | 30 | 40 | 41 | 56 | 20 | 36 | 46 |
-| 40,000 lookups by key | 281 | 286 | 355 | 446 | 633 | 390 | 4,316 |
-| update every row | 32 | 90 | 121 | 35 | 22 | 25 | 22 |
-| 40,000 single inserts | 179 | 211 | 242 | 273 | 543 | 366 | 1,873 |
+| Workload, ms | Rust: `.rgr` | `.rs` | C++: `.rgr` | `.rs` | Go: `.rgr` | `.rs` | JS: `.rgr` | `.rs` | Java: `.rgr` | `.rs` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| load 70,000 rows | 241 | 95 | 234 | 349 | 258 | 581 | 353 | 371 | 388 | 652 |
+| filter and sum | 10 | 3.0 | 12 | 11 | 13 | 8.0 | 7.1 | 11 | 15 | 16 |
+| LIKE scan | 2.4 | 1.0 | 2.8 | 4.4 | 3.0 | 1.6 | 2.9 | 86 | 4.8 | 5.6 |
+| group by, 20,000 groups | 37 | 12 | 39 | 22 | 39 | 20 | 66 | 40 | 55 | 61 |
+| join on a key | 63 | 28 | 50 | 58 | 68 | 84 | 65 | 92 | 74 | 75 |
+| left join without a key | 57 | 35 | 70 | 62 | 65 | 83 | 82 | 75 | 74 | 81 |
+| correlated lookup | 50 | 17 | 57 | 31 | 76 | 64 | 86 | 67 | 80 | 74 |
+| IN (query) | 24 | 7.4 | 25 | 15 | 25 | 12 | 30 | 21 | 35 | 39 |
+| sort 50,000 rows | 57 | 45 | 77 | 107 | 66 | 78 | 121 | 167 | 123 | 184 |
+| window running sum | 125 | 46 | 145 | 101 | 108 | 108 | 136 | 179 | 114 | 199 |
+| recursive, 50,000 steps | 31 | 13 | 28 | 24 | 31 | 17 | 28 | 31 | 51 | 43 |
+| 40,000 lookups by key | 209 | 122 | 237 | 367 | 273 | 609 | 253 | 366 | 441 | 4,494 |
+| update every row | 54 | 7.4 | 36 | 16 | 33 | 22 | 41 | 23 | 33 | 30 |
+| 40,000 single inserts | 250 | 89 | 196 | 296 | 216 | 424 | 269 | 291 | 239 | 1,973 |
 
 Python and PHP are not in the table; they are several times slower.
+
+The Ranger builds were made with the compiler of
+[Ranger PR #1365](https://github.com/terotests/Ranger/pull/1365), which is not on npm yet, and the C++ and
+Rust ones with `-native-fast-alloc` (freed blocks go to lists for reuse and not back to the system)
+and C++ with `-cpp-single-thread` (reference counts without atomics). The first round used
+ranger-compiler 4.2.0 without these flags: loading took 391 ms in C++ and 415 ms in Rust, sorting
+130 and 98 ms.
+
+## Why C++ from `.rgr` is slower than Rust
+
+- The `.rgr` source makes an object on the heap of every token, value and row, 3 to 6 million
+  for loading the tables, and every handle is counted. The handwritten Rust and the `.rs` source
+  compiled by cargo keep values inside their vectors. Without the flags above about 45 % of
+  the C++ time was `malloc` and `free`.
+- JavaScript makes the same objects, but V8 takes them from a moving pointer and frees them in bulk, which is
+  cheaper than `malloc`. That is why C++ was no faster than JavaScript in the first round. It
+  now is on most rows; the filter and the window row are still slower.
+- The compiler added work of its own: objects passed by value (a count up and down per call),
+  a `std::string` made for each `switch` case, and on Rust a clone of every returned value.
+  PR #1365 removes these: 2-16 % on C++ and 2-7 % on Rust.
+- C++ from the `.rs` source still is two to four times slower than the same source in cargo. The likely reason, not
+  profiled yet, is that struct values are copied or counted where Rust moves or borrows them.
 
 ## What to read from it
 
