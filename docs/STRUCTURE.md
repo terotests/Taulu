@@ -23,8 +23,10 @@ Code is in `src/`, one module per file, with these names in every language
 | `window` | window functions over the rows of a query | the above, `eval` |
 | `vfs` | the database file as the operating system gives it: open or create, read from an offset, append, cut at a length, flush to disk, take and let go of the shared or exclusive lock. Nothing else in the program touches files | – |
 | `journal` | the file format: encoding a transaction's changes as a record, reading the records after an offset (a torn last one left out), applying a record to the catalog | `value`, `catalog`, `vfs` |
+| `security` | users, roles and policies: who the session is, the rows of a table a user may read, whether a user may change a row or add one, and who may run which statement | `value`, `ast`, `catalog`, `plan`, `eval` |
+| `sync` | local copies: the server side (trying a copy's pending records as a user, remembering each (copy, seq), making a user's snapshot), the copy side (pending records, snapshot records, `taulu_pending` and `taulu_rejected`) and SYNC itself | `value`, `catalog`, `security`, `journal`, `vfs` |
 | `engine` | each statement, transactions, locking and committing to the journal, and the printed result; `run(script) -> output`, and the same with a database file | the above |
-| `main` | reads `input.sql` and the optional database path, calls `engine`, prints | `engine` |
+| `main` | reads `input.sql`, the optional database path and `--user`, calls `engine`, prints | `engine` |
 
 Where a language does not allow the cycle `eval`–`exec`–`window`, solve it within these
 files. A module that would be empty in a language still exists if it has something to say;
@@ -37,7 +39,7 @@ Tests are in `tests/`, one file per module, named `<module>_test.<ext>` (Blood:
 `#[cfg(test)] #[path = "../tests/…"]`). `ast`, `plan` and `main` have none.
 
 - A test calls the functions of its module directly, not the whole program. Only
-  `engine_test` runs scripts and compares the printed result; `vfs_test` and `engine_test` may use files in a temporary folder.
+  `engine_test` runs scripts and compares the printed result; `vfs_test`, `sync_test` and `engine_test` may use files in a temporary folder.
 - Each test has a name that says what must hold, and checks one thing.
 - Every rule of SPEC.md is checked in the test of the module that carries it out, and every error
   kind in the test of the module that finds it.
@@ -45,7 +47,10 @@ Tests are in `tests/`, one file per module, named `<module>_test.<ext>` (Blood:
   kinds and the output names; `eval_test` NULL in every operator; `exec_test` each join
   kind, grouping, set operations and WITH; `window_test` every function and frame form;
   `journal_test` every op and value form, a torn record of each kind, and that applying
-  what a transaction wrote gives the same tables; `engine_test` that a script run in
+  what a transaction wrote gives the same tables; `security_test` each reading and
+  changing rule and every error kind of it; `sync_test` each outcome of trying an op on
+  the server, a snapshot for users with different policies, and that a push repeated with the
+  old copy changes nothing; `engine_test` that a script run in
   parts against one file gives what it gives in one run.
 - A failing test makes the command exit with an error and prints its name, what was
   expected and what came.
