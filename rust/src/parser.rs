@@ -271,8 +271,12 @@ impl Parser<'_> {
             Expr::Col(None, n) if single => Key::Name(n),
             e => Key::Expr(e),
         };
-        let desc = !self.kw("asc") && self.kw("desc");
-        Ok((key, desc))
+        Ok((key, self.descending()))
+    }
+
+    /// An optional ASC or DESC.
+    fn descending(&mut self) -> bool {
+        !self.kw("asc") && self.kw("desc")
     }
 
     fn select(&mut self) -> Res<Select> {
@@ -316,8 +320,10 @@ impl Parser<'_> {
         if self.kw("group") {
             self.need_kw("by")?;
             group = self.list(Self::expr)?;
-            // Only columns are in the grammar; aggregates have their own error.
-            if group.iter().any(|e| !matches!(e, Expr::Col(..)) && !e.has_agg()) {
+            // Only columns are in the grammar; aggregates and window functions
+            // have their own error.
+            let known = |e: &Expr| matches!(e, Expr::Col(..)) || e.has_agg() || e.has_window();
+            if !group.iter().all(known) {
                 return Err(Error::Syntax);
             }
         }
@@ -536,6 +542,10 @@ impl Parser<'_> {
         if agg == Some(AggFn::Count) {
             if self.sym("*") {
                 self.need_sym(")")?;
+                if self.kw("over") {
+                    let one = Expr::Lit(Value::Int(1));
+                    return self.over(WindowFn::Agg(AggFn::Count), Some(one), None);
+                }
                 return Ok(Expr::CountStar);
             }
             distinct = self.kw("distinct");
@@ -547,6 +557,9 @@ impl Parser<'_> {
         };
         self.need_sym(")")?;
         if let Some(f) = agg {
+            if !distinct && self.kw("over") {
+                return self.window(name, Some(f), args);
+            }
             return Ok(Expr::Agg(f, distinct, args));
         }
         let f = match name {
@@ -557,8 +570,84 @@ impl Parser<'_> {
             "abs" => Func::Abs,
             "coalesce" => Func::Coalesce,
             "nullif" => Func::Nullif,
-            _ => return Err(Error::Syntax),
+            _ => {
+                self.need_kw("over")?;
+                return self.window(name, None, args);
+            }
         };
         Ok(Expr::Func(f, args))
+    }
+
+    /// The rest of a window function, after OVER.
+    fn window(&mut self, name: &str, agg: Option<AggFn>, args: Vec<Expr>) -> Res<Expr> {
+        let (min, max) = match name {
+            "row_number" | "rank" | "dense_rank" => (0, 0),
+            "lag" | "lead" => (1, 3),
+            _ => (1, 1),
+        };
+        let fits = (min..=max).contains(&args.len());
+        let mut args = args.into_iter();
+        let arg = args.next();
+        let f = match (agg, name) {
+            (Some(f), _) => WindowFn::Agg(f),
+            (_, "row_number") => WindowFn::RowNumber,
+            (_, "rank") => WindowFn::Rank,
+            (_, "dense_rank") => WindowFn::DenseRank,
+            (_, "first_value") => WindowFn::FirstValue,
+            (_, "last_value") => WindowFn::LastValue,
+            (_, "ntile") => match arg {
+                Some(Expr::Lit(Value::Int(k))) if k >= 1 => WindowFn::Ntile(k),
+                None => WindowFn::Ntile(1),
+                _ => return Err(Error::Syntax),
+            },
+            (_, "lag" | "lead") => match args.next() {
+                Some(Expr::Lit(Value::Int(n))) => WindowFn::Shift(if name == "lag" { -n } else { n }),
+                None => WindowFn::Shift(if name == "lag" { -1 } else { 1 }),
+                _ => return Err(Error::Syntax),
+            },
+            _ => return Err(Error::Syntax),
+        };
+        if !fits {
+            return Err(Error::Arity);
+        }
+        let arg = arg.filter(|_| !matches!(f, WindowFn::Ntile(_)));
+        self.over(f, arg, args.next())
+    }
+
+    /// The parenthesised part after OVER.
+    fn over(&mut self, f: WindowFn, arg: Option<Expr>, default: Option<Expr>) -> Res<Expr> {
+        self.need_sym("(")?;
+        let mut partition = Vec::new();
+        if self.kw("partition") {
+            self.need_kw("by")?;
+            partition = self.list(Self::expr)?;
+        }
+        let mut order = Vec::new();
+        if self.kw("order") {
+            self.need_kw("by")?;
+            order = self.list(|p| Ok((p.expr()?, p.descending())))?;
+        }
+        let mut frame = None;
+        if self.kw("rows") {
+            self.need_kw("between")?;
+            let first = self.frame_bound()?;
+            self.need_kw("and")?;
+            frame = Some((first, self.frame_bound()?));
+        }
+        self.need_sym(")")?;
+        Ok(Expr::Window(Box::new(Window { f, arg, default, partition, order, frame })))
+    }
+
+    fn frame_bound(&mut self) -> Res<i64> {
+        if self.kw("current") {
+            self.need_kw("row")?;
+            return Ok(0);
+        }
+        let n = if self.kw("unbounded") { None } else { Some(self.int()?) };
+        if self.kw("preceding") {
+            return Ok(n.map_or(i64::MIN, |n| -n));
+        }
+        self.need_kw("following")?;
+        Ok(n.unwrap_or(i64::MAX))
     }
 }

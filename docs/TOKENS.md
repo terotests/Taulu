@@ -23,7 +23,7 @@ those keep the parser, the name and type analysis and the execution apart.
 
 One agent per language, starting from the code in this repository
 ([the task](rounds/1-with-views.md)). All four were right the first time:
-13,582 statements against SQLite, no wrong answer (the `.rgr` JavaScript build: 3,316).
+13,582 statements against SQLite, no wrong answer.
 
 | | Blood | Ranger .rgr | Ranger .rs | Rust |
 | --- | --- | --- | --- | --- |
@@ -34,3 +34,15 @@ One agent per language, starting from the code in this repository
 The Ranger agents only had to make the JavaScript build (and cargo for `.rs`) work.
 Afterwards one line of the `.rgr` source needed a change for the Rust target; the
 other targets worked as they were.
+
+## Round 2: window functions
+
+One agent per language ([the task](rounds/2-window-functions.md)). Again all four were
+right the first time: 7,346 statements, no wrong answer. All Ranger targets worked
+without changes.
+
+| | Blood | Ranger .rgr | Ranger .rs | Rust |
+| --- | --- | --- | --- | --- |
+| Net tokens | 86,000 | 65,000 | 96,000 | 69,000 |
+| Time | 3.2 min | 3.3 min | 4.1 min | 3.6 min |
+| Lines added | 344 | 454 | 500 | 345 |

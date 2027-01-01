@@ -1,0 +1,163 @@
+namespace taulu
+
+/// The rows of a window function in partition and key order.
+struct Sorted {
+    /// Row at each position.
+    at: Vec<u64>
+    /// Values of the node's kids, `kn` per row.
+    cells: Vec<Val>
+    kn: u64
+}
+
+/// Value of kid `j` for the row at position `p`.
+fn Sorted.value(o: Sorted, p: u64, j: u64) -> Val {
+    o.cells[o.at[p] * o.kn + j].clone()
+}
+
+/// True when the rows at two positions agree in kids `from..to`.
+fn Sorted.same(o: Sorted, p: u64, q: u64, from: u64, to: u64) -> bool {
+    for j in from..to {
+        if !(compare(o.cells[o.at[p] * o.kn + j], o.cells[o.at[q] * o.kn + j]) is .Equal) { return false }
+    }
+    true
+}
+
+fn window_order(w: Window, cells: Vec<Val>, kn: u64, a: u64, b: u64) -> Ordering {
+    let keys = w.args + w.parts
+    for j in w.args..kn {
+        let o = compare(cells[a * kn + j], cells[b * kn + j])
+        if !(o is .Equal) {
+            if j < keys || !w.desc[j - keys] { return o }
+            return if o is .Less { .Greater } else { .Less }
+        }
+    }
+    a.cmp(b)
+}
+
+/// An aggregate over a frame whose two ends only move forward.
+struct Slide {
+    f: K
+    acc: Acc
+    /// Positions `dropped..added` are in `acc`.
+    added: u64
+    dropped: u64
+    /// MIN and MAX: positions, from `head` on, that are or may become the best.
+    queue: Vec<u64>
+    head: u64 = 0
+}
+
+@overflow(wrap)
+fn Slide.move_to(mut c: Slide, o: Sorted, from: u64, to: u64) {
+    while c.added < to {
+        let v: Val = if c.f == K.CountStar { .Int(1) } else { o.value(c.added, 0) }
+        if !(v is .Null) {
+            c.acc.n = c.acc.n + 1
+            if c.f is .Min | .Max {
+                let worse: Ordering = if c.f == K.Min { .Greater } else { .Less }
+                while c.queue.len() > c.head && compare(o.value(c.queue[c.queue.len() - 1], 0), v) == worse {
+                    c.queue.truncate(c.queue.len() - 1)
+                }
+                c.queue.push(c.added)
+            } else if v is .Int(i) {
+                c.acc.sum = c.acc.sum + i
+            }
+        }
+        c.added += 1
+    }
+    while c.dropped < from && c.dropped < c.added {
+        let v: Val = if c.f == K.CountStar { .Int(1) } else { o.value(c.dropped, 0) }
+        if !(v is .Null) {
+            c.acc.n = c.acc.n - 1
+            if v is .Int(i) { c.acc.sum = c.acc.sum - i }
+        }
+        if c.head < c.queue.len() && c.queue[c.head] == c.dropped { c.head += 1 }
+        c.dropped += 1
+    }
+    if c.f is .Min | .Max {
+        c.acc.best = if c.head < c.queue.len() { o.value(c.queue[c.head], 0) } else { .Null }
+    }
+}
+
+/// Number of the group, from 1, of row `r` when `n` rows are cut into `k`.
+fn ntile(r: u64, n: u64, k: u64) -> u64 {
+    let size = n / k
+    let larger = n % k
+    let edge = larger * (size + 1)
+    if r < edge { r / (size + 1) + 1 } else { larger + (r - edge) / size + 1 }
+}
+
+/// The values of window function `e` for all `rows`.
+fn Run.window(mut x: Run, a: Ast, e: u64, rows: Joined) -> Vec<Val> fails { SqlError } {
+    let n = a.nodes[e]
+    let w = a.wins[n.s].clone()
+    let at: Vec<u64> = []
+    let cells: Vec<Val> = []
+    for i in 0..rows.n {
+        x.place(n.lv, rows, i)
+        for j in 0..n.kn {
+            // The default of LAG and LEAD is computed only where it is used.
+            let v: Val = if j == 2 && j < w.args { .Null } else { x.kid(a, n, j)? }
+            cells.push(move v)
+        }
+        at.push(i)
+    }
+    at.sort_by { i, j => window_order(w, cells, n.kn, i, j) }
+    let o = Sorted { at, cells, kn: n.kn }
+    let out: Vec<Val> = Vec.filled(rows.n, .Null)
+    let start: u64 = 0
+    while start < rows.n {
+        let end = start + 1
+        while end < rows.n && o.same(start, end, w.args, w.args + w.parts) { end += 1 }
+        x.partition(a, n, w, rows, o, start, end, mut out)?
+        start = end
+    }
+    out
+}
+
+/// Computes the partition at positions `start..end`.
+fn Run.partition(mut x: Run, a: Ast, n: Node, w: Window, rows: Joined, o: Sorted, start: u64, end: u64, mut out: Vec<Val>) fails { SqlError } {
+    let c = Slide { f: w.f, acc: Acc { seen: Set.new() }, added: start, dropped: start, queue: [] }
+    let places: u64 = if w.args > 1 { a.nodes[a.kid(n, 1)].i.to_u64() } else { 1 }
+    let peer = start
+    let peers_end = start
+    let dense: u64 = 0
+    for p in start..end {
+        if p == peers_end {
+            peer = p
+            dense += 1
+            peers_end += 1
+            while peers_end < end && o.same(p, peers_end, w.args + w.parts, n.kn) { peers_end += 1 }
+        }
+        let from = start
+        let to = peers_end
+        if w.framed {
+            let here = p.to_i64()
+            from = std.num.clamp(here + w.from, start.to_i64(), end.to_i64()).to_u64()
+            to = std.num.clamp(here + w.to + 1, start.to_i64(), end.to_i64()).to_u64()
+        }
+        let v: Val = match w.f {
+            .RowNumber => .Int((p - start + 1).to_i64()),
+            .Rank => .Int((peer - start + 1).to_i64()),
+            .DenseRank => .Int(dense.to_i64()),
+            .Ntile => .Int(ntile(p - start, end - start, a.nodes[a.kid(n, 0)].i.to_u64()).to_i64()),
+            .Lag | .Lead => {
+                let there = if w.f == K.Lead { p + places } else if p - start >= places { p - places } else { end }
+                if there < end {
+                    o.value(there, 0)
+                } else if w.args == 3 {
+                    x.place(n.lv, rows, o.at[p])
+                    x.kid(a, n, 2)?
+                } else {
+                    .Null
+                }
+            }
+            .FirstValue => if from < to { o.value(from, 0) } else { .Null },
+            .LastValue => if from < to { o.value(to - 1, 0) } else { .Null },
+            _ => {
+                c.move_to(o, from, to)
+                c.acc.result(w.f)
+            }
+        }
+        out[o.at[p]] = move v
+    }
+}

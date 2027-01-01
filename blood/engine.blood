@@ -1,9 +1,9 @@
 namespace taulu
 
-/// Current row of each source of one running query level, and its aggregate results.
+/// Current row of each source of one running query level, and its aggregate and window results.
 struct Frame {
     rows: Vec<u64>
-    aggs: Vec<Val>
+    vals: Vec<Val>
 }
 
 /// What a running statement remembers about an uncorrelated subquery.
@@ -305,7 +305,7 @@ pub fn Run.eval(mut x: Run, a: Ast, e: u64) -> Val fails { SqlError } {
             if compare_op(.Eq, l, r) == 1 { return .Null }
             l
         }
-        _ => x.frames[n.lv].aggs[n.col].clone(),
+        _ => x.frames[n.lv].vals[n.col].clone(),
     }
 }
 
@@ -488,15 +488,18 @@ fn Run.all_pass(mut x: Run, a: Ast, es: Vec<u64>) -> bool fails { SqlError } {
     true
 }
 
-/// Joined rows of a select: `w` row numbers each, one per source.
+/// Joined rows or groups of a select: `w` row numbers each, one per source.
 struct Joined {
     n: u64
     w: u64
     at: Vec<u64>
+    /// A column of values for each aggregate and window function computed so far.
+    cols: Vec<Vec<Val>>
 }
 
 fn Run.place(mut x: Run, lv: u64, j: Joined, i: u64) {
     for s in 0..j.w { x.frames[lv].rows[s] = j.at[i * j.w + s] }
+    for c in 0..j.cols.len() { x.frames[lv].vals[c] = j.cols[c][i].clone() }
 }
 
 fn Joined.keep(mut j: Joined, rows: [u64]) {
@@ -505,10 +508,10 @@ fn Joined.keep(mut j: Joined, rows: [u64]) {
 }
 
 fn Run.join(mut x: Run, a: Ast, s: u64, lv: u64) -> Joined fails { SqlError } {
-    let cur = Joined { n: 1, w: 0, at: [] }
+    let cur = Joined { n: 1, w: 0, at: [], cols: [] }
     let ns = a.sels[s].steps.len()
     for k in 0..ns {
-        let next = Joined { n: 0, w: k + 1, at: [] }
+        let next = Joined { n: 0, w: k + 1, at: [], cols: [] }
         let rel = a.sels[s].steps[k].rel
         let left = a.sels[s].steps[k].left
         let icol = a.sels[s].steps[k].icol
@@ -548,7 +551,7 @@ fn Run.join(mut x: Run, a: Ast, s: u64, lv: u64) -> Joined fails { SqlError } {
         cur = move next
     }
     if a.sels[s].last.len() == 0 { return cur }
-    let out = Joined { n: 0, w: ns, at: [] }
+    let out = Joined { n: 0, w: ns, at: [], cols: [] }
     for i in 0..cur.n {
         x.place(lv, cur, i)
         if x.all_pass(a, a.sels[s].last)? { out.keep(x.frames[lv].rows) }
@@ -591,21 +594,22 @@ pub fn Run.select(mut x: Run, a: Ast, s: u64, q: u64, single: bool) -> Rows fail
         }
     }
     let lv = x.frames.len()
-    x.frames.push(Frame { rows: Vec.filled(a.sels[s].sources.len(), NONE), aggs: [] })
+    x.frames.push(Frame { rows: Vec.filled(a.sels[s].sources.len(), NONE), vals: Vec.filled(a.sels[s].aggs.len() + a.sels[s].wins.len(), .Null) })
     let rows = x.join(a, s, lv)?
+    if a.sels[s].grouped { rows = x.grouped(a, s, lv, rows)? }
+    for e in a.sels[s].wins {
+        let col = x.window(a, e, rows)?
+        rows.cols.push(move col)
+    }
     let out = Rows { w: a.sels[s].out.len(), cells: [], keys: [] }
     if single {
         for k in a.queries[q].keys {
             if k.kind == KeyKind.Expr { out.kw += 1 }
         }
     }
-    if a.sels[s].grouped {
-        x.grouped(a, s, q, single, lv, rows, mut out)?
-    } else {
-        for i in 0..rows.n {
-            x.place(lv, rows, i)
-            x.emit(a, s, q, single, mut out)?
-        }
+    for i in 0..rows.n {
+        x.place(lv, rows, i)
+        x.emit(a, s, q, single, mut out)?
     }
     x.frames.truncate(lv)
     if a.sels[s].distinct { return out.distinct() }
@@ -647,7 +651,8 @@ fn Acc.result(c: Acc, k: K) -> Val {
     }
 }
 
-fn Run.grouped(mut x: Run, a: Ast, s: u64, q: u64, single: bool, lv: u64, rows: Joined, mut out: Rows) fails { SqlError } {
+/// The groups of `rows` that pass HAVING, each as one of its rows with the aggregates.
+fn Run.grouped(mut x: Run, a: Ast, s: u64, lv: u64, rows: Joined) -> Joined fails { SqlError } {
     let ids: Map<Vec<Val>, u64> = Map.new()
     let reps: Vec<u64> = []
     let accs: Vec<Acc> = []
@@ -683,20 +688,23 @@ fn Run.grouped(mut x: Run, a: Ast, s: u64, q: u64, single: bool, lv: u64, rows: 
             accs[g * na + j].add(n.k, move v)
         }
     }
+    let out = Joined { n: 0, w: rows.w, at: [], cols: Vec.filled(na, []) }
     for g in 0..reps.len() {
         if reps[g] == NONE {
             for i in 0..rows.w { x.frames[lv].rows[i] = NONE }
         } else {
             x.place(lv, rows, reps[g])
         }
-        let vals: Vec<Val> = []
-        for j in 0..na { vals.push(accs[g * na + j].result(a.nodes[a.sels[s].aggs[j]].k)) }
-        x.frames[lv].aggs = move vals
+        for j in 0..na { x.frames[lv].vals[j] = accs[g * na + j].result(a.nodes[a.sels[s].aggs[j]].k) }
         let ok = true
         if a.sels[s].having != NONE {
             let v = x.eval(a, a.sels[s].having)?
             ok = passes(v)
         }
-        if ok { x.emit(a, s, q, single, mut out)? }
+        if ok {
+            out.keep(x.frames[lv].rows)
+            for j in 0..na { out.cols[j].push(x.frames[lv].vals[j].clone()) }
+        }
     }
+    out
 }

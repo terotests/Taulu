@@ -1,6 +1,8 @@
 //! Name resolution, type and aggregate checks: AST to executable plan.
 
-use crate::ast::{self, AggFn, BinOp, Expr, Func, Item, Key, SetOp, SourceKind};
+use crate::ast::{
+    self, AggFn, BinOp, Expr, Func, Item, Key, RowsFrame, SetOp, SourceKind, WindowFn,
+};
 use crate::db::{Relation, Relations};
 use crate::exec::{InSet, SourceData};
 use crate::value::{Error, Map, Res, Row, Ty, Value};
@@ -13,6 +15,7 @@ pub enum E {
     Const(Value),
     Col { up: usize, src: usize, col: usize },
     Agg(usize),
+    Window(usize),
     Neg(Box<E>),
     Not(Box<E>),
     Bin(BinOp, Box<E>, Box<E>),
@@ -32,6 +35,19 @@ pub struct Agg {
     pub distinct: bool,
     /// None for COUNT(*).
     pub arg: Option<E>,
+}
+
+pub struct Window {
+    pub f: WindowFn,
+    pub arg: Option<E>,
+    pub default: Option<E>,
+    /// The PARTITION BY expressions, followed by those of ORDER BY.
+    pub keys: Vec<E>,
+    /// How many of the keys are of PARTITION BY.
+    pub partition: usize,
+    /// The order that sorts by all keys: position, and whether descending.
+    pub order: Vec<(usize, bool)>,
+    pub frame: Option<RowsFrame>,
 }
 
 /// The rows a recursive query's step sees under the query's own name.
@@ -67,6 +83,7 @@ pub struct Select {
     pub group: Vec<E>,
     pub aggs: Vec<Agg>,
     pub having: Option<E>,
+    pub windows: Vec<Window>,
     /// Output columns, followed by hidden sort keys.
     pub items: Vec<E>,
 }
@@ -97,6 +114,8 @@ struct Scope {
     grouped: Option<Vec<(usize, usize)>>,
     agg_allowed: bool,
     aggs: Vec<Agg>,
+    window_allowed: bool,
+    windows: Vec<Window>,
     /// 1 + the highest source used since this was last reset.
     used: usize,
 }
@@ -166,6 +185,15 @@ fn named_columns(list: Option<&Vec<String>>, names: &[String], types: &[Ty]) -> 
 
 fn want(t: Ty, expected: Ty) -> Res<()> {
     t.unify(expected).map(|_| ())
+}
+
+/// The type of an aggregate over values of type `t`.
+fn agg_type(f: AggFn, t: Ty) -> Res<Ty> {
+    match f {
+        AggFn::Count => Ok(Ty::Int),
+        AggFn::Sum | AggFn::Avg => want(t, Ty::Int).map(|_| Ty::Int),
+        AggFn::Min | AggFn::Max => Ok(t),
+    }
 }
 
 fn arity(ok: bool) -> Res<()> {
@@ -399,6 +427,8 @@ impl<'a> Binder<'a> {
             self.scope().grouped = Some(grouped_cols);
             self.scope().agg_allowed = true;
         }
+        let having = s.having.as_ref().map(|e| self.condition(e)).transpose()?;
+        self.scope().window_allowed = true;
 
         let mut items = Vec::new();
         let mut names = Vec::new();
@@ -438,7 +468,6 @@ impl<'a> Binder<'a> {
                 }
             }
         }
-        let having = s.having.as_ref().map(|e| self.condition(e)).transpose()?;
         if let Some((keys, out)) = order {
             for (key, desc) in keys {
                 let i = match output_key(key, &names)? {
@@ -466,6 +495,7 @@ impl<'a> Binder<'a> {
             group,
             aggs: scope.aggs,
             having,
+            windows: scope.windows,
             items,
         };
         Ok((select, names, types))
@@ -527,19 +557,54 @@ impl<'a> Binder<'a> {
             // Inside an aggregate every column may be used, but no aggregate.
             let grouped = self.scope().grouped.take();
             self.scope().agg_allowed = false;
+            let window_allowed = std::mem::replace(&mut self.scope().window_allowed, false);
             let (e, t) = self.expr(arg)?;
             self.scope().grouped = grouped;
             self.scope().agg_allowed = true;
-            match f {
-                AggFn::Count => {}
-                AggFn::Sum | AggFn::Avg => want(t, Ty::Int)?,
-                AggFn::Min | AggFn::Max => ty = t,
-            }
+            self.scope().window_allowed = window_allowed;
+            ty = agg_type(f, t)?;
             bound = Some(e);
         }
         let aggs = &mut self.scope().aggs;
         aggs.push(Agg { f, distinct, arg: bound });
         Ok((E::Agg(aggs.len() - 1), ty))
+    }
+
+    fn window(&mut self, w: &ast::Window) -> Res<(E, Ty)> {
+        if !self.scope().window_allowed {
+            return Err(Error::Aggregate);
+        }
+        self.scope().window_allowed = false;
+        let (arg, ta) = w.arg.as_ref().map(|e| self.expr(e)).transpose()?.unzip();
+        let (default, td) = w.default.as_ref().map(|e| self.expr(e)).transpose()?.unzip();
+        let mut keys = Vec::new();
+        let mut order = Vec::new();
+        let partition = w.partition.iter().map(|e| (e, false));
+        for (e, desc) in partition.chain(w.order.iter().map(|(e, desc)| (e, *desc))) {
+            order.push((keys.len(), desc));
+            keys.push(self.expr(e)?.0);
+        }
+        self.scope().window_allowed = true;
+        let ta = ta.unwrap_or(Ty::Untyped);
+        let ty = match w.f {
+            WindowFn::RowNumber | WindowFn::Rank | WindowFn::DenseRank | WindowFn::Ntile(_) => {
+                Ty::Int
+            }
+            WindowFn::Shift(_) => ta.unify(td.unwrap_or(Ty::Untyped))?,
+            WindowFn::FirstValue | WindowFn::LastValue => ta,
+            WindowFn::Agg(f) => agg_type(f, ta)?,
+        };
+        let windows = &mut self.scope().windows;
+        windows.push(Window {
+            f: w.f,
+            arg,
+            default,
+            keys,
+            partition: w.partition.len(),
+            order,
+            frame: w.frame,
+        });
+        Ok((E::Window(windows.len() - 1), ty))
     }
 
     pub fn expr(&mut self, e: &Expr) -> Res<(E, Ty)> {
@@ -645,6 +710,7 @@ impl<'a> Binder<'a> {
                 arity(args.len() == 1)?;
                 self.aggregate(*f, *distinct, Some(&args[0]))?
             }
+            Expr::Window(w) => self.window(w)?,
             Expr::Func(f, args) => {
                 arity(match f {
                     Func::Coalesce => args.len() >= 2,

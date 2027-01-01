@@ -25,6 +25,7 @@ fn is_keyword(s: str) -> bool {
         "except" | "intersect" | "order" | "asc" | "desc" | "limit" | "offset" | "cross" | "join" | "inner" | "left" => true,
         "outer" | "on" | "is" | "not" | "null" | "in" | "between" | "like" | "and" | "or" | "case" | "when" | "then" => true,
         "else" | "end" | "exists" | "primary" | "key" | "unique" | "default" | "int" | "text" | "with" | "recursive" | "view" => true,
+        "over" | "partition" | "rows" | "unbounded" | "preceding" | "following" | "current" | "row" => true,
         _ => false,
     }
 }

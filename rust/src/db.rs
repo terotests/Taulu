@@ -195,7 +195,7 @@ impl Db {
                     check(&ts)?;
                     bound.push(es);
                 }
-                let fr = Frame { parent: None, rows: Vec::new(), aggs: Vec::new() };
+                let fr = Frame::new(None, Vec::new());
                 bound
                     .iter()
                     .map(|r| r.iter().map(|e| eval(e, &fr)).collect::<Res<Vec<_>>>().map(Rc::new))
@@ -269,7 +269,7 @@ impl Db {
             }
             let filter: Vec<_> =
                 filter.map(|e| binder.condition(e)).transpose()?.into_iter().collect();
-            let mut fr = Frame { parent: None, rows: vec![Rc::default()], aggs: Vec::new() };
+            let mut fr = Frame::new(None, vec![Rc::default()]);
             for (i, row) in table.rows.iter().enumerate() {
                 fr.rows[0] = row.clone();
                 if !passes(&filter, &fr)? {
@@ -321,7 +321,7 @@ impl Db {
             binder.open(Some((name.to_string(), table.columns())));
             let filter: Vec<_> =
                 filter.map(|e| binder.condition(e)).transpose()?.into_iter().collect();
-            let mut fr = Frame { parent: None, rows: vec![Rc::default()], aggs: Vec::new() };
+            let mut fr = Frame::new(None, vec![Rc::default()]);
             for row in table.rows.iter() {
                 fr.rows[0] = row.clone();
                 if passes(&filter, &fr)? {

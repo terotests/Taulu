@@ -75,6 +75,8 @@ class Node {
     def paren:boolean false
     def kids:[Node]
     def q:[Query]
+    ; the OVER part of a window function
+    def win:[Window]
     def val:Val (new Val(0 0 ""))
     ; set by the binder
     def depth:int 0
@@ -132,6 +134,15 @@ class OrderKey {
     def out:int -1
 }
 
+class Window {
+    def part:[Node]
+    def order:[OrderKey]
+    ; ROWS: the first and the last row, counted from the current one
+    def framed:boolean false
+    def first:int 0
+    def last:int 0
+}
+
 class Select {
     def distinct:boolean false
     def items:[Item]
@@ -144,6 +155,7 @@ class Select {
     def names:[string]
     def types:[int]
     def aggs:[Node]
+    def wins:[Node]
     def order:[OrderKey]
 }
 
@@ -166,8 +178,11 @@ class Scope {
     def grouped:boolean false
     def aggOk:boolean false
     def inAgg:boolean false
+    def winOk:boolean false
+    def inWin:boolean false
     def groupCols:[string:boolean]
     def aggs:[Node]
+    def wins:[Node]
     def corr:boolean false
 }
 
@@ -175,6 +190,20 @@ class Env {
     def up:[Env]
     def row:[Val]
     def aggv:[Val]
+    ; the values of each window function, and which of them is for this row
+    def winv:[Row]
+    def at:int 0
+}
+
+; A partition of a window function; all but `at` go by the place in it.
+class Part {
+    ; the lines in order
+    def at:[int]
+    ; the first argument, the last peer, and the frame, both ends included
+    def x:[Val]
+    def lastPeer:[int]
+    def lo:[int]
+    def hi:[int]
 }
 
 class Assign {
@@ -240,7 +269,7 @@ class Lexer {
     def kw:[string:boolean]
 
     Constructor () {
-        def words:[string] (strsplit "select distinct from where group by having union all except intersect order asc desc limit offset as cross join inner left outer on create table drop insert into values update set delete begin commit rollback int text primary key not null unique default is in between like and or case when then else end exists with recursive view" " ")
+        def words:[string] (strsplit "select distinct from where group by having union all except intersect order asc desc limit offset as cross join inner left outer on create table drop insert into values update set delete begin commit rollback int text primary key not null unique default is in between like and or case when then else end exists with recursive view over partition rows unbounded preceding following current row" " ")
         for words w:string i {
             set kw w true
         }
@@ -667,7 +696,7 @@ class Parser {
                 if (this.sym("*")) {
                     n.n = 2
                     this.needSym(")")
-                    return n
+                    return this.over(n)
                 }
                 if (this.kw("distinct")) {
                     n.n = 1
@@ -680,19 +709,118 @@ class Parser {
             if ((f == "length") || ((f == "upper") || ((f == "lower") || ((f == "substr") || ((f == "abs") || ((f == "coalesce") || (f == "nullif"))))))) {
                 n.k = "fn"
             } {
-                this.bad()
-                return n
+                if ((Parser.ranking(f)) || ((f == "ntile") || ((f == "lag") || ((f == "lead") || ((f == "first_value") || (f == "last_value")))))) {
+                    n.k = "win"
+                } {
+                    this.bad()
+                    return n
+                }
             }
         }
-        if (this.sym(")")) {
-            return n
+        if (! (this.sym(")"))) {
+            n.kids = (this.exprs())
+            this.needSym(")")
         }
-        push n.kids (this.expr())
+        return this.over(n)
+    }
+
+    ; The window functions without arguments.
+    sfn ranking:boolean (f:string) {
+        return ((f == "row_number") || ((f == "rank") || (f == "dense_rank")))
+    }
+
+    fn exprs:[Node] () {
+        def res:[Node]
+        push res (this.expr())
         while (this.sym(",")) {
-            push n.kids (this.expr())
+            push res (this.expr())
+        }
+        return res
+    }
+
+    ; OVER (...) after a call: an aggregate may have it, a window function must.
+    ; Anywhere else the word is left in place and does not fit the grammar.
+    fn over:Node (n:Node) {
+        if (n.k == "win") {
+            this.needKw("over")
+            if (n.s == "ntile") {
+                this.count(n 0 1)
+            }
+            if ((n.s == "lag") || (n.s == "lead")) {
+                this.count(n 1 0)
+            }
+        } {
+            if ((n.k != "agg") || ((n.n == 1) || (! (this.kw("over"))))) {
+                return n
+            }
+            n.k = "win"
+        }
+        def w:Window (new Window())
+        this.needSym("(")
+        if (this.kw("partition")) {
+            this.needKw("by")
+            w.part = (this.exprs())
+        }
+        w.order = (this.orderBy())
+        if (this.kw("rows")) {
+            w.framed = true
+            this.needKw("between")
+            w.first = (this.bound())
+            this.needKw("and")
+            w.last = (this.bound())
         }
         this.needSym(")")
+        push n.win w
         return n
+    }
+
+    ; Argument i of a window function, if it is there, is an integer literal.
+    fn count:void (n:Node i:int least:int) {
+        if (i < (array_length n.kids)) {
+            def a:Node (itemAt n.kids i)
+            if ((a.k != "lit") || (a.paren || ((a.val.t != 1) || (a.val.i < least)))) {
+                this.bad()
+            }
+        }
+    }
+
+    ; A frame bound as a distance from the current row; UNBOUNDED is farther
+    ; than any row.
+    fn bound:int () {
+        if (this.kw("current")) {
+            this.needKw("row")
+            return 0
+        }
+        def n:int 2000000000
+        if (! (this.kw("unbounded"))) {
+            n = (this.intLit())
+        }
+        if (this.kw("preceding")) {
+            return (0 - n)
+        }
+        this.needKw("following")
+        return n
+    }
+
+    ; [ORDER BY key [ASC|DESC], ...]
+    fn orderBy:[OrderKey] () {
+        def res:[OrderKey]
+        if (this.kw("order")) {
+            this.needKw("by")
+            def more:boolean true
+            while more {
+                def o:OrderKey (new OrderKey())
+                o.e = (this.expr())
+                if (this.kw("desc")) {
+                    o.desc = true
+                } {
+                    this.kw("asc")
+                }
+                push res o
+                more = (this.sym(","))
+            }
+        }
+        return res
     }
 
     ; --- queries
@@ -759,21 +887,7 @@ class Parser {
                 push q.sels (this.select())
             }
         }
-        if (this.kw("order")) {
-            this.needKw("by")
-            def more:boolean true
-            while more {
-                def o:OrderKey (new OrderKey())
-                o.e = (this.expr())
-                if (this.kw("desc")) {
-                    o.desc = true
-                } {
-                    this.kw("asc")
-                }
-                push q.order o
-                more = (this.sym(","))
-            }
-        }
+        q.order = (this.orderBy())
         if (this.kw("limit")) {
             q.limit = (this.intLit())
             if (this.kw("offset")) {
@@ -892,7 +1006,7 @@ class Parser {
             while more {
                 def g:Node (this.expr())
                 if ((g.k != "col") || g.paren) {
-                    if (Binder.hasAgg(g)) {
+                    if ((Binder.hasKind(g "agg")) || (Binder.hasKind(g "win"))) {
                         ; reported by the binder as an aggregate error
                     } {
                         this.bad()
@@ -1104,14 +1218,26 @@ class Binder {
         cx = c
     }
 
-    ; An aggregate of this query level (subqueries are not entered).
-    sfn hasAgg:boolean (n:Node) {
-        if (n.k == "agg") {
+    ; A node of a kind at this query level (subqueries are not entered).
+    sfn hasKind:boolean (n:Node kind:string) {
+        if (n.k == kind) {
             return true
         }
         for n.kids c:Node i {
-            if (Binder.hasAgg(c)) {
+            if (Binder.hasKind(c kind)) {
                 return true
+            }
+        }
+        for n.win w:Window wi {
+            for w.part p:Node pi {
+                if (Binder.hasKind(p kind)) {
+                    return true
+                }
+            }
+            for w.order o:OrderKey oi {
+                if (Binder.hasKind(o.e kind)) {
+                    return true
+                }
             }
         }
         return false
@@ -1213,6 +1339,9 @@ class Binder {
         }
         if (k == "agg") {
             return this.agg(n s)
+        }
+        if (k == "win") {
+            return this.window(n s)
         }
         if (k == "case") {
             return this.caseE(n s 0)
@@ -1376,6 +1505,56 @@ class Binder {
         return t
     }
 
+    fn window:int (n:Node s:Scope) {
+        if (s.inAgg || (s.inWin || (! s.winOk))) {
+            cx.fail("aggregate")
+            return 0
+        }
+        n.idx = (array_length s.wins)
+        push s.wins n
+        s.inWin = true
+        def ts:[int]
+        for n.kids c:Node i {
+            push ts (this.ex(c s))
+        }
+        for n.win w:Window wi {
+            for w.part p:Node pi {
+                this.ex(p s)
+            }
+            for w.order o:OrderKey oi {
+                this.ex(o.e s)
+            }
+        }
+        s.inWin = false
+        def f:string n.s
+        def cnt:int (array_length ts)
+        def most:int 1
+        if ((f == "lag") || (f == "lead")) {
+            most = 3
+        }
+        def least:int 1
+        if ((n.n == 2) || (Parser.ranking(f))) {
+            least = 0
+            most = 0
+        }
+        if ((cnt < least) || (cnt > most)) {
+            cx.fail("arity")
+            return 0
+        }
+        if ((cnt == 0) || ((f == "count") || (f == "ntile"))) {
+            return 1
+        }
+        def t:int (itemAt ts 0)
+        if ((f == "sum") || (f == "avg")) {
+            this.want(t 1)
+            return 1
+        }
+        if (cnt == 3) {
+            return this.unify(t (itemAt ts 2))
+        }
+        return t
+    }
+
     ; What a name in FROM stands for: a WITH name, a view or a table.
     fn source:void (src:Source) {
         def i:int ((array_length withs) - 1)
@@ -1516,19 +1695,20 @@ class Binder {
         def grouped:boolean (((array_length sel.group) > 0) || ((array_length sel.having) > 0))
         for sel.items it:Item ii {
             for it.e ie:Node iei {
-                if (Binder.hasAgg(ie)) {
+                if (Binder.hasKind(ie "agg")) {
                     grouped = true
                 }
             }
         }
         for sel.order o:OrderKey oi2 {
-            if (Binder.hasAgg(o.e)) {
+            if (Binder.hasKind(o.e "agg")) {
                 grouped = true
             }
         }
         sel.grouped = grouped
         s.grouped = grouped
         s.aggOk = true
+        s.winOk = true
         for sel.items it2:Item ii2 {
             if it2.star {
                 def any:boolean false
@@ -1568,15 +1748,18 @@ class Binder {
                 push sel.names nm
             }
         }
+        s.winOk = false
         for sel.having h:Node hi {
             this.cond(h s)
         }
+        s.winOk = true
         for sel.order o2:OrderKey oi3 {
             if (! (this.outKey(o2 sel.names))) {
                 this.ex(o2.e s)
             }
         }
         sel.aggs = s.aggs
+        sel.wins = s.wins
         if s.corr {
             q.corr = true
         }
@@ -1892,6 +2075,10 @@ class Exec {
         if (k == "agg") {
             return (itemAt env.aggv n.idx)
         }
+        if (k == "win") {
+            def wv:Row (itemAt env.winv n.idx)
+            return (itemAt wv.v env.at)
+        }
         if (k == "case") {
             def ci:int 0
             def cn:int (array_length n.kids)
@@ -2179,6 +2366,264 @@ class Exec {
         return best
     }
 
+    ; --- window functions
+
+    ; Makes a line, a row or a group that is about to give a result row (the
+    ; input row in `v`, the aggregates in `k`), the current one.
+    sfn enter:void (env:Env line:Row at:int) {
+        env.row = line.v
+        env.aggv = line.k
+        env.at = at
+    }
+
+    ; The values of a window function, one for each line.
+    fn window:Row (n:Node lines:[Row] env:Env) {
+        def w:Window (itemAt n.win 0)
+        ; for each line its first argument in `v` and its ORDER BY keys in `k`
+        def cells:[Row]
+        def res:Row (new Row())
+        def parts:[Part]
+        def where:[string:int]
+        for lines l:Row i {
+            Exec.enter(env l i)
+            push res.v nul
+            def cell:Row (new Row())
+            if ((array_length n.kids) > 0) {
+                push cell.v (this.ev((itemAt n.kids 0) env))
+            } {
+                push cell.v one
+            }
+            for w.order o:OrderKey oi {
+                push cell.k (this.ev(o.e env))
+            }
+            push cells cell
+            def kv:[Val]
+            for w.part pe:Node pi {
+                push kv (this.ev(pe env))
+            }
+            def pk:string (Exec.rowKey(kv))
+            if (! (has where pk)) {
+                set where pk (array_length parts)
+                push parts (new Part())
+            }
+            def pidx:int (unwrap (get where pk))
+            def into:Part (itemAt parts pidx)
+            push into.at i
+        }
+        def framed:boolean ((n.s == "first_value") || ((n.s == "last_value") || ((n.s == "count") || ((n.s == "sum") || ((n.s == "avg") || ((n.s == "min") || (n.s == "max")))))))
+        for parts p:Part pj {
+            this.arrange(p w cells)
+            if framed {
+                this.overFrame(n p res)
+            } {
+                this.overPart(n p res lines env)
+            }
+        }
+        return res
+    }
+
+    ; Sorts a partition and finds the peers.
+    fn arrange:void (p:Part w:Window cells:[Row]) {
+        if ((array_length w.order) > 0) {
+            def sorted:[int] (sort p.at (fn:int (a:int b:int) {
+                def c:int (this.orderCmp(w.order (itemAt cells a) (itemAt cells b)))
+                if (c == 0) {
+                    return (a - b)
+                }
+                return c
+            }))
+            p.at = sorted
+        }
+        def size:int (array_length p.at)
+        def i:int 0
+        while (i < size) {
+            def head:Row (itemAt cells (itemAt p.at i))
+            def j:int i
+            def same:boolean true
+            while (same && (j < size)) {
+                def cell:Row (itemAt cells (itemAt p.at j))
+                same = ((this.orderCmp(w.order head cell)) == 0)
+                if same {
+                    push p.x (itemAt cell.v 0)
+                    j = (j + 1)
+                }
+            }
+            while (i < j) {
+                push p.lastPeer (j - 1)
+                i = (i + 1)
+            }
+        }
+        def far:int (size - 1)
+        for p.at line:int k {
+            def lo:int 0
+            def hi:int (itemAt p.lastPeer k)
+            if w.framed {
+                lo = (k + (Exec.clamp(w.first (0 - size) size)))
+                hi = (k + (Exec.clamp(w.last (0 - size) size)))
+                if (lo < 0) {
+                    lo = 0
+                }
+                if (hi > far) {
+                    hi = far
+                }
+            }
+            push p.lo lo
+            push p.hi hi
+        }
+    }
+
+    sfn clamp:int (n:int least:int most:int) {
+        if (n < least) {
+            return least
+        }
+        if (n > most) {
+            return most
+        }
+        return n
+    }
+
+    ; The functions that look at the place of a row in its partition.
+    fn overPart:void (n:Node p:Part res:Row lines:[Row] env:Env) {
+        def f:string n.s
+        def size:int (array_length p.at)
+        ; NTILE: `more` groups of `each` + 1 rows, then groups of `each`
+        def each:int 0
+        def more:int 0
+        if (f == "ntile") {
+            def tiles:int (itemAt n.kids 0).val.i
+            each = (idiv size tiles)
+            more = (size - (each * tiles))
+        }
+        ; LAG, LEAD: the distance to the other row
+        def step:int 1
+        if ((array_length n.kids) > 1) {
+            def dist:Node (itemAt n.kids 1)
+            step = (Exec.clamp(dist.val.i 0 size))
+        }
+        if (f == "lag") {
+            step = (0 - step)
+        }
+        def rank:int 0
+        def dense:int 0
+        for p.at line:int i {
+            if ((i == 0) || ((itemAt p.lastPeer (i - 1)) < i)) {
+                rank = (i + 1)
+                dense = (dense + 1)
+            }
+            def v:Val nul
+            if (f == "row_number") {
+                v = (this.num((i + 1)))
+            }
+            if (f == "rank") {
+                v = (this.num(rank))
+            }
+            if (f == "dense_rank") {
+                v = (this.num(dense))
+            }
+            if (f == "ntile") {
+                def big:int (more * (each + 1))
+                if (i < big) {
+                    v = (this.num(((idiv i (each + 1)) + 1)))
+                } {
+                    v = (this.num(((more + (idiv (i - big) each)) + 1)))
+                }
+            }
+            if ((f == "lag") || (f == "lead")) {
+                def j:int (i + step)
+                if ((j >= 0) && (j < size)) {
+                    v = (itemAt p.x j)
+                } {
+                    if ((array_length n.kids) == 3) {
+                        Exec.enter(env (itemAt lines line) line)
+                        v = (this.ev((itemAt n.kids 2) env))
+                    }
+                }
+            }
+            set res.v line v
+        }
+    }
+
+    ; The functions over a frame. Both ends of it only move forward, so each
+    ; takes time in proportion to the partition, whatever the frame.
+    fn overFrame:void (n:Node p:Part res:Row) {
+        def f:string n.s
+        ; the number and the sum of the values before each place
+        def cnts:[int]
+        def sums:[int]
+        def cnt:int 0
+        def sum:int 0
+        push cnts 0
+        push sums 0
+        for p.x x:Val xi {
+            if (x.t != 0) {
+                cnt = (cnt + 1)
+                sum = (sum + x.i)
+            }
+            push cnts cnt
+            push sums sum
+        }
+        def extreme:boolean ((f == "min") || (f == "max"))
+        ; MIN, MAX: the places from `head` on that no later value of the frame
+        ; beats, so the best one is first
+        def best:[int]
+        def head:int 0
+        def seen:int 0
+        for p.at line:int i {
+            def lo:int (itemAt p.lo i)
+            def hi:int (itemAt p.hi i)
+            if extreme {
+                while (seen <= hi) {
+                    def nv:Val (itemAt p.x seen)
+                    if (nv.t != 0) {
+                        def beats:boolean true
+                        while (beats && ((array_length best) > head)) {
+                            def back:int (itemAt best ((array_length best) - 1))
+                            def c:int (Exec.cmp(nv (itemAt p.x back)))
+                            beats = (((f == "min") && (c <= 0)) || ((f == "max") && (c >= 0)))
+                            if beats {
+                                removeLast best
+                            }
+                        }
+                        push best seen
+                    }
+                    seen = (seen + 1)
+                }
+                while ((head < (array_length best)) && ((itemAt best head) < lo)) {
+                    head = (head + 1)
+                }
+            }
+            def some:int 0
+            if (lo <= hi) {
+                some = ((itemAt cnts (hi + 1)) - (itemAt cnts lo))
+            }
+            def v:Val nul
+            if (f == "count") {
+                v = (this.num(some))
+            }
+            if (lo <= hi) {
+                if (f == "first_value") {
+                    v = (itemAt p.x lo)
+                }
+                if (f == "last_value") {
+                    v = (itemAt p.x hi)
+                }
+            }
+            if (some > 0) {
+                def total:int ((itemAt sums (hi + 1)) - (itemAt sums lo))
+                if (f == "sum") {
+                    v = (this.num(total))
+                }
+                if (f == "avg") {
+                    v = (this.num((Exec.quot(total some))))
+                }
+                if extreme {
+                    v = (itemAt p.x (itemAt best head))
+                }
+            }
+            set res.v line v
+        }
+    }
+
     fn namedRows:[Row] (w:Named) {
         if w.done {
             return w.res
@@ -2407,13 +2852,9 @@ class Exec {
             }
             cur = kept
         }
-        def out:[Row]
-        if (! sel.grouped) {
-            for cur pr:Row pri {
-                env.row = pr.v
-                push out (this.project(sel env))
-            }
-        } {
+        def lines:[Row] cur
+        if sel.grouped {
+            def passed:[Row]
             def groups:[Group]
             if ((array_length sel.group) == 0) {
                 def all:Group (new Group())
@@ -2442,19 +2883,32 @@ class Exec {
                 for sel.aggs ag:Node agi {
                     push av (this.aggregate(ag g env))
                 }
-                env.aggv = av
+                def line:Row (new Row())
+                line.k = av
                 if ((array_length g.rows) > 0) {
                     def fr:Row (itemAt g.rows 0)
-                    env.row = fr.v
+                    line.v = fr.v
                 }
+                Exec.enter(env line 0)
                 def pass:boolean true
                 if ((array_length sel.having) > 0) {
                     pass = (Exec.isTrue((this.ev((itemAt sel.having 0) env))))
                 }
                 if pass {
-                    push out (this.project(sel env))
+                    push passed line
                 }
             }
+            lines = passed
+        }
+        def winv:[Row]
+        for sel.wins wn:Node wni {
+            push winv (this.window(wn lines env))
+        }
+        env.winv = winv
+        def out:[Row]
+        for lines ln:Row lni {
+            Exec.enter(env ln lni)
+            push out (this.project(sel env))
         }
         if sel.distinct {
             return (this.dedupe(out))

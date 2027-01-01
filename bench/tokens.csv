@@ -7,3 +7,7 @@ round,lang,run,start,final_ctx_tokens,tool_calls,seconds,lines_after
 1,rgr,1,existing,104900,13,169,2997
 1,rs,1,existing,130621,13,200,3571
 1,rust,1,existing,106794,7,172,2599
+2,blood,1,existing,133520,11,193,3156
+2,rgr,1,existing,112505,9,200,3452
+2,rs,1,existing,143509,15,248,4071
+2,rust,1,existing,116514,10,213,2944

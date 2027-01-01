@@ -289,28 +289,109 @@ fn function_kind(s: str) -> Option<K> {
         "avg" => .Some(.Avg),
         "min" => .Some(.Min),
         "max" => .Some(.Max),
+        "row_number" => .Some(.RowNumber),
+        "rank" => .Some(.Rank),
+        "dense_rank" => .Some(.DenseRank),
+        "ntile" => .Some(.Ntile),
+        "lag" => .Some(.Lag),
+        "lead" => .Some(.Lead),
+        "first_value" => .Some(.FirstValue),
+        "last_value" => .Some(.LastValue),
         _ => .None,
     }
+}
+
+/// Arguments of `f`; the count of NTILE, LAG and LEAD is a bare integer literal.
+fn Parser.arguments(mut p: Parser, f: K, mut out: Vec<u64>) fails { SqlError } {
+    let literal = match f {
+        .Ntile => 0,
+        .Lag | .Lead => 1,
+        _ => NONE,
+    }
+    let more = true
+    while more {
+        if out.len() == literal {
+            let i = p.int()?
+            if f == K.Ntile && i < 1 { fail SqlError.Syntax }
+            out.push(p.add(Node { k: .Int, i }))
+        } else {
+            let e = p.expr()?
+            out.push(e)
+        }
+        more = p.eat_sym(",")
+    }
+}
+
+/// The call of function `name` after its `(`, with OVER if it has one.
+fn Parser.call(mut p: Parser, name: str) -> u64 fails { SqlError } {
+    let .Some(k) = function_kind(name) else { fail SqlError.Syntax }
+    let f: K = k
+    let args: Vec<u64> = []
+    if f == K.Count && p.eat_sym("*") {
+        f = .CountStar
+    } else if f == K.Count && p.eat_word("distinct") {
+        f = .CountDistinct
+        p.arguments(f, mut args)?
+    } else if !p.is_sym(")") {
+        p.arguments(f, mut args)?
+    }
+    p.need_sym(")")?
+    if p.eat_word("over") { return p.window(f, args)? }
+    if needs_over(f) { fail SqlError.Syntax }
+    p.node(f, args, 0)
+}
+
+/// What follows OVER.
+fn Parser.window(mut p: Parser, f: K, args: Vec<u64>) -> u64 fails { SqlError } {
+    if f == K.CountDistinct || !(is_agg(f) || needs_over(f)) { fail SqlError.Syntax }
+    let kids = args.clone()
+    let w = Window { f, args: args.len(), parts: 0, desc: [] }
+    p.need_sym("(")?
+    if p.eat_word("partition") {
+        p.need_word("by")?
+        p.expr_list(mut kids)?
+        w.parts = kids.len() - args.len()
+    }
+    if p.eat_word("order") {
+        p.need_word("by")?
+        let more = true
+        while more {
+            let e = p.expr()?
+            kids.push(e)
+            w.desc.push(p.direction())
+            more = p.eat_sym(",")
+        }
+    }
+    if p.eat_word("rows") {
+        p.need_word("between")?
+        w.framed = true
+        w.from = p.bound()?
+        p.need_word("and")?
+        w.to = p.bound()?
+    }
+    p.need_sym(")")?
+    let e = p.node(.Window, kids, 0)
+    p.ast.nodes[e].s = p.ast.wins.len()
+    p.ast.wins.push(move w)
+    e
+}
+
+/// A frame bound as its distance from the current row.
+fn Parser.bound(mut p: Parser) -> i64 fails { SqlError } {
+    if p.eat_word("current") {
+        p.need_word("row")?
+        return 0
+    }
+    let n = if p.eat_word("unbounded") { UNBOUNDED } else { p.int()? }
+    if p.eat_word("preceding") { return 0 - n }
+    p.need_word("following")?
+    n
 }
 
 fn Parser.name_expr(mut p: Parser) -> u64 fails { SqlError } {
     let n = p.name()?
     if p.eat_sym("(") {
-        let .Some(k) = function_kind(n) else { fail SqlError.Syntax }
-        let fk: K = k
-        if fk == K.Count && p.eat_sym("*") {
-            p.need_sym(")")?
-            return p.add(Node { k: .CountStar })
-        }
-        if fk == K.Count && p.eat_word("distinct") {
-            fk = .CountDistinct
-        } else if p.eat_sym(")") {
-            return p.node(fk, [], 0)
-        }
-        let kids: Vec<u64> = []
-        p.expr_list(mut kids)?
-        p.need_sym(")")?
-        return p.node(fk, kids, 0)
+        return p.call(n)?
     }
     if p.eat_sym(".") {
         let c = p.name()?
@@ -328,6 +409,16 @@ pub fn has_agg(a: Ast, e: u64) -> bool {
     if is_agg(n.k) { return true }
     for j in 0..n.kn {
         if has_agg(a, a.kid(n, j)) { return true }
+    }
+    false
+}
+
+/// True when `e` holds a window function of its own query.
+fn has_window(a: Ast, e: u64) -> bool {
+    let n = a.nodes[e]
+    if n.k == K.Window { return true }
+    for j in 0..n.kn {
+        if has_window(a, a.kid(n, j)) { return true }
     }
     false
 }
@@ -416,11 +507,16 @@ fn Parser.order_key(mut p: Parser) -> Key fails { SqlError } {
     } else if ends && start == TokKind.Name {
         kind = .Name
     }
+    Key { kind, pos, e, desc: p.direction() }
+}
+
+/// `[ASC | DESC]`; true for DESC.
+fn Parser.direction(mut p: Parser) -> bool {
     let desc = p.eat_word("desc")
     if !desc {
         let _ = p.eat_word("asc")
     }
-    Key { kind, pos, e, desc }
+    desc
 }
 
 fn Parser.alias(mut p: Parser, required: bool) -> str fails { SqlError } {
@@ -458,7 +554,7 @@ fn Parser.source(mut p: Parser, join: Join) -> Source fails { SqlError } {
 
 fn Parser.select(mut p: Parser) -> u64 fails { SqlError } {
     p.need_word("select")?
-    let s = Select { items: [], sources: [], groups: [], aggs: [], out: [], cols: [], steps: [], last: [] }
+    let s = Select { items: [], sources: [], groups: [], aggs: [], wins: [], out: [], cols: [], steps: [], last: [] }
     s.distinct = p.eat_word("distinct")
     let more = true
     while more {
@@ -505,7 +601,7 @@ fn Parser.select(mut p: Parser) -> u64 fails { SqlError } {
         while again {
             let paren = p.is_sym("(")
             let e = p.expr()?
-            if (paren || p.ast.nodes[e].k != K.Col) && !has_agg(p.ast, e) { fail SqlError.Syntax }
+            if (paren || p.ast.nodes[e].k != K.Col) && !has_agg(p.ast, e) && !has_window(p.ast, e) { fail SqlError.Syntax }
             s.groups.push(e)
             again = p.eat_sym(",")
         }

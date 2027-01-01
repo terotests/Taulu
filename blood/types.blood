@@ -91,10 +91,25 @@ pub enum K {
     Avg
     Min
     Max
+    RowNumber
+    Rank
+    DenseRank
+    Ntile
+    Lag
+    Lead
+    FirstValue
+    LastValue
+    /// Any function with OVER.
+    Window
 }
 
 pub fn is_agg(k: K) -> bool {
     k is .CountStar | .Count | .CountDistinct | .Sum | .Avg | .Min | .Max
+}
+
+/// Functions that only exist with OVER.
+pub fn needs_over(k: K) -> bool {
+    k is .RowNumber | .Rank | .DenseRank | .Ntile | .Lag | .Lead | .FirstValue | .LastValue
 }
 
 /// One expression node; children are `kids[ks..ks + kn]` of the `Ast`.
@@ -105,11 +120,11 @@ pub struct Node {
     kn: u64 = 0
     /// Integer literal, or CASE flags (1 operand, 2 ELSE), or 1 for a negated IS/IN/BETWEEN/LIKE.
     i: i64 = 0
-    /// Text index (literal or column name), or the query of a subquery node.
+    /// Text index (literal or column name), the query of a subquery node, or the index in `wins`.
     s: u64 = 0
     /// Text index of the qualifier, or NONE.
     q: u64 = NONE
-    /// Resolved column: scope level, source, column, relation. An aggregate uses `lv` and `col` (slot).
+    /// Resolved column: scope level, source, column, relation. An aggregate or window function uses `lv` and `col` (slot).
     lv: u64 = 0
     src: u64 = 0
     col: u64 = 0
@@ -158,6 +173,7 @@ pub struct Select {
     having: u64 = NONE
     grouped: bool = false
     aggs: Vec<u64>
+    wins: Vec<u64>
     out: Vec<u64>
     cols: Vec<OutCol>
     steps: Vec<Step>
@@ -220,16 +236,33 @@ pub struct Query {
     cols: Vec<OutCol>
 }
 
+/// A frame bound beyond the end of any partition.
+pub const UNBOUNDED: i64 = 1_000_000_000_000_000_000
+
+/// What OVER says. The kids of the node are the arguments, the PARTITION BY and the ORDER BY expressions.
+pub struct Window {
+    f: K
+    args: u64
+    parts: u64
+    /// For each ORDER BY expression: DESC.
+    desc: Vec<bool>
+    /// The first and last row of the frame, counted from the current one, if it has a ROWS clause.
+    framed: bool = false
+    from: i64 = 0
+    to: i64 = 0
+}
+
 pub struct Ast {
     nodes: Vec<Node>
     kids: Vec<u64>
     texts: Vec<str>
     sels: Vec<Select>
     queries: Vec<Query>
+    wins: Vec<Window>
 }
 
 pub fn Ast.new() -> Ast {
-    Ast { nodes: [], kids: [], texts: [], sels: [], queries: [] }
+    Ast { nodes: [], kids: [], texts: [], sels: [], queries: [], wins: [] }
 }
 
 pub fn Ast.kid(a: Ast, n: Node, j: u64) -> u64 {

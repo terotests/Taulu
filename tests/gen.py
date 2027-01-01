@@ -216,6 +216,10 @@ class G:
     else:
       for i in range(n):
         t=types[i] if types else r.choice([I,T]); 
+        if r.random()<.09:
+          e=s.win(isc,lv,grouped,ag,t); nm='?'
+          if alias or r.random()<.6: nm=f'c{i+1}'; e+=r.choice([' AS ',' '])+nm
+          items.append(e); cols.append((nm,t)); continue
         e=s.cqual(isc,lv,lambda z:s.ex(z,t,r.randint(0,2),ag)[0]) if grouped else s.ex(sc,t,r.randint(0,2))[0]
         nm=e.split('.')[-1] if all(ch.isalnum() or ch in '_.' for ch in e) and not e[0].isdigit() and e!='NULL' else '?'
         if alias or e[0]=='(' or r.random()<.5: nm=f'c{i+1}'; e+=r.choice([' AS ',' '])+nm
@@ -224,6 +228,37 @@ class G:
     if di: s.tags.add('distinct')
     s.last=dict(isc=isc,ag=ag,lv=lv,di=bool(di),grouped=grouped)
     return f"SELECT {di}{', '.join(items)} FROM {src}{wh}{g}{hv}",cols
+  def win(s,isc,lv,grouped,ag,t):
+    """a window function of type t, sometimes inside a larger expression"""
+    r=s.r; s.tags.add('window'); sc=isc if grouped else [lv]
+    e=lambda ty,d=1: s.cqual(isc,lv,lambda z:s.ex(z,ty,d,ag)[0]) if grouped else s.ex(sc,ty,d)[0]
+    al=[f'{c[0]}.{c[1]}' if c[0] else c[1] for c in (isc[0] if grouped else lv) if c[2]!='?']
+    k=r.choice(['ROW_NUMBER','RANK','DENSE_RANK','NTILE','LAG','LEAD','FIRST_VALUE','LAST_VALUE','COUNT','SUM','AVG','MIN','MAX','SUM','COUNT']) if t==I else r.choice(['LAG','LEAD','FIRST_VALUE','LAST_VALUE','MIN','MAX'])
+    s.tags.add('w '+k)
+    if k in('ROW_NUMBER','RANK','DENSE_RANK'): f=k+'()'
+    elif k=='NTILE': f=f'NTILE({r.randint(1,5)})'
+    elif k in('LAG','LEAD'):
+      f=f'{k}({e(t)}'
+      if r.random()<.6: f+=f', {r.randint(0,3)}'+(f', {e(t,0)}' if r.random()<.6 else '')
+      f+=')'
+    elif k=='COUNT': f='COUNT(*)' if r.random()<.4 else f'COUNT({e(r.choice([I,T]))})'
+    else: f=f'{k}({e(t)})'
+    o=[]
+    if r.random()<.55: o.append('PARTITION BY '+', '.join(r.choice(al) if al and r.random()<.7 else e(r.choice([I,T])) for _ in range(r.choice([1,1,2]))))
+    frame=''
+    if r.random()<.4:
+      B=['UNBOUNDED PRECEDING','P','CURRENT ROW','F','UNBOUNDED FOLLOWING']; i=r.randint(0,3); j=r.randint(max(i,1),4)
+      b=lambda x: f"{r.randint(0,3)} {'PRECEDING' if x=='P' else 'FOLLOWING'}" if len(x)==1 else x
+      frame=f'ROWS BETWEEN {b(B[i])} AND {b(B[j])}'; s.tags.add('frame')
+    need=frame or k in('ROW_NUMBER','NTILE','LAG','LEAD','FIRST_VALUE','LAST_VALUE')
+    keys=[r.choice(al) if al and r.random()<.6 else e(r.choice([I,T])) for _ in range(r.choice([1,1,2]))] if need or r.random()<.7 else []
+    if need: r.shuffle(al); keys+=al
+    if keys: o.append('ORDER BY '+', '.join(x+r.choice(['',' ASC',' DESC']) for x in keys))
+    if frame: o.append(frame)
+    f=f"{f} OVER ({' '.join(o)})"
+    if r.random()<.3:
+      f=r.choice([f'COALESCE({f}, {s.lit(t,0)})',f"CASE WHEN {f} IS NULL THEN {s.lit(t,0)} ELSE {s.lit(t,0)} END"]+([f'{f} - {r.randint(1,3)}',f'({f} > {r.randint(0,4)})'] if t==I else [f"{f} || '!'",f'UPPER({f})']))
+    return f
   def cqual(s,isc,lv,f):
     # force qualifiers for grouped columns whose bare name is ambiguous in the full level
     amb=[c for c in isc[0] if sum(y[1]==c[1] for y in lv)>1]
@@ -284,7 +319,7 @@ class G:
     nm=[c[0] for c in cols]
     L=s.last
     if not dist and r.random()<.4:
-      e=s.cqual(L['isc'],L['lv'],lambda z:s.ex(z,r.choice([I,T]),1,L['ag'])) if L['grouped'] else s.ex([L['lv']],r.choice([I,T]),1)
+      e=(s.win(L['isc'],L['lv'],L['grouped'],L['ag'],I),9) if r.random()<.15 else s.cqual(L['isc'],L['lv'],lambda z:s.ex(z,r.choice([I,T]),1,L['ag'])) if L['grouped'] else s.ex([L['lv']],r.choice([I,T]),1)
       # a bare name or number would mean an output column
       t=e[0]
       if not (t.lower() in nm or t.strip('()- ').isdigit() or t=='NULL' or (len(nm)and any(x!='?' and x in t.replace('(',' ').replace(')',' ').replace(',',' ').split() for x in nm))): keys.append(t); s.tags.add('order by expression')
@@ -310,7 +345,16 @@ class G:
         if ch=="'": st=not st
         elif not st: dep+= (ch=='(')-(ch==')')
         k+=1
-      a=s.sq(sql[j+4:k-1]); out+=sql[i:j]+f'(SUM({a})/COUNT({a}))'; i=k
+      a=s.sq(sql[j+4:k-1]); w=''
+      if sql.startswith(' OVER (',k):
+        m=k+7;dep=1;st=False
+        while dep:
+          ch=sql[m]
+          if ch=="'": st=not st
+          elif not st: dep+= (ch=='(')-(ch==')')
+          m+=1
+        w=s.sq(sql[k:m]); k=m
+      out+=sql[i:j]+f'(SUM({a}){w}/COUNT({a}){w})'; i=k
   def big(s,rows): return any(isinstance(v,int) and abs(v)>=2**31 or isinstance(v,float) for r in rows for v in r)
   def noise(s,sql):
     r=s.r
@@ -453,6 +497,11 @@ class G:
      ('type',f"WITH w AS (SELECT 1 + 'a' AS x) SELECT 1"),('type',"WITH RECURSIVE w (x) AS (SELECT 1 UNION ALL SELECT 'a' FROM w WHERE x < 1) SELECT x FROM w"),('type',f"WITH w AS (SELECT {i} AS x FROM {t}) SELECT x || 'a' + 1 FROM w"),
      ('aggregate',f'CREATE VIEW vbad AS SELECT {n}, COUNT(*) AS k FROM {t}'),
      ('syntax',f'WITH w AS SELECT 1 SELECT 1'),('syntax',f'WITH w AS (SELECT 1)'),('syntax',f'SELECT 1 UNION WITH w AS (SELECT 1) SELECT 1'),('syntax',f'CREATE VIEW vbad SELECT 1'),('syntax','WITH RECURSIVE SELECT 1')]
+    E+=[('aggregate',f'SELECT 1 FROM {t} WHERE ROW_NUMBER() OVER () = 1'),('aggregate',f'SELECT COUNT(*) FROM {t} GROUP BY {i} HAVING RANK() OVER (ORDER BY {i}) = 1'),('aggregate',f'SELECT SUM(COUNT(*) OVER ()) FROM {t}'),('aggregate',f'SELECT LAG(ROW_NUMBER() OVER ()) OVER () FROM {t}'),('aggregate',f'SELECT RANK() OVER (ORDER BY RANK() OVER ()) FROM {t}'),('aggregate',f'SELECT COUNT(*), LAG({n}) OVER (ORDER BY 1) FROM {t}'),
+     ('arity',f'SELECT ROW_NUMBER(1) OVER () FROM {t}'),('arity',f'SELECT LAG() OVER (ORDER BY {i}) FROM {t}'),('arity',f'SELECT FIRST_VALUE({i}, {i}) OVER () FROM {t}'),('arity',f'SELECT LEAD({i}, 1, {i}, 2) OVER (ORDER BY {i}) FROM {t}'),
+     ('type',f"SELECT SUM('a') OVER () FROM {t}"),('type',f'SELECT LAG({n}, 1, {o}) OVER (ORDER BY {i}) FROM {t}'),('type',f"SELECT RANK() OVER (ORDER BY {i} + 'a') FROM {t}"),
+     ('column',f'SELECT {i} AS zz1, RANK() OVER (ORDER BY zz1) FROM {t}'),('column',f'SELECT COUNT(*) OVER (PARTITION BY nope) FROM {t}'),
+     ('syntax',f'SELECT ROW_NUMBER() FROM {t}'),('syntax',f'SELECT ABS({i}) OVER () FROM {t}'),('syntax',f'SELECT COUNT(DISTINCT {i}) OVER () FROM {t}'),('syntax',f'SELECT RANK() OVER FROM {t}'),('syntax',f'SELECT LAG({i}, {i}) OVER (ORDER BY {i}) FROM {t}'),('syntax',f'SELECT SUM({i}) OVER (ORDER BY {i} ROWS 1 PRECEDING AND CURRENT ROW) FROM {t}'),('syntax',f'SELECT SUM({i}) OVER (ORDER BY {i} PARTITION BY {i}) FROM {t}')]
     if s.views:
       v=r.choice(list(s.views)); E+=[('table',f'DROP TABLE {v}'),('table',f'DELETE FROM {v}'),('table',f'CREATE TABLE {v} (a INT)'),('table',f'CREATE VIEW {v} AS SELECT 1 AS x'),('table',f'INSERT INTO {v} SELECT * FROM {v}'),('table',f'UPDATE {v} SET {s.views[v]["cols"][0][0]} = NULL')]*2
     if nr>1: E+=[('cardinality',f'SELECT (SELECT {n} FROM {t})')]*3+[('cardinality',f'UPDATE {t} SET {n} = (SELECT {n} FROM {t})')]*2

@@ -149,7 +149,7 @@ struct Hits {
 
 fn scan(mut x: Run, a: Ast, t: u64, cond: u64, sets: Vec<Assign>) -> Hits fails { SqlError } {
     let h = Hits { rows: [], vals: [] }
-    x.frames.push(Frame { rows: [0], aggs: [] })
+    x.frames.push(Frame { rows: [0], vals: [] })
     for i in 0..x.db.rels[t].n {
         x.frames[0].rows[0] = i
         let ok = true

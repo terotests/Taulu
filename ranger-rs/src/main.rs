@@ -124,7 +124,7 @@ fn is_alpha(c: i64) -> bool {
 }
 
 fn keywords() -> HashMap<String, bool> {
-    let all = "create table primary key not null unique default drop insert into values select update set where delete from begin commit rollback distinct as join cross inner left outer on group by having union all except intersect order asc desc limit offset case when then else end and or in is between like exists int text with recursive view";
+    let all = "create table primary key not null unique default drop insert into values select update set where delete from begin commit rollback distinct as join cross inner left outer on group by having union all except intersect order asc desc limit offset case when then else end and or in is between like exists int text with recursive view over partition rows unbounded preceding following current row";
     let mut m: HashMap<String, bool> = HashMap::new();
     for w in all.split(' ') {
         m.insert(w.to_string(), true);
@@ -246,6 +246,30 @@ enum Ex {
     Call(String, Vec<Ex>),
     // name, arguments, DISTINCT, *
     Agg(String, Vec<Ex>, bool, bool),
+    Win(Box<WinEx>),
+}
+
+// name(args) OVER (PARTITION BY part ORDER BY order ROWS BETWEEN lo AND hi)
+struct WinEx {
+    name: String,
+    args: Vec<Ex>,
+    star: bool,
+    part: Vec<Ex>,
+    order: Vec<OrdKey>,
+    lo: Bound,
+    hi: Bound,
+}
+
+// One end of a window frame.
+const B_START: i64 = 0; // of the partition
+const B_ROW: i64 = 1; // n rows after the current one
+const B_PEER: i64 = 2; // the last peer of the current row
+const B_END: i64 = 3; // of the partition
+
+#[derive(Clone, Copy)]
+struct Bound {
+    k: i64,
+    n: i64,
 }
 
 struct Query {
@@ -328,33 +352,45 @@ enum Stmt {
     Select(Box<Query>),
 }
 
-fn has_agg_all(l: &Vec<Ex>) -> bool {
+fn has_agg_all(l: &Vec<Ex>, or_win: bool) -> bool {
     for e in l.iter() {
-        if has_agg(e) {
+        if has_agg(e, or_win) {
             return true;
         }
     }
     false
 }
 
-// Does the expression hold an aggregate of its own query?
-fn has_agg(e: &Ex) -> bool {
+// Does the expression hold an aggregate (or_win: or a window function) of its
+// own query?
+fn has_agg(e: &Ex, or_win: bool) -> bool {
     match e {
         Ex::Lit(_) => false,
         Ex::Col(_, _) => false,
-        Ex::Neg(a) => has_agg(a),
-        Ex::Not(a) => has_agg(a),
-        Ex::Bin(_, a, b) => has_agg(a) || has_agg(b),
-        Ex::IsNull(a, _) => has_agg(a),
-        Ex::InList(a, l, _) => has_agg(a) || has_agg_all(l),
-        Ex::InQ(a, _, _) => has_agg(a),
-        Ex::Between(a, b, c, _) => has_agg(a) || has_agg(b) || has_agg(c),
-        Ex::Like(a, b, _) => has_agg(a) || has_agg(b),
-        Ex::Case(a, b, c, d) => has_agg_all(a) || has_agg_all(b) || has_agg_all(c) || has_agg_all(d),
+        Ex::Neg(a) => has_agg(a, or_win),
+        Ex::Not(a) => has_agg(a, or_win),
+        Ex::Bin(_, a, b) => has_agg(a, or_win) || has_agg(b, or_win),
+        Ex::IsNull(a, _) => has_agg(a, or_win),
+        Ex::InList(a, l, _) => has_agg(a, or_win) || has_agg_all(l, or_win),
+        Ex::InQ(a, _, _) => has_agg(a, or_win),
+        Ex::Between(a, b, c, _) => has_agg(a, or_win) || has_agg(b, or_win) || has_agg(c, or_win),
+        Ex::Like(a, b, _) => has_agg(a, or_win) || has_agg(b, or_win),
+        Ex::Case(a, b, c, d) => has_agg_all(a, or_win) || has_agg_all(b, or_win) || has_agg_all(c, or_win) || has_agg_all(d, or_win),
         Ex::Exists(_) => false,
         Ex::Sub(_) => false,
-        Ex::Call(_, l) => has_agg_all(l),
+        Ex::Call(_, l) => has_agg_all(l, or_win),
         Ex::Agg(_, _, _, _) => true,
+        Ex::Win(w) => {
+            if or_win || has_agg_all(&w.args, or_win) || has_agg_all(&w.part, or_win) {
+                return true;
+            }
+            for o in w.order.iter() {
+                if has_agg(&o.e, or_win) {
+                    return true;
+                }
+            }
+            false
+        }
     }
 }
 
@@ -371,6 +407,17 @@ fn syntax() -> String {
 
 fn bx(e: Ex) -> Box<Ex> {
     Box::new(e)
+}
+
+// The value of a non-negative integer literal; -1 for anything else.
+fn int_literal(e: &Ex) -> i64 {
+    match e {
+        Ex::Lit(v) => match v {
+            Val::Int(n) => *n,
+            _ => -1,
+        },
+        _ => -1,
+    }
 }
 
 impl Parser {
@@ -703,19 +750,7 @@ impl Parser {
         let mut order: Vec<OrdKey> = Vec::new();
         if self.kw("order") {
             self.need_kw("by")?;
-            loop {
-                let e = self.expr()?;
-                let mut desc = false;
-                if self.kw("desc") {
-                    desc = true;
-                } else {
-                    self.kw("asc");
-                }
-                order.push(OrdKey { e: e, desc: desc });
-                if !self.sym(",") {
-                    break;
-                }
-            }
+            order = self.order_list()?;
         }
         let mut limit: i64 = -1;
         let mut offset: i64 = 0;
@@ -726,6 +761,24 @@ impl Parser {
             }
         }
         Ok(Query { withs: withs, cores: cores, ops: ops, order: order, limit: limit, offset: offset })
+    }
+
+    fn order_list(&mut self) -> Result<Vec<OrdKey>, String> {
+        let mut out: Vec<OrdKey> = Vec::new();
+        loop {
+            let e = self.expr()?;
+            let mut desc = false;
+            if self.kw("desc") {
+                desc = true;
+            } else {
+                self.kw("asc");
+            }
+            out.push(OrdKey { e: e, desc: desc });
+            if !self.sym(",") {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     fn core(&mut self) -> Result<Core, String> {
@@ -775,8 +828,8 @@ impl Parser {
                     Ex::Col(_, _) => true,
                     _ => false,
                 };
-                // an aggregate here is an `aggregate` error, found by the binder
-                if !is_col && !has_agg(g) {
+                // an aggregate or a window function here is an `aggregate` error, found by the binder
+                if !is_col && !has_agg(g, true) {
                     return Err(syntax());
                 }
             }
@@ -1052,7 +1105,11 @@ impl Parser {
             "length" | "upper" | "lower" | "substr" | "abs" | "coalesce" | "nullif" => true,
             _ => false,
         };
-        if !is_agg && !is_fn {
+        let is_win = match name.as_str() {
+            "row_number" | "rank" | "dense_rank" | "ntile" | "lag" | "lead" | "first_value" | "last_value" => true,
+            _ => false,
+        };
+        if !is_agg && !is_fn && !is_win {
             return Err(syntax());
         }
         let mut args: Vec<Ex> = Vec::new();
@@ -1069,10 +1126,69 @@ impl Parser {
             args = self.expr_list()?;
         }
         self.need_sym(")")?;
+        if is_win || (is_agg && self.is_kw("over")) {
+            if distinct {
+                return Err(syntax());
+            }
+            return self.over(name, args, star);
+        }
         if is_agg {
             return Ok(Ex::Agg(name, args, distinct, star));
         }
         Ok(Ex::Call(name, args))
+    }
+
+    // The OVER part of a window function.
+    fn over(&mut self, name: String, args: Vec<Ex>, star: bool) -> Result<Ex, String> {
+        if name == "ntile" && args.len() == 1 && int_literal(&args[0]) < 1 {
+            return Err(syntax());
+        }
+        if (name == "lag" || name == "lead") && args.len() > 1 && int_literal(&args[1]) < 0 {
+            return Err(syntax());
+        }
+        self.need_kw("over")?;
+        self.need_sym("(")?;
+        let mut part: Vec<Ex> = Vec::new();
+        let mut order: Vec<OrdKey> = Vec::new();
+        if self.kw("partition") {
+            self.need_kw("by")?;
+            part = self.expr_list()?;
+        }
+        if self.kw("order") {
+            self.need_kw("by")?;
+            order = self.order_list()?;
+        }
+        // without ORDER BY all rows are peers, so this is the whole partition
+        let mut lo = Bound { k: B_START, n: 0 };
+        let mut hi = Bound { k: B_PEER, n: 0 };
+        if self.kw("rows") {
+            self.need_kw("between")?;
+            lo = self.bound()?;
+            self.need_kw("and")?;
+            hi = self.bound()?;
+        }
+        self.need_sym(")")?;
+        Ok(Ex::Win(Box::new(WinEx { name: name, args: args, star: star, part: part, order: order, lo: lo, hi: hi })))
+    }
+
+    fn bound(&mut self) -> Result<Bound, String> {
+        if self.kw("unbounded") {
+            if self.kw("preceding") {
+                return Ok(Bound { k: B_START, n: 0 });
+            }
+            self.need_kw("following")?;
+            return Ok(Bound { k: B_END, n: 0 });
+        }
+        if self.kw("current") {
+            self.need_kw("row")?;
+            return Ok(Bound { k: B_ROW, n: 0 });
+        }
+        let n = self.number()?;
+        if self.kw("preceding") {
+            return Ok(Bound { k: B_ROW, n: 0 - n });
+        }
+        self.need_kw("following")?;
+        Ok(Bound { k: B_ROW, n: n })
     }
 }
 
@@ -1094,6 +1210,7 @@ enum BE {
     // enclosing queries up, source, column
     Col(usize, usize, usize),
     AggRef(usize),
+    WinRef(usize),
     Neg(Box<BE>),
     Not(Box<BE>),
     Arith(i64, Box<BE>, Box<BE>),
@@ -1133,6 +1250,30 @@ struct AggSpec {
     arg: BE,
 }
 
+// Window functions: the aggregates above, over a frame, and these.
+const W_ROW_NUMBER: i64 = 10;
+const W_RANK: i64 = 11;
+const W_DENSE_RANK: i64 = 12;
+const W_NTILE: i64 = 13;
+const W_LAG: i64 = 14;
+const W_LEAD: i64 = 15;
+const W_FIRST: i64 = 16;
+const W_LAST: i64 = 17;
+
+struct WinSpec {
+    f: i64,
+    arg: BE,
+    // the value of LAG and LEAD where there is no row
+    other: BE,
+    // k of NTILE, n of LAG and LEAD
+    n: i64,
+    part: Vec<BE>,
+    okeys: Vec<BE>,
+    desc: Vec<bool>,
+    lo: Bound,
+    hi: Bound,
+}
+
 // Where the rows of a source come from.
 const S_TABLE: i64 = 0; // at: index in tables
 const S_QUERY: i64 = 1; // the source's own query, in sub
@@ -1167,6 +1308,7 @@ struct BCore {
     group: Vec<BE>,
     having: Vec<BE>,
     aggs: Vec<AggSpec>,
+    wins: Vec<WinSpec>,
     items: Vec<BE>,
     distinct: bool,
     ords: Vec<BOrd>,
@@ -1221,6 +1363,7 @@ fn uses(e: &BE, u: &mut Uses) {
             }
         }
         BE::AggRef(_) => {}
+        BE::WinRef(_) => {}
         BE::Neg(a) => uses(a, u),
         BE::Not(a) => uses(a, u),
         BE::Arith(_, a, b) => {
@@ -1406,15 +1549,30 @@ struct Scope {
     gsrc: Vec<usize>,
     gcol: Vec<usize>,
     aggs: Vec<AggSpec>,
+    // window functions are allowed now (in the items and ORDER BY)
+    win_ok: bool,
+    wins: Vec<WinSpec>,
 }
 
 struct Tup {
     r: Vec<Rc<Row>>,
 }
 
+// The row a query is at: source rows, values of its aggregates and of its
+// window functions.
 struct Frame {
     t: Rc<Tup>,
     aggs: Rc<Row>,
+    wins: Rc<Row>,
+}
+
+// A row of a window function's input: part numbers its partition, at is its
+// place in the query's rows, x the argument.
+struct WinRow {
+    part: i64,
+    at: usize,
+    key: Row,
+    x: Val,
 }
 
 struct RowSet {
@@ -1587,6 +1745,50 @@ fn sort_rows(ents: &mut Vec<Ent>, ords: &Vec<BOrd>) {
     ents.sort_by(|a, b| cmp_keys(&a.key, &b.key, &desc));
 }
 
+fn sort_window(rows: &mut Vec<WinRow>, desc: &Vec<bool>) {
+    rows.sort_by(|a, b| cmp_window(a, b, desc));
+}
+
+fn cmp_window(a: &WinRow, b: &WinRow, desc: &Vec<bool>) -> Ordering {
+    if a.part != b.part {
+        return a.part.cmp(&b.part);
+    }
+    cmp_keys(&a.key, &b.key, desc)
+}
+
+// The place in a partition of n rows where a frame of row i begins or, with
+// past = 1, the place after its end. peer_end is the place after the last peer.
+fn frame_edge(b: Bound, i: i64, peer_end: i64, n: i64, past: i64) -> i64 {
+    if b.k == B_START {
+        return 0;
+    }
+    if b.k == B_END {
+        return n;
+    }
+    if b.k == B_PEER {
+        return peer_end;
+    }
+    let at = i + b.n + past;
+    if at < 0 {
+        return 0;
+    }
+    if at > n {
+        return n;
+    }
+    at
+}
+
+// The group of row i when n rows are cut into k groups, larger ones first.
+fn ntile(i: i64, n: i64, k: i64) -> i64 {
+    let size = n / k;
+    let larger = n % k;
+    let split = larger * (size + 1);
+    if i < split {
+        return i / (size + 1) + 1;
+    }
+    larger + (i - split) / size + 1
+}
+
 fn cmp_keys(a: &Row, b: &Row, desc: &Vec<bool>) -> Ordering {
     let mut i: usize = 0;
     while i < desc.len() {
@@ -1742,7 +1944,7 @@ impl Engine {
     // ---------------------------------------------------------- binder
 
     fn push_scope(&mut self) {
-        self.scopes.push(Scope { srcs: Vec::new(), mode: M_PRE, gsrc: Vec::new(), gcol: Vec::new(), aggs: Vec::new() });
+        self.scopes.push(Scope { srcs: Vec::new(), mode: M_PRE, gsrc: Vec::new(), gcol: Vec::new(), aggs: Vec::new(), win_ok: false, wins: Vec::new() });
     }
 
     fn set_mode(&mut self, m: i64) {
@@ -1929,6 +2131,7 @@ impl Engine {
             }
             Ex::Call(n, args) => self.bind_call(n, args),
             Ex::Agg(n, args, distinct, star) => self.bind_agg(n, args, *distinct, *star),
+            Ex::Win(w) => self.bind_win(w),
         }
     }
 
@@ -2049,6 +2252,99 @@ impl Engine {
         let at = self.scopes[top].aggs.len();
         self.scopes[top].aggs.push(AggSpec { f: f, distinct: distinct, arg: arg });
         Ok(BT { e: BE::AggRef(at), t: t })
+    }
+
+    fn bind_win(&mut self, w: &WinEx) -> Result<BT, String> {
+        if self.scopes.len() == 0 {
+            return Err(kind("aggregate"));
+        }
+        let top = self.scopes.len() - 1;
+        if !self.scopes[top].win_ok || self.scopes[top].mode == M_ARG {
+            return Err(kind("aggregate"));
+        }
+        self.scopes[top].win_ok = false;
+        let f: i64 = match w.name.as_str() {
+            "row_number" => W_ROW_NUMBER,
+            "rank" => W_RANK,
+            "dense_rank" => W_DENSE_RANK,
+            "ntile" => W_NTILE,
+            "lag" => W_LAG,
+            "lead" => W_LEAD,
+            "first_value" => W_FIRST,
+            "last_value" => W_LAST,
+            "sum" => A_SUM,
+            "avg" => A_AVG,
+            "min" => A_MIN,
+            "max" => A_MAX,
+            _ => {
+                if w.star {
+                    A_STAR
+                } else {
+                    A_COUNT
+                }
+            }
+        };
+        let n = w.args.len();
+        let mut least: usize = 1;
+        let mut most: usize = 1;
+        if f == A_STAR || f == W_ROW_NUMBER || f == W_RANK || f == W_DENSE_RANK {
+            least = 0;
+            most = 0;
+        } else if f == W_LAG || f == W_LEAD {
+            most = 3;
+        }
+        if n < least || n > most {
+            return Err(kind("arity"));
+        }
+        let mut arg = BE::Const(Val::Null);
+        let mut other = BE::Const(Val::Null);
+        let mut count: i64 = 1;
+        let mut t: i64 = TY_INT;
+        if f == W_NTILE {
+            count = int_literal(&w.args[0]);
+        } else if n > 0 {
+            let b = self.bind(&w.args[0])?;
+            arg = b.e;
+            if f == A_SUM || f == A_AVG {
+                want(b.t, TY_INT)?;
+            } else if f != A_COUNT {
+                t = b.t;
+            }
+            if n > 1 {
+                count = int_literal(&w.args[1]);
+            }
+            if n > 2 {
+                let d = self.bind(&w.args[2])?;
+                t = merge(t, d.t)?;
+                other = d.e;
+            }
+        }
+        let mut part: Vec<BE> = Vec::new();
+        for p in w.part.iter() {
+            let b = self.bind(p)?;
+            part.push(b.e);
+        }
+        let mut okeys: Vec<BE> = Vec::new();
+        let mut desc: Vec<bool> = Vec::new();
+        for o in w.order.iter() {
+            let b = self.bind(&o.e)?;
+            okeys.push(b.e);
+            desc.push(o.desc);
+        }
+        self.scopes[top].win_ok = true;
+        let at = self.scopes[top].wins.len();
+        self.scopes[top].wins.push(WinSpec {
+            f: f,
+            arg: arg,
+            other: other,
+            n: count,
+            part: part,
+            okeys: okeys,
+            desc: desc,
+            lo: w.lo,
+            hi: w.hi,
+        });
+        Ok(BT { e: BE::WinRef(at), t: t })
     }
 
     // Binds the query of a WITH name or a view: it sees no columns of the
@@ -2287,13 +2583,13 @@ impl Engine {
         }
         let mut grouped = c.group.len() > 0 || c.having.len() > 0;
         for it in c.items.iter() {
-            if it.star == 0 && has_agg(&it.e) {
+            if it.star == 0 && has_agg(&it.e, false) {
                 grouped = true;
             }
         }
         if single {
             for o in order.iter() {
-                if has_agg(&o.e) {
+                if has_agg(&o.e, false) {
                     grouped = true;
                 }
             }
@@ -2302,6 +2598,7 @@ impl Engine {
         self.scopes[top].gcol = gcol;
         self.set_mode(if grouped { M_GROUPED } else { M_PLAIN });
         let having = self.bind_conds(&c.having)?;
+        self.scopes[top].win_ok = true;
 
         let mut items: Vec<BE> = Vec::new();
         let mut names: Vec<String> = Vec::new();
@@ -2359,6 +2656,7 @@ impl Engine {
         }
         let sc = self.scopes.pop().unwrap();
         let aggs = sc.aggs;
+        let wins = sc.wins;
         let closed = self.min_ref >= base;
         if outer_min < self.min_ref {
             self.min_ref = outer_min;
@@ -2371,6 +2669,7 @@ impl Engine {
             group: group,
             having: having,
             aggs: aggs,
+            wins: wins,
             items: items,
             distinct: c.distinct,
             ords: ords,
@@ -2449,6 +2748,10 @@ impl Engine {
             BE::AggRef(i) => {
                 let at = self.frames.len() - 1;
                 self.frames[at].aggs.v[*i].clone()
+            }
+            BE::WinRef(i) => {
+                let at = self.frames.len() - 1;
+                self.frames[at].wins.v[*i].clone()
             }
             BE::Neg(a) => match self.eval(a) {
                 Val::Int(x) => Val::Int(0 - x),
@@ -2804,6 +3107,19 @@ impl Engine {
         res
     }
 
+    fn push_frame(&mut self) {
+        let none = Rc::new(Row { v: Vec::new() });
+        self.frames.push(Frame { t: Rc::new(Tup { r: Vec::new() }), aggs: Rc::clone(&none), wins: none });
+    }
+
+    // Puts the query at one of its rows.
+    fn load_frame(&mut self, f: &Frame) {
+        let top = self.frames.len() - 1;
+        self.frames[top].t = Rc::clone(&f.t);
+        self.frames[top].aggs = Rc::clone(&f.aggs);
+        self.frames[top].wins = Rc::clone(&f.wins);
+    }
+
     fn set_frame(&mut self, t: Rc<Tup>) {
         let top = self.frames.len() - 1;
         self.frames[top].t = t;
@@ -3017,6 +3333,107 @@ impl Engine {
         out.rows.push(row);
     }
 
+    // Gives every row the values of the window functions.
+    fn run_windows(&mut self, wins: &Vec<WinSpec>, rows: &mut Vec<Frame>) {
+        let mut vals: Vec<Row> = Vec::new();
+        for w in wins.iter() {
+            let v = self.run_window(w, rows);
+            vals.push(Row { v: v });
+        }
+        let mut i: usize = 0;
+        while i < rows.len() {
+            let mut v: Vec<Val> = Vec::new();
+            for c in vals.iter() {
+                v.push(c.v[i].clone());
+            }
+            rows[i].wins = Rc::new(Row { v: v });
+            i += 1;
+        }
+    }
+
+    // The values of one window function, in the order of rows.
+    fn run_window(&mut self, w: &WinSpec, rows: &Vec<Frame>) -> Vec<Val> {
+        let mut sorted: Vec<WinRow> = Vec::new();
+        let mut out: Vec<Val> = Vec::new();
+        let mut parts: HashMap<String, i64> = HashMap::new();
+        let mut i: usize = 0;
+        while i < rows.len() {
+            self.load_frame(&rows[i]);
+            let mut k = String::new();
+            for e in w.part.iter() {
+                let v = self.eval(e);
+                k.push_str(&key_of(&v));
+            }
+            let mut part: i64 = match parts.get(&k) {
+                Some(x) => *x,
+                None => -1,
+            };
+            if part < 0 {
+                part = parts.len() as i64;
+                parts.insert(k, part);
+            }
+            let mut kv: Vec<Val> = Vec::new();
+            for e in w.okeys.iter() {
+                let v = self.eval(e);
+                kv.push(v);
+            }
+            let x = self.eval(&w.arg);
+            sorted.push(WinRow { part: part, at: i, key: Row { v: kv }, x: x });
+            out.push(Val::Null);
+            i += 1;
+        }
+        sort_window(&mut sorted, &w.desc);
+        let mut from: usize = 0;
+        while from < sorted.len() {
+            let mut to = from + 1;
+            while to < sorted.len() && sorted[to].part == sorted[from].part {
+                to += 1;
+            }
+            if w.f >= W_ROW_NUMBER && w.f <= W_LEAD {
+                self.place_values(w, rows, &sorted, from, to, &mut out);
+            } else {
+                frame_values(w, &sorted, from, to, &mut out);
+            }
+            from = to;
+        }
+        out
+    }
+
+    // The functions of a row's place in its partition, sorted[from..to].
+    fn place_values(&mut self, w: &WinSpec, rows: &Vec<Frame>, sorted: &Vec<WinRow>, from: usize, to: usize, out: &mut Vec<Val>) {
+        let n = (to - from) as i64;
+        let mut rank: i64 = 1;
+        let mut dense: i64 = 1;
+        let mut i: i64 = 0;
+        while i < n {
+            let p = from + i as usize;
+            let at = sorted[p].at;
+            if i > 0 && cmp_keys(&sorted[p - 1].key, &sorted[p].key, &w.desc) != Ordering::Equal {
+                rank = i + 1;
+                dense += 1;
+            }
+            if w.f == W_LAG || w.f == W_LEAD {
+                let j = if w.f == W_LAG { i - w.n } else { i + w.n };
+                if j >= 0 && j < n {
+                    out[at] = sorted[from + j as usize].x.clone();
+                } else {
+                    self.load_frame(&rows[at]);
+                    let d = self.eval(&w.other);
+                    out[at] = d;
+                }
+            } else if w.f == W_ROW_NUMBER {
+                out[at] = Val::Int(i + 1);
+            } else if w.f == W_RANK {
+                out[at] = Val::Int(rank);
+            } else if w.f == W_DENSE_RANK {
+                out[at] = Val::Int(dense);
+            } else {
+                out[at] = Val::Int(ntile(i, n, w.n));
+            }
+            i += 1;
+        }
+    }
+
     fn run_core(&mut self, c: &BCore) -> CoreOut {
         // sources first: they do not see this query's frame
         let mut sets: Vec<Rc<RowSet>> = Vec::new();
@@ -3024,15 +3441,14 @@ impl Engine {
             let r = self.source_rows(s);
             sets.push(r);
         }
-        let no_aggs = Rc::new(Row { v: Vec::new() });
-        self.frames.push(Frame { t: Rc::new(Tup { r: Vec::new() }), aggs: no_aggs });
+        self.push_frame();
         let tups = self.join_sources(c, &sets);
-        let mut out = CoreOut { rows: Vec::new(), keys: Vec::new() };
-        let mut seen: HashMap<String, bool> = HashMap::new();
+        // the rows after WHERE, GROUP BY and HAVING
+        let mut rows: Vec<Frame> = Vec::new();
+        let none = Rc::new(Row { v: Vec::new() });
         if !c.grouped {
             for t in tups.iter() {
-                self.set_frame(Rc::clone(t));
-                self.emit(c, &mut seen, &mut out);
+                rows.push(Frame { t: Rc::clone(t), aggs: Rc::clone(&none), wins: Rc::clone(&none) });
             }
         } else {
             let mut groups: Vec<Vec<Rc<Tup>>> = Vec::new();
@@ -3065,15 +3481,23 @@ impl Engine {
                     let v = self.aggregate(a, g);
                     av.push(v);
                 }
-                if g.len() > 0 {
-                    self.set_frame(Rc::clone(&g[0]));
-                }
-                let top = self.frames.len() - 1;
-                self.frames[top].aggs = Rc::new(Row { v: av });
+                // without rows no column is used
+                let t = if g.len() > 0 { Rc::clone(&g[0]) } else { Rc::new(Tup { r: Vec::new() }) };
+                let row = Frame { t: t, aggs: Rc::new(Row { v: av }), wins: Rc::clone(&none) };
+                self.load_frame(&row);
                 if self.all_true(&c.having) {
-                    self.emit(c, &mut seen, &mut out);
+                    rows.push(row);
                 }
             }
+        }
+        if c.wins.len() > 0 {
+            self.run_windows(&c.wins, &mut rows);
+        }
+        let mut out = CoreOut { rows: Vec::new(), keys: Vec::new() };
+        let mut seen: HashMap<String, bool> = HashMap::new();
+        for row in rows.iter() {
+            self.load_frame(row);
+            self.emit(c, &mut seen, &mut out);
         }
         self.frames.pop();
         out
@@ -3345,8 +3769,7 @@ impl Engine {
         self.push_scope();
         let view = self.table_scope_src(ti, t);
         self.scopes[0].srcs.push(view);
-        let no_aggs = Rc::new(Row { v: Vec::new() });
-        self.frames.push(Frame { t: Rc::new(Tup { r: Vec::new() }), aggs: no_aggs });
+        self.push_frame();
     }
 
     fn update(&mut self, t: &str, names: &Vec<String>, exprs: &Vec<Ex>, w: &Vec<Ex>) -> Result<String, String> {
@@ -3437,6 +3860,83 @@ impl Engine {
             self.tables[ti].idx_ok = false;
         }
         Ok(format!("deleted {}", n))
+    }
+}
+
+// The functions over a frame, for the partition sorted[from..to]. Both ends of
+// the frame only move forward from row to row. out holds NULL so far.
+fn frame_values(w: &WinSpec, sorted: &Vec<WinRow>, from: usize, to: usize, out: &mut Vec<Val>) {
+    let n = (to - from) as i64;
+    // the number and the sum of the values before each place
+    let mut counts: Vec<i64> = vec![0];
+    let mut sums: Vec<i64> = vec![0];
+    let mut count: i64 = 0;
+    let mut sum: i64 = 0;
+    let mut p = from;
+    while p < to {
+        if !is_null(&sorted[p].x) {
+            count += 1;
+            sum += int_of(&sorted[p].x);
+        }
+        counts.push(count);
+        sums.push(sum);
+        p += 1;
+    }
+    // MIN and MAX: the places, from index head on, that are or may become the
+    // best of the frame, best first
+    let better = if w.f == A_MIN { Ordering::Less } else { Ordering::Greater };
+    let mut best: Vec<i64> = Vec::new();
+    let mut head: usize = 0;
+    let mut next: i64 = 0;
+    let mut peer_end: i64 = 0;
+    let mut i: i64 = 0;
+    while i < n {
+        if i == peer_end {
+            peer_end += 1;
+            while peer_end < n && cmp_keys(&sorted[from + i as usize].key, &sorted[from + peer_end as usize].key, &w.desc) == Ordering::Equal {
+                peer_end += 1;
+            }
+        }
+        let lo = frame_edge(w.lo, i, peer_end, n, 0);
+        let hi = frame_edge(w.hi, i, peer_end, n, 1);
+        let at = sorted[from + i as usize].at;
+        if w.f == A_MIN || w.f == A_MAX {
+            while next < hi {
+                let x = &sorted[from + next as usize].x;
+                if !is_null(x) {
+                    while best.len() > head && cmp_val(&sorted[from + best[best.len() - 1] as usize].x, x) != better {
+                        best.pop();
+                    }
+                    best.push(next);
+                }
+                next += 1;
+            }
+            while head < best.len() && best[head] < lo {
+                head += 1;
+            }
+            if head < best.len() {
+                out[at] = sorted[from + best[head] as usize].x.clone();
+            }
+        } else if lo >= hi {
+            if w.f == A_STAR || w.f == A_COUNT {
+                out[at] = Val::Int(0);
+            }
+        } else if w.f == A_STAR {
+            out[at] = Val::Int(hi - lo);
+        } else if w.f == W_FIRST {
+            out[at] = sorted[from + lo as usize].x.clone();
+        } else if w.f == W_LAST {
+            out[at] = sorted[from + hi as usize - 1].x.clone();
+        } else {
+            let c = counts[hi as usize] - counts[lo as usize];
+            let t = sums[hi as usize] - sums[lo as usize];
+            if w.f == A_COUNT {
+                out[at] = Val::Int(c);
+            } else if c > 0 {
+                out[at] = Val::Int(if w.f == A_SUM { t } else { t / c });
+            }
+        }
+        i += 1;
     }
 }
 

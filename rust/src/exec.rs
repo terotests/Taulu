@@ -1,18 +1,26 @@
 //! Evaluation of bound expressions and queries.
 
-use crate::ast::{AggFn, BinOp, Func, SetOp};
-use crate::bind::{Agg, Index, Input, NewRows, Query, Select, Source, E};
+use crate::ast::{AggFn, BinOp, Func, SetOp, WindowFn};
+use crate::bind::{Agg, Index, Input, NewRows, Query, Select, Source, Window, E};
 use crate::value::{Error, Map, Res, Row, Set, Value};
 use std::cell::{Cell, OnceCell};
 use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 /// The current rows of one query level.
 pub struct Frame<'a> {
     pub parent: Option<&'a Frame<'a>>,
     pub rows: Vec<Row>,
-    pub aggs: Vec<Value>,
+    aggs: Vec<Value>,
+    windows: Vec<Value>,
+}
+
+impl<'a> Frame<'a> {
+    pub fn new(parent: Option<&'a Frame<'a>>, rows: Vec<Row>) -> Self {
+        Frame { parent, rows, aggs: Vec::new(), windows: Vec::new() }
+    }
 }
 
 /// The rows of a source, with an index built when it is looked up repeatedly.
@@ -165,6 +173,7 @@ pub fn eval(e: &E, fr: &Frame) -> Res<Value> {
             f.rows[*src][*col].clone()
         }
         E::Agg(i) => fr.aggs[*i].clone(),
+        E::Window(i) => fr.windows[*i].clone(),
         E::Neg(a) => match eval(a, fr)? {
             Value::Int(i) => Value::Int(i.wrapping_neg()),
             _ => Value::Null,
@@ -293,6 +302,17 @@ fn exists(q: &Query, fr: &Frame) -> Res<bool> {
     Ok(!run_query(q, Some(fr))?.is_empty())
 }
 
+/// Compares by columns, each with whether it is descending.
+fn compare_by(order: &[(usize, bool)], a: &[Value], b: &[Value]) -> Ordering {
+    for (i, desc) in order {
+        let o = a[*i].cmp(&b[*i]);
+        if o != Ordering::Equal {
+            return if *desc { o.reverse() } else { o };
+        }
+    }
+    Ordering::Equal
+}
+
 pub fn run_query(q: &Query, parent: Option<&Frame>) -> Res<Rc<Vec<Row>>> {
     if let Some(rows) = q.cache.get() {
         return Ok(rows.clone());
@@ -320,15 +340,7 @@ pub fn run_query(q: &Query, parent: Option<&Frame>) -> Res<Rc<Vec<Row>>> {
         }
     }
     if !q.order.is_empty() {
-        rows.sort_by(|a, b| {
-            for (i, desc) in &q.order {
-                let o = a[*i].cmp(&b[*i]);
-                if o != Ordering::Equal {
-                    return if *desc { o.reverse() } else { o };
-                }
-            }
-            Ordering::Equal
-        });
+        rows.sort_by(|a, b| compare_by(&q.order, a, b));
     }
     if q.offset > 0 {
         rows.drain(..q.offset.min(rows.len()));
@@ -383,6 +395,8 @@ fn output(s: &Select, fr: &Frame) -> Res<Row> {
 
 fn run_select(s: &Select, parent: Option<&Frame>) -> Res<Vec<Row>> {
     let mut out = Vec::new();
+    // With window functions, all rows are collected before any is put out.
+    let mut frames = Vec::new();
     if s.grouped {
         let mut groups: Map<Vec<Value>, usize> = Map::default();
         let mut states: Vec<(Vec<Row>, Vec<AggState>)> = Vec::new();
@@ -410,24 +424,159 @@ fn run_select(s: &Select, parent: Option<&Frame>) -> Res<Vec<Row>> {
         })?;
         for (rows, sts) in states {
             let aggs = s.aggs.iter().zip(sts).map(|(a, st)| st.finish(a.f)).collect();
-            let fr = Frame { parent, rows, aggs };
+            let fr = Frame { aggs, ..Frame::new(parent, rows) };
             if let Some(h) = &s.having {
                 if eval(h, &fr)?.truth() != Some(true) {
                     continue;
                 }
             }
-            out.push(output(s, &fr)?);
+            if s.windows.is_empty() {
+                out.push(output(s, &fr)?);
+            } else {
+                frames.push(fr);
+            }
         }
     } else {
         scan(s, parent, &mut |fr| {
-            out.push(output(s, fr)?);
+            if s.windows.is_empty() {
+                out.push(output(s, fr)?);
+            } else {
+                frames.push(Frame::new(parent, fr.rows.clone()));
+            }
             Ok(false)
         })?;
+    }
+    for w in &s.windows {
+        let values = run_window(w, &frames)?;
+        for (fr, v) in frames.iter_mut().zip(values) {
+            fr.windows.push(v);
+        }
+    }
+    for fr in &frames {
+        out.push(output(s, fr)?);
     }
     if s.distinct {
         dedup(&mut out);
     }
     Ok(out)
+}
+
+/// The value of a window function for each row.
+fn run_window(w: &Window, frames: &[Frame]) -> Res<Vec<Value>> {
+    let eval_all = |fr| w.keys.iter().map(|e| eval(e, fr)).collect::<Res<Vec<_>>>();
+    let keys = frames.iter().map(eval_all).collect::<Res<Vec<_>>>()?;
+    let mut sorted: Vec<usize> = (0..frames.len()).collect();
+    sorted.sort_by(|a, b| compare_by(&w.order, &keys[*a], &keys[*b]));
+    let mut out = vec![Value::Null; frames.len()];
+    for part in sorted.chunk_by(|a, b| keys[*a][..w.partition] == keys[*b][..w.partition]) {
+        let args = match &w.arg {
+            Some(e) => part.iter().map(|r| eval(e, &frames[*r])).collect::<Res<Vec<_>>>()?,
+            None => Vec::new(),
+        };
+        let mut aggregate = match w.f {
+            WindowFn::Agg(f) => Some(FrameAgg::new(f, &args)),
+            _ => None,
+        };
+        let mut pos = 0;
+        let peers = part.chunk_by(|a, b| keys[*a][w.partition..] == keys[*b][w.partition..]);
+        for (group, peers) in peers.enumerate() {
+            let (first_peer, end_peer) = (pos, pos + peers.len());
+            for row in peers {
+                let bound = |offset: i64, past: i64| {
+                    let i = (pos as i64).saturating_add(offset).saturating_add(past);
+                    i.clamp(0, part.len() as i64) as usize
+                };
+                let (start, end) = match w.frame {
+                    Some((first, last)) => (bound(first, 0), bound(last, 1)),
+                    None => (0, end_peer),
+                };
+                let in_frame = args.get(start..end).unwrap_or(&[]);
+                out[*row] = match w.f {
+                    WindowFn::RowNumber => Value::Int(pos as i64 + 1),
+                    WindowFn::Rank => Value::Int(first_peer as i64 + 1),
+                    WindowFn::DenseRank => Value::Int(group as i64 + 1),
+                    WindowFn::Ntile(k) => Value::Int(ntile(pos as i64, part.len() as i64, k)),
+                    WindowFn::Shift(n) => {
+                        let other = usize::try_from((pos as i64).saturating_add(n)).ok();
+                        match (other.and_then(|i| args.get(i)), &w.default) {
+                            (Some(v), _) => v.clone(),
+                            (None, Some(d)) => eval(d, &frames[*row])?,
+                            (None, None) => Value::Null,
+                        }
+                    }
+                    WindowFn::FirstValue => in_frame.first().cloned().unwrap_or(Value::Null),
+                    WindowFn::LastValue => in_frame.last().cloned().unwrap_or(Value::Null),
+                    WindowFn::Agg(_) => {
+                        aggregate.as_mut().map_or(Value::Null, |a| a.over(start, end.max(start)))
+                    }
+                };
+                pos += 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The group, from 1, of the row at `pos` when `n` rows are cut into `k`.
+fn ntile(pos: i64, n: i64, k: i64) -> i64 {
+    let (size, larger) = (n / k, n % k);
+    let in_larger = larger * (size + 1);
+    1 + if pos < in_larger { pos / (size + 1) } else { larger + (pos - in_larger) / size }
+}
+
+/// An aggregate over frames whose start and end never move back.
+struct FrameAgg<'v> {
+    f: AggFn,
+    values: &'v [Value],
+    /// Count and sum of the values before each position.
+    totals: Vec<(i64, i64)>,
+    /// For MIN and MAX: where the values are that are better than all later ones.
+    best: VecDeque<usize>,
+    /// How many values have gone through `best`.
+    taken: usize,
+}
+
+impl<'v> FrameAgg<'v> {
+    fn new(f: AggFn, values: &'v [Value]) -> Self {
+        let mut totals = vec![(0, 0)];
+        let (mut count, mut sum) = (0, 0i64);
+        for v in values {
+            count += !v.is_null() as i64;
+            if let Value::Int(i) = v {
+                sum = sum.wrapping_add(*i);
+            }
+            totals.push((count, sum));
+        }
+        FrameAgg { f, values, totals, best: VecDeque::new(), taken: 0 }
+    }
+
+    fn over(&mut self, start: usize, end: usize) -> Value {
+        if matches!(self.f, AggFn::Min | AggFn::Max) {
+            for i in self.taken..end {
+                let v = &self.values[i];
+                if v.is_null() {
+                    continue;
+                }
+                while self.best.back().is_some_and(|b| !better(self.f, &self.values[*b], v)) {
+                    self.best.pop_back();
+                }
+                self.best.push_back(i);
+            }
+            self.taken = end;
+            while self.best.front().is_some_and(|b| *b < start) {
+                self.best.pop_front();
+            }
+        }
+        let ((c0, s0), (c1, s1)) = (self.totals[start], self.totals[end]);
+        let best = self.best.front().map(|b| self.values[*b].clone());
+        AggState { count: c1 - c0, sum: s1.wrapping_sub(s0), best, ..AggState::default() }
+            .finish(self.f)
+    }
+}
+
+/// Whether MIN or MAX prefers `a` to `b`.
+fn better(f: AggFn, a: &Value, b: &Value) -> bool {
+    if f == AggFn::Min { a < b } else { a > b }
 }
 
 #[derive(Default)]
@@ -457,12 +606,7 @@ impl AggState {
                 }
             }
             AggFn::Min | AggFn::Max => {
-                let better = match &self.best {
-                    None => true,
-                    Some(b) if agg.f == AggFn::Min => v < *b,
-                    Some(b) => v > *b,
-                };
-                if better {
+                if self.best.as_ref().is_none_or(|b| better(agg.f, &v, b)) {
                     self.best = Some(v);
                 }
             }
@@ -502,7 +646,7 @@ fn source_data(s: &Source, parent: Option<&Frame>) -> Res<Rc<SourceData>> {
 
 /// Runs FROM and WHERE. Returns whether the sink stopped it.
 fn scan(s: &Select, parent: Option<&Frame>, sink: Sink) -> Res<bool> {
-    let mut fr = Frame { parent, rows: Vec::new(), aggs: Vec::new() };
+    let mut fr = Frame::new(parent, Vec::new());
     if !passes(&s.pre_filter, &fr)? {
         return Ok(false);
     }

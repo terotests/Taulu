@@ -38,6 +38,36 @@ pub enum AggFn {
     Max,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowFn {
+    RowNumber,
+    Rank,
+    DenseRank,
+    Ntile(i64),
+    /// LAG (negative) or LEAD: the distance to the other row.
+    Shift(i64),
+    FirstValue,
+    LastValue,
+    /// COUNT(*) is COUNT of a constant here.
+    Agg(AggFn),
+}
+
+/// First and last row of a frame, relative to the current row; UNBOUNDED is
+/// the lowest or highest number.
+pub type RowsFrame = (i64, i64);
+
+/// `function OVER (...)`.
+pub struct Window {
+    pub f: WindowFn,
+    pub arg: Option<Expr>,
+    /// The third argument of LAG and LEAD.
+    pub default: Option<Expr>,
+    pub partition: Vec<Expr>,
+    /// Key and whether it is descending.
+    pub order: Vec<(Expr, bool)>,
+    pub frame: Option<RowsFrame>,
+}
+
 pub enum Expr {
     Lit(Value),
     Col(Option<String>, String),
@@ -56,6 +86,7 @@ pub enum Expr {
     CountStar,
     /// Function, DISTINCT, arguments.
     Agg(AggFn, bool, Vec<Expr>),
+    Window(Box<Window>),
 }
 
 pub enum Item {
@@ -147,24 +178,38 @@ pub enum Stmt {
 }
 
 impl Expr {
-    /// Whether an aggregate of this query level occurs in the expression
-    /// (those inside subqueries belong to the subquery).
+    /// Whether the test holds for a part of the expression at this query
+    /// level (the insides of subqueries belong to the subquery).
+    fn any(&self, test: fn(&Expr) -> bool) -> bool {
+        let sub = |e: &Expr| e.any(test);
+        let opt = |e: &Option<Box<Expr>>| e.as_ref().is_some_and(|e| e.any(test));
+        test(self)
+            || match self {
+                Expr::Lit(_)
+                | Expr::Col(..)
+                | Expr::Scalar(_)
+                | Expr::Exists(_)
+                | Expr::CountStar => false,
+                Expr::Neg(e) | Expr::Not(e) | Expr::IsNull(e, _) | Expr::InQuery(e, _, _) => sub(e),
+                Expr::Bin(_, a, b) | Expr::Like(a, b, _) => sub(a) || sub(b),
+                Expr::InList(e, list, _) => sub(e) || list.iter().any(sub),
+                Expr::Between(a, b, c, _) => sub(a) || sub(b) || sub(c),
+                Expr::Case(x, whens, other) => {
+                    opt(x) || whens.iter().any(|(c, r)| sub(c) || sub(r)) || opt(other)
+                }
+                Expr::Func(_, args) | Expr::Agg(_, _, args) => args.iter().any(sub),
+                Expr::Window(w) => {
+                    w.arg.iter().chain(&w.default).chain(&w.partition).any(sub)
+                        || w.order.iter().any(|(e, _)| sub(e))
+                }
+            }
+    }
+
     pub fn has_agg(&self) -> bool {
-        match self {
-            Expr::CountStar | Expr::Agg(..) => true,
-            Expr::Lit(_) | Expr::Col(..) | Expr::Scalar(_) | Expr::Exists(_) => false,
-            Expr::Neg(e) | Expr::Not(e) | Expr::IsNull(e, _) | Expr::InQuery(e, _, _) => {
-                e.has_agg()
-            }
-            Expr::Bin(_, a, b) | Expr::Like(a, b, _) => a.has_agg() || b.has_agg(),
-            Expr::InList(e, list, _) => e.has_agg() || list.iter().any(Expr::has_agg),
-            Expr::Between(a, b, c, _) => a.has_agg() || b.has_agg() || c.has_agg(),
-            Expr::Case(x, whens, other) => {
-                x.as_ref().is_some_and(|e| e.has_agg())
-                    || whens.iter().any(|(c, r)| c.has_agg() || r.has_agg())
-                    || other.as_ref().is_some_and(|e| e.has_agg())
-            }
-            Expr::Func(_, args) => args.iter().any(Expr::has_agg),
-        }
+        self.any(|e| matches!(e, Expr::CountStar | Expr::Agg(..)))
+    }
+
+    pub fn has_window(&self) -> bool {
+        self.any(|e| matches!(e, Expr::Window(_)))
     }
 }
