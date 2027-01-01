@@ -593,3 +593,105 @@ fn a_dropped_index_name_may_be_made_again_and_rollback_gives_the_old_one() {
     let (a, b) = both(&c);
     assert_eq!((c.index("ix"), a), (0, b));
 }
+
+// ---- system tables, roles, users, policies and definitions
+
+fn policy(name: &str, on: &str, table: int) -> Policy {
+    Policy { name: name.to_string(), on: on.to_string(), table: table, all: true, roles: vec!["r".to_string()], cond: Rc::new(crate::ast::lit(Value::Int(1))) }
+}
+
+#[test]
+fn a_system_table_is_read_but_is_not_ones_own() {
+    let mut c = with_table();
+    c.create_system_table("sys", vec![column("n", Ty::Int, false, false)]);
+    assert_eq!((c.table("sys"), c.own_table("sys"), c.own_table("t"), c.exists("sys")), (1, -1, 0, true));
+}
+
+#[test]
+fn roles_and_users_have_names_apart_from_tables_and_each_other() {
+    let mut c = with_table();
+    c.create_role("t");
+    c.create_user("t", vec!["t".to_string()]);
+    assert_eq!((c.table("t"), c.role("t"), c.user("t"), c.role("u"), c.user("u")), (0, 0, 0, -1, -1));
+}
+
+#[test]
+fn a_policy_is_known_by_its_table_and_name() {
+    let mut c = with_table();
+    c.create_policy(policy("p", "t", 0));
+    assert_eq!((c.policy("t", "p"), c.policy("u", "p"), c.is_policy(0)), (0, -1, true));
+}
+
+#[test]
+fn a_dropped_policy_is_gone_and_its_name_is_free() {
+    let mut c = with_table();
+    c.create_policy(policy("p", "t", 0));
+    c.drop_policy("t", "p");
+    let gone = c.policy("t", "p");
+    c.create_policy(policy("p", "t", 0));
+    assert_eq!((gone, c.is_policy(0), c.is_policy(1)), (-1, false, true));
+}
+
+#[test]
+fn dropping_a_table_drops_its_policies_and_rollback_brings_them_back() {
+    let mut c = with_table();
+    c.create_policy(policy("p", "t", 0));
+    c.end_statement(true);
+    c.begin();
+    c.drop_name("t");
+    let gone = c.policy("t", "p");
+    c.rollback();
+    assert_eq!((gone, c.policy("t", "p"), c.table("t")), (-1, 0, 0));
+}
+
+#[test]
+fn rollback_undoes_roles_users_and_policies() {
+    let mut c = with_table();
+    c.begin();
+    c.create_role("r");
+    c.create_user("u", vec![]);
+    c.create_policy(policy("p", "t", 0));
+    c.rollback();
+    assert_eq!((c.role("r"), c.user("u"), c.policy("t", "p")), (-1, -1, -1));
+}
+
+#[test]
+fn every_change_of_names_counts_in_schema() {
+    let mut c = with_table();
+    let a = c.schema;
+    c.begin();
+    c.create_role("r");
+    let b = c.schema;
+    c.rollback();
+    assert!(a < b && b < c.schema);
+}
+
+#[test]
+fn definitions_are_what_exists_in_the_order_of_creation_with_one_user() {
+    let mut c = Catalog::new();
+    c.create_role("r");
+    c.define("ROLE r");
+    c.create_table("t", vec![column("a", Ty::Int, false, false)]);
+    c.define("TABLE t");
+    c.create_user("u", vec![]);
+    c.define("USER u");
+    c.create_user("w", vec![]);
+    c.define("USER w");
+    c.create_table("x", vec![]);
+    c.define("TABLE x");
+    c.create_policy(policy("p", "t", 0));
+    c.define("POLICY p");
+    c.drop_name("x");
+    assert_eq!((c.definitions("u").join(","), c.table_names().join(",")), ("ROLE r,TABLE t,USER u,POLICY p".to_string(), "t".to_string()));
+}
+
+#[test]
+fn a_table_made_again_has_only_its_new_definition() {
+    let mut c = Catalog::new();
+    c.create_table("t", vec![]);
+    c.define("old");
+    c.drop_name("t");
+    c.create_table("t", vec![]);
+    c.define("new");
+    assert_eq!(c.definitions("u").join(","), "new");
+}

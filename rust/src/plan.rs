@@ -23,6 +23,8 @@ pub struct ColumnRef {
 
 pub enum Expr {
     Const(Value),
+    /// The name of the user the catalog is used as.
+    CurrentUser,
     Column(ColumnRef),
     Neg(Box<Expr>),
     Not(Box<Expr>),
@@ -107,8 +109,14 @@ pub struct Window {
     pub frame: Option<(Bound, Bound)>,
 }
 
+/// The conditions of the policies that limit a user on a table: a row passes when
+/// one of them is true for it. None when nothing limits the user.
+pub type Guard = Option<Vec<Rc<Expr>>>;
+
 pub struct Source {
     pub kind: SourceKind,
+    /// On the rows of a table: those that the user may read.
+    pub guard: Guard,
     pub width: usize,
 }
 
@@ -213,11 +221,15 @@ pub struct Insert {
     pub source: InsertSource,
     /// For each column of the table its place in the source, or its default.
     pub columns: Vec<Result<usize, Value>>,
+    /// What the new rows must pass.
+    pub guard: Guard,
 }
 
 pub struct Update {
     pub set: Vec<(usize, Expr)>,
     pub joins: Joins,
+    /// On the rows it may change, and what it makes of them.
+    pub guard: Guard,
 }
 
 /// What an expression uses.
@@ -250,7 +262,7 @@ impl Uses {
 
     fn add(&mut self, expr: &Expr) {
         match expr {
-            Expr::Const(_) => {}
+            Expr::Const(_) | Expr::CurrentUser => {}
             Expr::Column(c) => self.column(c),
             Expr::Neg(a) | Expr::Not(a) | Expr::IsNull(a, _) => self.add(a),
             Expr::And(a, b) | Expr::Or(a, b) | Expr::Binary(_, a, b) | Expr::Like(a, b, _) => {

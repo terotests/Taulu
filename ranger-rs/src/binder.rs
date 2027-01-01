@@ -5,6 +5,7 @@ use std::rc::Rc;
 use crate::ast::*;
 use crate::catalog::{Catalog, Column, View};
 use crate::plan::*;
+use crate::value;
 use crate::value::{Op, Ty, Value};
 
 /// Above every level of a query.
@@ -51,7 +52,8 @@ struct BoundSelect {
 
 /// `queries`, `sources` and `works` count the places a run needs. Scopes from
 /// `base` and WITH names from `cte_base` are visible. `low` is the lowest level
-/// whose columns the query being checked has used.
+/// whose columns the query being checked has used. `access` has the user whose
+/// statement this is and what the policies let through.
 pub struct Binder {
     pub queries: int,
     pub sources: int,
@@ -61,6 +63,7 @@ pub struct Binder {
     ctes: Vec<CteDef>,
     cte_base: usize,
     low: int,
+    access: Rc<Access>,
 }
 
 fn exprs(list: Vec<Typed>) -> Vec<PExpr> {
@@ -136,8 +139,14 @@ fn is_recursive(c: &Cte) -> bool {
 }
 
 impl Binder {
+    /// A binder for the statements of the owner, whom no policy limits.
     pub fn new() -> Binder {
-        Binder { queries: 0, sources: 0, works: 0, scopes: vec![], base: 0, ctes: vec![], cte_base: 0, low: NO_LEVEL }
+        Binder::of(Rc::new(Access { user: "admin".to_string(), guards: vec![] }))
+    }
+
+    /// A binder for the statements of a user.
+    pub fn of(access: Rc<Access>) -> Binder {
+        Binder { queries: 0, sources: 0, works: 0, scopes: vec![], base: 0, ctes: vec![], cte_base: 0, low: NO_LEVEL, access: access }
     }
 
     /// The level of the query being checked; the outermost one has 0.
@@ -304,7 +313,10 @@ impl Binder {
             for c in cat.tables[t as usize].cols.iter() {
                 cols.push(OutCol { name: c.name.clone(), ty: c.ty });
             }
-            return Ok(self.new_source(SourceKind::Table, t, None));
+            let mut src = self.new_source(SourceKind::Table, t, None);
+            // judged before every other condition: no other one sees a hidden row
+            src.filter = guard_conditions(&self.access, t, false);
+            return Ok(src);
         }
         let v = cat.view(name);
         if v < 0 {
@@ -508,6 +520,7 @@ impl Binder {
                 Ok(typed(PExpr::Const(Constant { v: l.v.clone() }), ty))
             }
             Expr::Column(c) => self.column(c),
+            Expr::User => Ok(typed(PExpr::Const(Constant { v: value::text(&self.access.user) }), Ty::Text)),
             Expr::Call(c) => {
                 let args = self.expr_list(cat, &c.args)?;
                 let ty = call_type(c.op, &args)?;
@@ -638,7 +651,7 @@ impl Binder {
     }
 
     pub fn insert(&mut self, cat: &Catalog, s: &Insert) -> Result<PInsert, string> {
-        let table = cat.table(&s.table);
+        let table = cat.own_table(&s.table);
         if table < 0 {
             return Err(fail("table"));
         }
@@ -680,7 +693,7 @@ impl Binder {
             rows.push(PValues { items: exprs(items) });
         }
         self.scopes.pop();
-        Ok(PInsert { table: table, map: map, rows: rows, query: query })
+        Ok(PInsert { table: table, map: map, rows: rows, query: query, check: guard_conditions(&self.access, table, true) })
     }
 
     /// A CREATE INDEX: the name is free, the table is a table, and the columns
@@ -689,7 +702,7 @@ impl Binder {
         if cat.exists(&c.name) {
             return Err(fail("table"));
         }
-        let table = cat.table(&c.table);
+        let table = cat.own_table(&c.table);
         if table < 0 {
             return Err(fail("table"));
         }
@@ -713,9 +726,61 @@ impl Binder {
         Ok(index)
     }
 
+    // ---- policies
+
+    /// The condition of a policy over a row of its table.
+    pub fn policy(&mut self, cat: &Catalog, table: &str, cond: &Expr) -> Result<PExpr, string> {
+        let t = cat.own_table(table);
+        if t < 0 {
+            return Err(fail("table"));
+        }
+        if has_query(cond) {
+            return Err(fail("syntax"));
+        }
+        let mut cols: Vec<OutCol> = Vec::new();
+        for c in cat.tables[t as usize].cols.iter() {
+            cols.push(OutCol { name: c.name.clone(), ty: c.ty });
+        }
+        self.push_scope();
+        let top = self.scopes.len() - 1;
+        self.scopes[top].sources.push(Named { name: table.to_string(), cols: cols, at: 0 });
+        let bound = self.expr(cat, cond)?;
+        unify(bound.ty, Ty::Int)?;
+        self.scopes.pop();
+        Ok(bound.e)
+    }
+
+    /// The access of this binder's user, given the policies that are for the
+    /// user's roles.
+    pub fn access(&mut self, cat: &Catalog, mine: &Vec<int>) -> Access {
+        let mut guards: Vec<Guard> = Vec::new();
+        for _ in 0..cat.tables.len() {
+            guards.push(Guard { secured: false, read: vec![], change: vec![] });
+        }
+        for i in 0..cat.policies.len() {
+            if cat.is_policy(i as int) {
+                guards[cat.policies[i].table as usize].secured = true;
+            }
+        }
+        for i in mine.iter() {
+            let p = &cat.policies[*i as usize];
+            // checked when it was made; otherwise it lets nothing through
+            let e = match self.policy(cat, &p.on, &p.cond) {
+                Ok(bound) => bound,
+                Err(_) => PExpr::Const(Constant { v: Value::Int(0) }),
+            };
+            let t = p.table as usize;
+            if p.all {
+                guards[t].change.push(moved(&e, 0));
+            }
+            guards[t].read.push(e);
+        }
+        Access { user: self.access.user.clone(), guards: guards }
+    }
+
     /// An UPDATE, or a DELETE when there are no `sets`.
     pub fn change(&mut self, cat: &Catalog, name: &str, cond: &Option<Expr>, sets: &Vec<Assign>) -> Result<PChange, string> {
-        let table = cat.table(name);
+        let table = cat.own_table(name);
         if table < 0 {
             return Err(fail("table"));
         }
@@ -723,6 +788,8 @@ impl Binder {
         let mut named: Vec<Named> = Vec::new();
         let source = Source { table: name.to_string(), query: None, name: name.to_string(), left: false, on: None };
         self.source(cat, &source, &mut sel, &mut named)?;
+        // only rows that the user may change, which are also rows to be read
+        sel.sources[0].filter = guard_conditions(&self.access, table, true);
         self.push_scope();
         let top = self.scopes.len() - 1;
         self.scopes[top].sources = named;
@@ -747,7 +814,7 @@ impl Binder {
             out.push(PAssign { col: col, e: t.e });
         }
         self.scopes.pop();
-        Ok(PChange { table: table, select: sel, sets: out })
+        Ok(PChange { table: table, select: sel, sets: out, check: guard_conditions(&self.access, table, true) })
     }
 }
 

@@ -217,3 +217,45 @@ test "exec: DELETE and UPDATE find their rows through an index over two columns"
     let (fast, n) = changed("s = 's2' AND g = 5", ["2,1"])?
     assert plain == fast && n == fast.len()
 }
+
+/// The result of a query for the user `bob`, who reads the rows of `t` with `a = 1` only.
+priv fn guarded_rows(sql: str, indexes: Vec<str>) -> (str, u64) fails { SqlError } {
+    let db = Catalog.new()
+    make_table(mut db, "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT)", "1|1|5;2|2|5;3|1|6;4|NULL|6")?
+    make_table(mut db, "CREATE TABLE u (id INT, b INT)", "1|5;2|6;3|7;4|2")?
+    for s in indexes { load_definition(s, mut db) }
+    db.create_role("r")?
+    db.create_user("bob", ["r"])?
+    db.create_policy(0, "p", false, ["r"], parse_condition("a = 1")?)
+    db.user = "bob"
+    let b = Binder.new()
+    let plan = bind_query(mut b, db, parse_query(sql)?)?
+    let run = Run.new(b.common)
+    run_temps(b.common.temps, mut db, mut run)
+    let rows = run_query(plan, db, mut run, std.u64.MAX)?
+    (show_rows(rows), run.reads)
+}
+
+test "exec: a scan gives the rows the user reads" { assert guarded_rows("SELECT id FROM t ORDER BY 1", [])?.0 == "1;3" }
+test "exec: a key does not find a hidden row" { assert guarded_rows("SELECT id FROM t WHERE id = 2 OR 0", [])?.0 == "" && guarded_rows("SELECT id FROM t WHERE id = 2", [])?.0 == "" }
+test "exec: an index finds only the rows the user reads, and reads no others" {
+    let got = guarded_rows("SELECT id FROM t WHERE b = 5", ["CREATE INDEX i ON t (b)"])?
+    assert got.0 == "1" && got.1 == 2
+}
+test "exec: a hash join leaves out hidden rows" { assert guarded_rows("SELECT u.id, t.id FROM u JOIN t ON t.b = u.b ORDER BY 1, 2", [])?.0 == "1|1;2|3" }
+test "exec: a hidden row does not match in a LEFT JOIN" { assert guarded_rows("SELECT u.id, t.id FROM u LEFT JOIN t ON t.id = u.b ORDER BY 1, 2", [])?.0 == "1|NULL;2|NULL;3|NULL;4|NULL" }
+test "exec: a cross join leaves out hidden rows" { assert guarded_rows("SELECT COUNT(*) FROM u, t", [])?.0 == "8" }
+test "exec: a correlated subquery leaves out hidden rows" { assert guarded_rows("SELECT id, (SELECT COUNT(*) FROM t WHERE t.b = u.b) FROM u ORDER BY 1", [])?.0 == "1|1;2|1;3|0;4|0" }
+test "exec: UPDATE and DELETE find only the rows the user changes" {
+    let db = Catalog.new()
+    make_table(mut db, "CREATE TABLE t (id INT, a INT)", "1|1;2|2;3|3")?
+    db.create_role("r")?
+    db.create_user("bob", ["r"])?
+    db.create_policy(0, "p", false, ["r"], parse_condition("a = 1")?)
+    db.create_policy(0, "q", true, ["r"], parse_condition("a = 2")?)
+    db.user = "bob"
+    let b = Binder.new()
+    let plan = bind_change(mut b, db, "t", [], [])?
+    let run = Run.new(b.common)
+    assert matching_rows(plan.step, db, mut run)? == [0]
+}

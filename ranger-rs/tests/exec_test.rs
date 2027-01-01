@@ -659,3 +659,60 @@ fn an_index_gives_no_rows_that_were_deleted_or_changed() {
     let (a, read) = counted(&c, "SELECT id FROM a WHERE g = 3;");
     assert_eq!((a, read), ("23 33 43 53 63 73 83 93".to_string(), 8));
 }
+
+// ---- a guard of a table
+
+/// Runs a query as a user who sees only the rows of `p` (number 0) with g = 1.
+fn guarded(src: &str) -> string {
+    let cat = catalog();
+    let conds = match Parser::new("CREATE POLICY a ON p TO r USING (g = 1);").statement() {
+        Ok(Statement::CreatePolicy(p)) => Binder::new().policy(&cat, "p", &p.cond),
+        _ => Err("syntax".to_string()),
+    };
+    let read = match conds {
+        Ok(e) => vec![e],
+        Err(_) => vec![],
+    };
+    let access = crate::plan::Access { user: "ann".to_string(), guards: vec![crate::plan::Guard { secured: true, read: read, change: vec![] }] };
+    let mut b = Binder::of(std::rc::Rc::new(access));
+    let plan = match Parser::new(src).statement() {
+        Ok(Statement::Select(q)) => b.query(&cat, &q),
+        _ => Err("syntax".to_string()),
+    };
+    match plan {
+        Ok(q) => {
+            let mut ctx = Ctx::new(b.queries, b.sources, b.works);
+            let rows = run(&mut ctx, &cat, &q, -1);
+            if ctx.failed() {
+                return ctx.error;
+            }
+            let mut out: Vec<string> = Vec::new();
+            for r in rows.list.iter() {
+                out.push(line(r));
+            }
+            out.sort();
+            out.join(" ")
+        }
+        Err(e) => e,
+    }
+}
+
+#[test]
+fn a_hidden_row_is_not_found_by_scan_key_or_hash() {
+    assert_eq!((guarded("SELECT id FROM p;"), guarded("SELECT id FROM p WHERE id = 3;"), guarded("SELECT q.v FROM q JOIN p ON p.s = 'a' AND p.id = q.k;")), ("1 2".to_string(), "".to_string(), "10 11".to_string()));
+}
+
+#[test]
+fn a_left_join_gives_nulls_for_a_hidden_row() {
+    assert_eq!(guarded("SELECT q.k, p.id FROM q LEFT JOIN p ON p.id = q.k;"), "1|1 1|1 3|NULL NULL|NULL");
+}
+
+#[test]
+fn a_subquery_does_not_see_a_hidden_row() {
+    assert_eq!(guarded("SELECT (SELECT COUNT(*) FROM p), 3 IN (SELECT id FROM p);"), "2|0");
+}
+
+#[test]
+fn no_condition_of_the_query_is_judged_for_a_hidden_row() {
+    assert_eq!(guarded("SELECT id FROM p WHERE CASE WHEN id > 2 THEN (SELECT k FROM q) ELSE 1 END;"), "1 2");
+}

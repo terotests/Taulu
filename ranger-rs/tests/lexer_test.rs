@@ -116,3 +116,8 @@ fn a_token_knows_its_byte_offsets() {
     let t = tokenize("  'ä' x");
     assert_eq!((t[0].at, t[0].end, t[1].at, t[1].end), (2, 6, 7, 8));
 }
+
+#[test]
+fn the_words_of_users_policies_and_sync_are_keywords() {
+    assert_eq!(show("ROLE User policy FOR to USING sync CURRENT_USER"), "Keyword:role Keyword:user Keyword:policy Keyword:for Keyword:to Keyword:using Keyword:sync Keyword:current_user");
+}

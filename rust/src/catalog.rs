@@ -1,10 +1,12 @@
 //! Tables with their rows, constraints, key indexes and the indexes of CREATE
-//! INDEX; views; and the record of changes that ROLLBACK undoes.
+//! INDEX; views; roles, users and policies; how each was defined; and the record of
+//! changes that ROLLBACK undoes.
 
 use crate::ast::{Query, Type};
+use crate::plan::Expr;
 use crate::value::{Error, FastBuild, Row, Value};
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -15,6 +17,18 @@ pub struct Column {
     pub unique: bool,
     pub default: Value,
 }
+
+/// The user that always exists and owns everything.
+pub const ADMIN: &str = "admin";
+
+/// The tables that the engine fills: what a local copy has not pushed yet, and what
+/// the server did not take.
+pub const PENDING: &str = "taulu_pending";
+pub const REJECTED: &str = "taulu_rejected";
+
+/// From this many records on that must search a table for a row, an index of the
+/// whole rows is made.
+const MANY_SEARCHES: usize = 3;
 
 type KeyIndex = HashMap<Value, u32, FastBuild>;
 
@@ -82,6 +96,15 @@ impl Index {
     }
 }
 
+/// A policy of a table: the rows for which `cond` is true are for the roles to read,
+/// and with `all` (FOR ALL) also to change.
+pub struct Policy {
+    pub name: String,
+    pub all: bool,
+    pub roles: Vec<String>,
+    pub cond: Rc<Expr>,
+}
+
 pub struct Table {
     pub columns: Rc<[Column]>,
     /// A row keeps its place; a deleted one leaves None.
@@ -90,6 +113,11 @@ pub struct Table {
     /// For each UNIQUE column the place of each key that is not NULL.
     keys: Vec<Option<KeyIndex>>,
     indexes: Vec<Index>,
+    policies: Vec<Policy>,
+    /// The places of equal rows, made when rows are searched for by their values.
+    equal: Option<HashMap<Row, Vec<u32>, FastBuild>>,
+    /// How often a record searched the whole table for rows.
+    searches: usize,
     /// Set while many rows change at once: the indexes are made again after.
     bulk: bool,
     /// How many rows have been read, for the tests of what an index saves.
@@ -105,6 +133,9 @@ impl Table {
             live: 0,
             keys,
             indexes: Vec::new(),
+            policies: Vec::new(),
+            equal: None,
+            searches: 0,
             bulk: false,
             read: Cell::new(0),
         }
@@ -138,6 +169,37 @@ impl Table {
         &self.indexes
     }
 
+    pub fn policies(&self) -> &[Policy] {
+        &self.policies
+    }
+
+    /// Whether the row has as many values as the table has columns, of their types.
+    pub fn fits(&self, row: &Row) -> bool {
+        let of_type = |(c, v): (&Column, &Value)| match v {
+            Value::Null => true,
+            Value::Int(_) => c.ty == Type::Int,
+            Value::Text(_) => c.ty == Type::Text,
+        };
+        row.len() == self.columns.len() && self.columns.iter().zip(row.iter()).all(of_type)
+    }
+
+    /// The place of a row equal to `row`, found by a key of it if it has one. The
+    /// first search without a key costs a pass over the table, the next ones nothing.
+    fn place_of(&mut self, row: &Row) -> Option<u32> {
+        let key = self.keys.iter().zip(row.iter()).position(|(k, v)| k.is_some() && !v.is_null());
+        if let Some(column) = key {
+            return self.lookup(column, &row[column]).filter(|(_, r)| *r == row).map(|(p, _)| p);
+        }
+        if self.equal.is_none() {
+            let mut equal: HashMap<Row, Vec<u32>, FastBuild> = HashMap::default();
+            for (place, row) in self.rows() {
+                equal.entry(row.clone()).or_default().push(place);
+            }
+            self.equal = Some(equal);
+        }
+        self.equal.as_ref()?.get(row)?.last().copied()
+    }
+
     /// The rows whose key in the index is `key`; none when it has a NULL.
     pub fn find(&self, index: usize, key: &[Value]) -> Vec<(u32, &Row)> {
         let Some(index) = self.indexes.get(index) else { return Vec::new() };
@@ -156,6 +218,9 @@ impl Table {
                 index.insert(key.clone(), place);
             }
         }
+        if let Some(equal) = &mut self.equal {
+            equal.entry(row.clone()).or_default().push(place);
+        }
         if !self.bulk {
             self.indexes.iter_mut().for_each(|i| i.add(place, row));
         }
@@ -168,6 +233,11 @@ impl Table {
                 if index.get(key) == Some(&place) {
                     index.remove(key);
                 }
+            }
+        }
+        if let Some(places) = self.equal.as_mut().and_then(|e| e.get_mut(row)) {
+            if let Some(at) = places.iter().rposition(|p| *p == place) {
+                places.remove(at);
             }
         }
         if !self.bulk {
@@ -300,6 +370,7 @@ impl Table {
         }
         let rows: Vec<Row> = self.rows.drain(..).flatten().collect();
         self.keys.iter_mut().flatten().for_each(|i| i.clear());
+        self.equal.iter_mut().for_each(|e| e.clear());
         self.bulk = !self.indexes.is_empty();
         for (place, row) in rows.iter().enumerate() {
             self.index_row(place as u32, row);
@@ -319,6 +390,20 @@ pub enum Relation {
     View(Rc<View>),
 }
 
+/// What a CREATE statement made.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Object {
+    Relation(String),
+    /// The table and the name.
+    Index(String, String),
+    Policy(String, String),
+    Role(String),
+    User(String),
+}
+
+/// An object that exists, and the statement that made it.
+pub type Definition = (Object, Rc<str>);
+
 /// A change, with what it takes to undo it.
 enum Change {
     Created(String),
@@ -331,18 +416,171 @@ enum Change {
     CreatedIndex(String),
     /// The index was dropped from the table, at this place among its indexes.
     DroppedIndex(String, usize, Index),
+    /// The policy of the name was made on the table.
+    CreatedPolicy(String, String),
+    DroppedPolicy(String, usize, Policy),
+    /// The definition with the number was added.
+    Defined(u64),
+    Undefined(Vec<(u64, Definition)>),
 }
 
-#[derive(Default)]
 pub struct Catalog {
     relations: HashMap<String, Relation>,
+    roles: HashSet<String>,
+    /// The roles of each user that was created.
+    users: HashMap<String, Vec<String>>,
+    /// The user everything is done as, a text.
+    user: Value,
+    /// How the objects that exist were made, in that order.
+    definitions: BTreeMap<u64, Definition>,
+    /// The CREATE statement that runs, as written, and the number of the next.
+    statement: Rc<str>,
+    next: u64,
     /// The table of each index.
     index_tables: HashMap<String, String>,
     /// The changes since BEGIN; None outside a transaction.
     changes: Option<Vec<Change>>,
 }
 
+/// Whether the engine fills the table of the name.
+fn is_system(name: &str) -> bool {
+    name == PENDING || name == REJECTED
+}
+
+fn system_table(columns: &[(&str, Type)]) -> Relation {
+    let column = |(name, ty): &(&str, Type)| Column {
+        name: name.to_string(),
+        ty: *ty,
+        not_null: false,
+        unique: false,
+        default: Value::Null,
+    };
+    Relation::Table(Table::new(columns.iter().map(column).collect()))
+}
+
+/// An empty database, used as `admin`.
+impl Default for Catalog {
+    fn default() -> Catalog {
+        let pending = system_table(&[("n", Type::Int), ("sql", Type::Text)]);
+        let rejected = system_table(&[("n", Type::Int), ("reason", Type::Text), ("sql", Type::Text)]);
+        Catalog {
+            relations: [(PENDING.to_string(), pending), (REJECTED.to_string(), rejected)].into(),
+            roles: HashSet::new(),
+            users: HashMap::new(),
+            user: Value::text(ADMIN),
+            definitions: BTreeMap::new(),
+            statement: Rc::from(""),
+            next: 0,
+            index_tables: HashMap::new(),
+            changes: None,
+        }
+    }
+}
+
 impl Catalog {
+    // Users, roles and policies
+
+    pub fn user(&self) -> &Value {
+        &self.user
+    }
+
+    /// From now on everything is done as the user.
+    pub fn set_user(&mut self, name: &str) {
+        self.user = Value::text(name);
+    }
+
+    pub fn has_role(&self, name: &str) -> bool {
+        self.roles.contains(name)
+    }
+
+    /// The roles of the current user; none for one that was not created.
+    pub fn user_roles(&self) -> &[String] {
+        match &self.user {
+            Value::Text(name) => self.users.get(&**name).map_or(&[], |r| r.as_slice()),
+            _ => &[],
+        }
+    }
+
+    pub fn create_role(&mut self, name: &str) -> Result<(), Error> {
+        if name == ADMIN || !self.roles.insert(name.to_string()) {
+            return Err(Error::Table);
+        }
+        self.define(Object::Role(name.to_string()));
+        Ok(())
+    }
+
+    pub fn create_user(&mut self, name: &str, roles: Vec<String>) -> Result<(), Error> {
+        if name == ADMIN || self.users.contains_key(name) || !roles.iter().all(|r| self.has_role(r)) {
+            return Err(Error::Table);
+        }
+        self.users.insert(name.to_string(), roles);
+        self.define(Object::User(name.to_string()));
+        Ok(())
+    }
+
+    pub fn create_policy(&mut self, table: &str, policy: Policy) -> Result<(), Error> {
+        let name = policy.name.clone();
+        let t = self.writable_mut(table)?;
+        if t.policies.iter().any(|p| p.name == name) {
+            return Err(Error::Table);
+        }
+        t.policies.push(policy);
+        self.record(|| Change::CreatedPolicy(table.to_string(), name.clone()));
+        self.define(Object::Policy(table.to_string(), name));
+        Ok(())
+    }
+
+    pub fn drop_policy(&mut self, table: &str, name: &str) -> Result<(), Error> {
+        let t = self.writable_mut(table)?;
+        let place = t.policies.iter().position(|p| p.name == name).ok_or(Error::Table)?;
+        let policy = t.policies.remove(place);
+        self.record(|| Change::DroppedPolicy(table.to_string(), place, policy));
+        self.undefine(|o| *o == Object::Policy(table.to_string(), name.to_string()));
+        Ok(())
+    }
+
+    // Definitions
+
+    /// The CREATE statement that runs next, as written.
+    pub fn set_statement(&mut self, text: &str) {
+        self.statement = Rc::from(text);
+    }
+
+    /// The objects that exist, in the order they were made.
+    pub fn definitions(&self) -> impl Iterator<Item = &Definition> {
+        self.definitions.values()
+    }
+
+    fn define(&mut self, object: Object) {
+        let number = self.next;
+        self.next += 1;
+        self.definitions.insert(number, (object, self.statement.clone()));
+        self.record(|| Change::Defined(number));
+    }
+
+    fn undefine(&mut self, gone: impl Fn(&Object) -> bool) {
+        let found = self.definitions.iter().filter(|(_, (object, _))| gone(object));
+        let numbers: Vec<u64> = found.map(|(number, _)| *number).collect();
+        let removed = numbers.into_iter().filter_map(|n| Some((n, self.definitions.remove(&n)?)));
+        let removed = removed.collect();
+        self.record(|| Change::Undefined(removed));
+    }
+
+    // Tables
+
+    /// Empties the database.
+    pub fn clear(&mut self) {
+        *self = Catalog::default();
+    }
+
+    /// Adds a row to a table that the engine fills; ROLLBACK does not undo it.
+    pub fn fill(&mut self, name: &str, values: Vec<Value>) {
+        if let Ok(table) = self.table_mut(name) {
+            table.rows.push(Some(values.into()));
+            table.live += 1;
+        }
+    }
+
     pub fn relation(&self, name: &str) -> Option<&Relation> {
         self.relations.get(name)
     }
@@ -352,6 +590,20 @@ impl Catalog {
             Some(Relation::Table(t)) => Ok(t),
             _ => Err(Error::Table),
         }
+    }
+
+    /// A table that statements may change.
+    pub fn writable(&self, name: &str) -> Result<&Table, Error> {
+        if is_system(name) { Err(Error::Table) } else { self.table(name) }
+    }
+
+    fn writable_mut(&mut self, name: &str) -> Result<&mut Table, Error> {
+        if is_system(name) { Err(Error::Table) } else { self.table_mut(name) }
+    }
+
+    /// The place of a row of the table with these values.
+    pub fn place_of(&mut self, name: &str, row: &Row) -> Result<Option<u32>, Error> {
+        Ok(self.writable_mut(name)?.place_of(row))
     }
 
     fn table_mut(&mut self, name: &str) -> Result<&mut Table, Error> {
@@ -386,6 +638,7 @@ impl Catalog {
         }
         self.relations.insert(name.to_string(), relation);
         self.record(|| Change::Created(name.to_string()));
+        self.define(Object::Relation(name.to_string()));
         Ok(())
     }
 
@@ -400,11 +653,15 @@ impl Catalog {
     fn drop_relation(&mut self, name: &str) {
         if let Some(relation) = self.relations.remove(name) {
             self.record(|| Change::Dropped(name.to_string(), relation));
+            self.undefine(|object| match object {
+                Object::Relation(table) | Object::Index(table, _) | Object::Policy(table, _) => table == name,
+                Object::Role(_) | Object::User(_) => false,
+            });
         }
     }
 
     pub fn drop_table(&mut self, name: &str) -> Result<(), Error> {
-        self.table(name)?;
+        self.writable(name)?;
         self.index_tables.retain(|_, table| table != name);
         self.drop_relation(name);
         Ok(())
@@ -423,7 +680,7 @@ impl Catalog {
         if self.is_taken(name) {
             return Err(Error::Table);
         }
-        let t = self.table_mut(table)?;
+        let t = self.writable_mut(table)?;
         if columns.is_empty() || columns.iter().any(|&c| c >= t.columns.len()) {
             return Err(Error::Column);
         }
@@ -435,6 +692,7 @@ impl Catalog {
         t.indexes.push(index);
         self.index_tables.insert(name.to_string(), table.to_string());
         self.record(|| Change::CreatedIndex(name.to_string()));
+        self.define(Object::Index(table.to_string(), name.to_string()));
         Ok(())
     }
 
@@ -445,6 +703,7 @@ impl Catalog {
         let place = t.indexes.iter().position(|i| i.name == name).ok_or(Error::Table)?;
         let index = t.indexes.remove(place);
         self.index_tables.remove(name);
+        self.undefine(|object| *object == Object::Index(table.clone(), name.to_string()));
         self.record(|| Change::DroppedIndex(table, place, index));
         Ok(())
     }
@@ -509,7 +768,7 @@ impl Catalog {
     /// key costs nothing; the others take one pass over the table together.
     pub fn apply(&mut self, name: &str, removed: Vec<Row>, added: Vec<Row>) {
         let Ok(table) = self.table_mut(name) else { return };
-        table.begin_bulk(removed.len());
+        table.begin_bulk(removed.len() + added.len());
         let mut rest: HashMap<Row, usize, FastBuild> = HashMap::default();
         let key = table.keys.iter().position(Option::is_some);
         for row in removed {
@@ -521,7 +780,15 @@ impl Catalog {
                 _ => *rest.entry(row).or_insert(0) += 1,
             }
         }
-        if !rest.is_empty() {
+        table.searches += !rest.is_empty() as usize;
+        if table.searches >= MANY_SEARCHES {
+            for (row, count) in rest {
+                for _ in 0..count {
+                    let Some(place) = table.place_of(&row) else { break };
+                    table.take(place);
+                }
+            }
+        } else if !rest.is_empty() {
             for place in 0..table.rows.len() {
                 let Some(row) = &table.rows[place] else { continue };
                 if let Some(count) = rest.get_mut(row).filter(|n| **n > 0) {
@@ -538,6 +805,16 @@ impl Catalog {
         table.end_bulk();
         if self.changes.is_none() {
             self.table_mut(name).map(Table::compact).ok();
+        }
+    }
+
+    /// After the records of other processes: lets go of what made searching fast.
+    pub fn end_apply(&mut self) {
+        for relation in self.relations.values_mut() {
+            if let Relation::Table(table) = relation {
+                table.equal = None;
+                table.searches = 0;
+            }
         }
     }
 
@@ -597,6 +874,22 @@ impl Catalog {
                 t.indexes.insert(place.min(t.indexes.len()), index);
                 self.index_tables.insert(name, table);
             }
+            Change::CreatedPolicy(table, name) => {
+                self.table_mut(&table)?.policies.retain(|p| p.name != name);
+            }
+            Change::DroppedPolicy(table, place, policy) => {
+                let policies = &mut self.table_mut(&table)?.policies;
+                policies.insert(place.min(policies.len()), policy);
+            }
+            Change::Defined(number) => {
+                // A role or a user is nothing else than its definition.
+                match self.definitions.remove(&number) {
+                    Some((Object::Role(name), _)) => drop(self.roles.remove(&name)),
+                    Some((Object::User(name), _)) => drop(self.users.remove(&name)),
+                    _ => {}
+                }
+            }
+            Change::Undefined(definitions) => self.definitions.extend(definitions),
             Change::Inserted(name, from) => {
                 let table = self.table_mut(&name)?;
                 table.begin_bulk(table.rows.len() - from);

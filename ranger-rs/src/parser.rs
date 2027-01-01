@@ -3,15 +3,16 @@ use ranger::prelude::*;
 use std::rc::Rc;
 
 use crate::ast::*;
-use crate::lexer::{tokenize, Tok, Token};
+use crate::lexer::{tokenize, utf8, Tok, Token};
 use crate::value::{text, Op, Ty, Value};
 
 /// The level of an operand of `||`.
 const UNARY_LEVEL: int = 8;
 
-/// `start` is the first token of the last statement read.
+/// `src` has the bytes of the script; `start` is the first token of the last
+/// statement read.
 pub struct Parser {
-    src: string,
+    src: Vec<u8>,
     toks: Vec<Token>,
     pos: usize,
     start: usize,
@@ -31,7 +32,7 @@ fn need(ok: bool) -> Result<bool, string> {
 
 impl Parser {
     pub fn new(src: &str) -> Parser {
-        Parser { src: src.to_string(), toks: tokenize(src), pos: 0, start: 0 }
+        Parser { src: src.as_bytes().to_vec(), toks: tokenize(src), pos: 0, start: 0 }
     }
 
     // ---- tokens
@@ -112,7 +113,14 @@ impl Parser {
     pub fn text(&self) -> string {
         let from = self.toks[self.start].at as usize;
         let to = self.toks[self.pos - 2].end as usize;
-        self.src[from..to].to_string()
+        utf8(&self.src, from, to)
+    }
+
+    /// The last statement read, everything from its first word up to its `;`.
+    pub fn written(&self) -> string {
+        let from = self.toks[self.start].at as usize;
+        let to = self.toks[self.pos - 1].at as usize;
+        utf8(&self.src, from, to)
     }
 
     /// After a syntax error: moves to after the next `;`.
@@ -149,6 +157,17 @@ impl Parser {
         if self.word("rollback") {
             return Ok(Statement::Rollback);
         }
+        if self.word("set") {
+            need(self.word("user"))?;
+            let user = self.name()?;
+            return Ok(Statement::SetUser(user));
+        }
+        if self.word("sync") {
+            need(self.toks[self.pos].kind == Tok::Text)?;
+            let path = self.toks[self.pos].text.clone();
+            self.pos += 1;
+            return Ok(Statement::Sync(path));
+        }
         if self.word("drop") {
             if self.word("view") {
                 let view = self.name()?;
@@ -157,6 +176,12 @@ impl Parser {
             if self.word("index") {
                 let index = self.name()?;
                 return Ok(Statement::DropIndex(index));
+            }
+            if self.word("policy") {
+                let policy = self.name()?;
+                need(self.word("on"))?;
+                let on = self.name()?;
+                return Ok(Statement::DropPolicy(DropPolicy { name: policy, table: on }));
             }
             need(self.word("table"))?;
             let table = self.name()?;
@@ -169,6 +194,18 @@ impl Parser {
             need(self.word("as"))?;
             let q = self.query()?;
             return Ok(Statement::CreateView(CreateView { name: name, cols: cols, query: Rc::new(q) }));
+        }
+        if self.word("role") {
+            let role = self.name()?;
+            return Ok(Statement::CreateRole(role));
+        }
+        if self.word("user") {
+            let user = self.name()?;
+            let roles = if self.word("role") { self.names()? } else { vec![] };
+            return Ok(Statement::CreateUser(CreateUser { name: user, roles: roles }));
+        }
+        if self.word("policy") {
+            return self.create_policy();
         }
         let unique = self.word("unique");
         if unique || self.word("index") {
@@ -189,6 +226,25 @@ impl Parser {
         need(self.is_symbol("("))?;
         let cols = self.name_list()?;
         Ok(Statement::CreateIndex(CreateIndex { name: name, table: table, cols: cols, unique: unique }))
+    }
+
+    /// After `CREATE POLICY`.
+    fn create_policy(&mut self) -> Result<Statement, string> {
+        let name = self.name()?;
+        need(self.word("on"))?;
+        let table = self.name()?;
+        let mut all = true;
+        if self.word("for") {
+            all = self.word("all");
+            need(all || self.word("select"))?;
+        }
+        need(self.word("to"))?;
+        let roles = self.names()?;
+        need(self.word("using"))?;
+        need(self.symbol("("))?;
+        let cond = self.expr()?;
+        need(self.symbol(")"))?;
+        Ok(Statement::CreatePolicy(CreatePolicy { name: name, table: table, all: all, roles: roles, cond: Rc::new(cond) }))
     }
 
     fn create_table(&mut self) -> Result<Statement, string> {
@@ -284,16 +340,23 @@ impl Parser {
 
     /// An optional `(name, ...)`; no names when it is missing.
     fn name_list(&mut self) -> Result<Vec<string>, string> {
+        if !self.symbol("(") {
+            return Ok(vec![]);
+        }
+        let names = self.names()?;
+        need(self.symbol(")"))?;
+        Ok(names)
+    }
+
+    /// `name, ...`
+    fn names(&mut self) -> Result<Vec<string>, string> {
         let mut names: Vec<string> = Vec::new();
-        if self.symbol("(") {
-            loop {
-                let n = self.name()?;
-                names.push(n);
-                if !self.symbol(",") {
-                    break;
-                }
+        loop {
+            let n = self.name()?;
+            names.push(n);
+            if !self.symbol(",") {
+                break;
             }
-            need(self.symbol(")"))?;
         }
         Ok(names)
     }
@@ -684,6 +747,9 @@ impl Parser {
         if self.word("exists") {
             let q = self.subquery()?;
             return Ok(Expr::Exists(q));
+        }
+        if self.word("current_user") {
+            return Ok(Expr::User);
         }
         let v = self.literal()?;
         Ok(lit(v))

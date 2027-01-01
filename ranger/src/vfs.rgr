@@ -497,6 +497,7 @@ fn rg_vfs_lock(fd: i64, mode: i64) -> bool {
     RG_VFS_FILES.with(|v| {
         let v = v.borrow();
         let f = &v[fd as usize];
+        if cfg!(target_os = \"wasi\") { return true; }
         let r = if mode == 1 { f.lock_shared() } else if mode == 2 { f.lock() } else { f.unlock() };
         r.is_ok()
     })
@@ -544,6 +545,18 @@ class Vfs {
   fn open:boolean (path:string) {
     fd = (vfs_open path)
     return (fd >= 0)
+  }
+  ; Is there something at the path? Unlike `open` this makes nothing.
+  sfn exists:boolean (path:string) {
+    def n:int (strlen path)
+    def cut:int n
+    while ((cut > 0) && ((charAt path (cut - 1)) != 47)) {
+      cut = (cut - 1)
+    }
+    if (cut == n) { return false }
+    def folder:string "."
+    if (cut > 0) { folder = (substring path 0 cut) }
+    return (file_exists folder (substring path cut n))
   }
   fn size:int () {
     if (fd < 0) { return -1 }

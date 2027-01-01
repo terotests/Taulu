@@ -294,3 +294,112 @@ fn a_failed_update_leaves_the_unique_index_as_it_was() {
 }
 
 case!(apply_keeps_the_indexes, { let mut c = plain(&[[1, 1], [1, 2]]); c.create_index("i", "n", vec![0], false, true).unwrap(); c.apply("n", vec![row([1, 1])], vec![row([1, 5]), row([2, 6])]); (found(&c, "i", &[1]).0.len(), found(&c, "i", &[2]).0.len()) }, (2, 1));
+
+// Roles, users, policies and definitions
+fn policy(name: &str) -> Policy {
+    Policy { name: name.to_string(), all: true, roles: vec![], cond: Rc::new(crate::plan::Expr::Const(Value::Int(1))) }
+}
+
+fn policies(c: &Catalog) -> Vec<String> {
+    c.table("t").unwrap().policies().iter().map(|p| p.name.clone()).collect()
+}
+
+fn defined(c: &Catalog) -> Vec<String> {
+    c.definitions().map(|(_, sql)| sql.to_string()).collect()
+}
+
+/// Runs the change with the statement as its definition.
+fn make(c: &mut Catalog, sql: &str, change: impl FnOnce(&mut Catalog) -> Result<(), Error>) {
+    c.set_statement(sql);
+    change(c).unwrap();
+}
+
+/// A catalog with the definitions role, table, index, policy, view, user.
+fn full() -> Catalog {
+    let mut c = Catalog::default();
+    make(&mut c, "role", |c| c.create_role("r"));
+    make(&mut c, "table", |c| c.create_table("t", vec![column("id", true, true), column("u", false, true)]));
+    make(&mut c, "index", |c| c.create_index("i", "t", vec![1], false, true));
+    make(&mut c, "policy", |c| c.create_policy("t", policy("p")));
+    make(&mut c, "view", |c| c.create_view("v", view()));
+    make(&mut c, "user", |c| c.create_user("ann", vec!["r".to_string()]));
+    c
+}
+
+case!(a_role_exists_once, { let mut c = full(); (c.create_role("r"), c.create_role("t"), c.create_role("admin")) }, (Err(Error::Table), Ok(()), Err(Error::Table)));
+case!(a_user_exists_once, { let mut c = full(); (c.create_user("ann", vec![]), c.create_user("r", vec![]), c.create_user("admin", vec![])) }, (Err(Error::Table), Ok(()), Err(Error::Table)));
+case!(a_user_needs_known_roles, full().create_user("bo", vec!["r".to_string(), "x".to_string()]), Err(Error::Table));
+case!(the_roles_of_the_current_user, { let mut c = full(); let admin = c.user_roles().len(); c.set_user("ann"); let ann = c.user_roles().to_vec(); c.set_user("bo"); (admin, ann, c.user_roles().len()) }, (0, vec!["r".to_string()], 0));
+case!(a_policy_exists_once_on_a_table, { let mut c = full(); (c.create_policy("t", policy("p")), c.create_policy("t", policy("q")), c.create_policy("v", policy("p"))) }, (Err(Error::Table), Ok(()), Err(Error::Table)));
+case!(drop_policy_of_an_unknown_name, { let mut c = full(); (c.drop_policy("t", "x"), c.drop_policy("x", "p"), c.drop_policy("t", "p"), policies(&c).len()) }, (Err(Error::Table), Err(Error::Table), Ok(()), 0));
+case!(definitions_are_in_the_order_they_were_made, defined(&full()), ["role", "table", "index", "policy", "view", "user"]);
+case!(drop_table_forgets_its_indexes_and_policies, { let mut c = full(); c.drop_table("t").unwrap(); defined(&c) }, ["role", "view", "user"]);
+case!(dropping_forgets_the_definition, { let mut c = full(); c.drop_index("i").unwrap(); c.drop_policy("t", "p").unwrap(); c.drop_view("v").unwrap(); defined(&c) }, ["role", "table", "user"]);
+
+#[test]
+fn rollback_brings_back_what_was_dropped_in_its_place() {
+    let mut c = full();
+    c.create_policy("t", policy("q")).unwrap();
+    let before = defined(&c);
+    c.begin().unwrap();
+    c.drop_policy("t", "p").unwrap();
+    c.drop_index("i").unwrap();
+    c.drop_table("t").unwrap();
+    c.create_role("new").unwrap();
+    c.create_user("newer", vec!["new".to_string()]).unwrap();
+    c.create_table("t", vec![column("id", false, false)]).unwrap();
+    c.create_policy("t", policy("z")).unwrap();
+    c.rollback().unwrap();
+    assert_eq!((defined(&c), policies(&c)), (before, vec!["p".to_string(), "q".to_string()]));
+    assert_eq!((c.has_role("new"), c.create_user("newer", vec![])), (false, Ok(())));
+}
+
+// The tables of the engine
+case!(the_names_of_the_engines_tables_are_taken, { let mut c = full(); (c.create_table(PENDING, vec![]), c.create_view(REJECTED, view()), c.create_index(PENDING, "t", vec![0], false, true)) }, (Err(Error::Table), Err(Error::Table), Err(Error::Table)));
+case!(the_engines_tables_cannot_be_changed, { let mut c = full(); (c.drop_table(PENDING), c.writable(REJECTED).is_err(), c.create_policy(PENDING, policy("p")), c.create_index("j", PENDING, vec![0], false, true)) }, (Err(Error::Table), true, Err(Error::Table), Err(Error::Table)));
+case!(the_engine_fills_its_tables, { let mut c = full(); c.fill(PENDING, vec![Value::Int(1), Value::text("x")]); c.table(PENDING).unwrap().rows().count() }, 1);
+case!(clear_empties_everything, { let mut c = full(); c.fill(PENDING, vec![Value::Int(1), Value::text("x")]); c.clear(); (defined(&c).len(), c.has_role("r"), c.table("t").is_err(), c.table(PENDING).unwrap().rows().count()) }, (0, false, true, 0));
+
+// Finding a row by its values
+fn keyless(rows: &[[i64; 2]]) -> Catalog {
+    let mut c = Catalog::default();
+    c.create_table("t", vec![column("a", false, false), column("b", false, false)]).unwrap();
+    c.insert("t", rows.iter().map(|r| row(*r)).collect()).unwrap();
+    c
+}
+
+case!(a_row_is_found_by_its_key_without_a_pass, { let mut c = catalog(&[[1, 5], [2, 6], [3, 7]]); (c.place_of("t", &row([2, 6])), c.place_of("t", &row([2, 9])), c.table("t").unwrap().rows_read()) }, (Ok(Some(1)), Ok(None), 2));
+case!(rows_without_a_key_are_found_after_one_pass, { let mut c = keyless(&[[1, 0], [2, 6], [3, 7]]); (c.place_of("t", &row([1, 0])), c.place_of("t", &row([3, 7])), c.place_of("t", &row([4, 4])), c.table("t").unwrap().rows_read()) }, (Ok(Some(0)), Ok(Some(2)), Ok(None), 3));
+
+#[test]
+fn finding_rows_follows_changes_and_rollback() {
+    let mut c = keyless(&[[1, 1], [1, 1], [2, 2]]);
+    assert_eq!(c.place_of("t", &row([1, 1])), Ok(Some(1)));
+    c.begin().unwrap();
+    c.delete("t", &[1]).unwrap();
+    assert_eq!(c.place_of("t", &row([1, 1])), Ok(Some(0)));
+    c.delete("t", &[0]).unwrap();
+    assert_eq!(c.place_of("t", &row([1, 1])), Ok(None));
+    c.insert("t", vec![row([9, 9])]).unwrap();
+    assert_eq!(c.place_of("t", &row([9, 9])), Ok(Some(3)));
+    c.rollback().unwrap();
+    assert_eq!(c.place_of("t", &row([9, 9])), Ok(None));
+    assert!(c.place_of("t", &row([1, 1])).unwrap().is_some());
+}
+
+#[test]
+fn many_records_do_not_each_cost_a_pass() {
+    let start: Vec<[i64; 2]> = (1..=1000).map(|i| [i, i]).collect();
+    let mut c = keyless(&start);
+    for i in 1..=500 {
+        c.apply("t", vec![row([i, i])], vec![row([i, i + 1])]);
+    }
+    c.end_apply();
+    let mut want: Vec<Row> = (1..=1000).map(|i| row([i, if i <= 500 { i + 1 } else { i }])).collect();
+    let mut got = rows(&c);
+    want.sort();
+    got.sort();
+    assert!(got == want);
+}
+
+case!(a_row_fits_a_table_by_number_and_types, { let c = catalog(&[]); let t = c.table("t").unwrap(); [vec![Value::Int(1), Value::Null], vec![Value::Int(1)], vec![Value::Int(1), Value::text("a")]].map(|r| t.fits(&r.into())) }, [true, false, false]);

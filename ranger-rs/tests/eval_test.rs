@@ -227,3 +227,8 @@ fn a_subquery_uses_the_columns_of_every_enclosing_query() {
 fn a_query_in_from_sees_the_queries_around_its_own() {
     assert_eq!(ev("(SELECT x.p FROM (SELECT t.a * 2 AS p) x)"), "10");
 }
+
+#[test]
+fn current_user_is_admin_by_default() {
+    assert_eq!(ev("CURRENT_USER, CURRENT_USER || '!'"), "admin admin!");
+}

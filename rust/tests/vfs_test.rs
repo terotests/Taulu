@@ -43,3 +43,10 @@ case!(an_exclusive_lock_keeps_others_out, {
     a.release().unwrap();
     (blocked, b.file.try_lock_shared().is_ok())
 }, (true, true));
+case!(open_existing_makes_no_file, { let p = path("existing"); (Vfs::open_existing(&p).err(), std::path::Path::new(&p).exists()) }, (Some(Error::Storage), false));
+case!(open_existing_opens_a_file_that_is_there, { let p = path("there"); Vfs::open(&p).unwrap().append(b"abc").unwrap(); Vfs::open_existing(&p).unwrap().len() }, Ok(3));
+case!(one_file_may_be_written_in_two_ways, {
+    let p = path("same");
+    Vfs::open(&p).unwrap();
+    (same_file(&p, &p.replace("/db", "/./db")), same_file("nowhere", "nowhere"), same_file(&p, "nowhere"))
+}, (true, true, false));

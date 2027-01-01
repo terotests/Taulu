@@ -16,6 +16,7 @@ class ExecTest {
     ExecTest.sets(t)
     ExecTest.withs(t)
     ExecTest.stages(t)
+    ExecTest.guards(t)
     ExecTest.indexes(t)
   }
 
@@ -109,7 +110,7 @@ class ExecTest {
   sfn stages:void (t:Check) {
     def f:Fixture (new Fixture)
     def none@(optional):Env
-    def rn:Run (new Run)
+    def rn:Run (new Run("admin"))
     def p:QueryPlan (f.plan("SELECT (SELECT COUNT(*) FROM u) FROM t WHERE id > 1"))
     def s:SelectPlan (itemAt p.selects 0)
     def rows:[Row] (Exec.source(rn s none -1))
@@ -167,7 +168,7 @@ class ExecTest {
     def tb:Table (f.tableOf(name))
     def p:QueryPlan (f.plan(sql))
     def none@(optional):Env
-    def rn:Run (new Run)
+    def rn:Run (new Run("admin"))
     tb.reads = 0
     def rows:[Row] (Exec.query(rn p none -1))
     return (Fixture.show(rows) + " reading " + (to_string tb.reads))
@@ -181,7 +182,7 @@ class ExecTest {
     def tb:Table (unwrap cp.table)
     def sp:SelectPlan (unwrap cp.rows)
     def none@(optional):Env
-    def rn:Run (new Run)
+    def rn:Run (new Run("admin"))
     tb.reads = 0
     def rows:[Row] (Exec.source(rn sp none -1))
     return (Fixture.show(rows) + " reading " + (to_string tb.reads))
@@ -193,6 +194,33 @@ class ExecTest {
     plain.view("CREATE VIEW u3 AS SELECT v FROM u WHERE k = 3")
     def expected:string (plain.query(sql))
     t.equal(name ExecTest.reading(ExecTest.indexed() sql table) (expected + " reading " + (to_string reads)))
+  }
+
+  ; A query where only the rows of t with g = 1 are seen, and the rows read.
+  sfn guarded:string (sql:string) {
+    def f:Fixture (ExecTest.indexed())
+    def c:Catalog (unwrap f.cat)
+    def b:Binder (new Binder(c))
+    def a:Access (new Access)
+    push a.reads (b.createPolicy(Fixture.parse("CREATE POLICY p ON t TO r USING (g = 1)")))
+    set b.rules.tables "t:t" a
+    def st:Stmt (Fixture.parse(sql))
+    def q:Query (unwrap st.query)
+    def noScope@(optional):Scope
+    def noCtes@(optional):CteDef
+    def p:QueryPlan (b.query(q noScope noCtes))
+    def none@(optional):Env
+    def tb:Table (f.tableOf("t"))
+    tb.reads = 0
+    def rows:[Row] (Exec.query((new Run("x")) p none -1))
+    return (Fixture.show(rows) + " reading " + (to_string tb.reads))
+  }
+  sfn guards:void (t:Check) {
+    t.equal("a scan leaves out rows that no policy holds for" ExecTest.guarded("SELECT id FROM t ORDER BY id") "1;2 reading 4")
+    t.equal("a PRIMARY KEY finds only rows that a policy holds for" ExecTest.guarded("SELECT id FROM t WHERE id = 3") " reading 1")
+    t.equal("an index finds only rows that a policy holds for" ExecTest.guarded("SELECT id FROM t WHERE g = 2 AND s = 'c'") " reading 1")
+    t.equal("LEFT JOIN does not match a hidden row" ExecTest.guarded("SELECT u.k, t.id FROM u LEFT JOIN t ON t.id = u.k WHERE u.v > 10 ORDER BY u.v") "1,1;3,NULL;NULL,NULL reading 2")
+    t.equal("subqueries do not see hidden rows" ExecTest.guarded("SELECT (SELECT COUNT(*) FROM t), EXISTS (SELECT 1 FROM t WHERE g = 2)") "2,0 reading 8")
   }
 
   sfn indexes:void (t:Check) {

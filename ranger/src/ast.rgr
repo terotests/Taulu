@@ -3,7 +3,8 @@ Import "value.rgr"
 
 ; Kinds of expressions, parsed and bound alike. In a bound expression Col is a
 ; place in the row of a query; aggregates and window functions become Col too.
-Enum EK ( Const Col Neg Not And Or Arith Cmp IsNull InList InQuery Between Like Case CaseOf Scalar Exists Call Agg Win )
+; User is CURRENT_USER.
+Enum EK ( Const Col Neg Not And Or Arith Cmp IsNull InList InQuery Between Like Case CaseOf Scalar Exists Call Agg Win User )
 
 Enum Op (
   None
@@ -146,14 +147,17 @@ class ExprList {
   }
 }
 
-Enum SK ( Bad End CreateTable DropTable CreateView DropView CreateIndex DropIndex Insert Update Delete Begin Commit Rollback Select )
+Enum SK ( Bad End CreateTable DropTable CreateView DropView CreateIndex DropIndex Insert Update Delete Begin Commit Rollback Select CreateRole CreateUser CreatePolicy DropPolicy SetUser Sync )
 
 ; cols: the column list of INSERT, CREATE VIEW and CREATE INDEX, the assigned
-; columns of UPDATE. CREATE INDEX: name is the index, table its table.
+; columns of UPDATE. CREATE INDEX: name is the index, table its table; policies
+; likewise, with the condition in cond.
 class Stmt {
   def kind:SK SK.Bad
   ; the statement as written, without its `;`
   def text:string ""
+  ; the same up to the `;`, with the white space before it
+  def source:string ""
   def name:string ""
   def table:string ""
   def unique:boolean false
@@ -163,6 +167,13 @@ class Stmt {
   def sets:[Expr]
   def query@(optional):Query
   def cond@(optional):Expr
+  ; of CREATE USER and CREATE POLICY
+  def roles:[string]
+  ; CREATE POLICY: FOR ALL, and whether the condition has a subquery
+  def forAll:boolean true
+  def hasQuery:boolean false
+  ; SYNC
+  def path:string ""
 }
 
 ; What operators and functions are called in a script.

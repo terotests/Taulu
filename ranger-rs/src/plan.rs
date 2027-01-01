@@ -160,29 +160,49 @@ pub struct PWindow {
     pub peers: bool,
 }
 
+/// The policies of a table as far as they concern one user. When it is
+/// `secured`, a row exists for the user when one of the conditions of `read` is
+/// true for it, and the user may change or add it when one of `change` is.
+pub struct Guard {
+    pub secured: bool,
+    pub read: Vec<PExpr>,
+    pub change: Vec<PExpr>,
+}
+
+/// The user a statement runs as, and the guards of the tables by their number;
+/// a table behind the end of the list is open to the user.
+pub struct Access {
+    pub user: string,
+    pub guards: Vec<Guard>,
+}
+
 /// A checked CREATE INDEX: the table and the columns of the index.
 pub struct PIndex {
     pub table: int,
     pub cols: Vec<int>,
 }
 
-/// `map[i]` is the column that gets the i-th value.
+/// `map[i]` is the column that gets the i-th value. The finished rows must
+/// pass `check`.
 pub struct PInsert {
     pub table: int,
     pub map: Vec<int>,
     pub rows: Vec<PValues>,
     pub query: Option<PQuery>,
+    pub check: Vec<PExpr>,
 }
 
 pub struct PValues {
     pub items: Vec<PExpr>,
 }
 
-/// The rows of an UPDATE or DELETE are those of a SELECT from the table.
+/// The rows of an UPDATE or DELETE are those of a SELECT from the table. The
+/// new rows must pass `check`.
 pub struct PChange {
     pub table: int,
     pub select: PSelect,
     pub sets: Vec<PAssign>,
+    pub check: Vec<PExpr>,
 }
 
 pub struct PAssign {
@@ -246,6 +266,28 @@ pub fn moved(e: &PExpr, by: int) -> PExpr {
         }
         _ => PExpr::Const(Constant { v: Value::Null }),
     }
+}
+
+/// The guard as conditions that a row must pass, all of them: none for an open table.
+pub fn guard_conditions(access: &Access, table: int, change: bool) -> Vec<PExpr> {
+    let mut out: Vec<PExpr> = Vec::new();
+    if table as usize >= access.guards.len() {
+        return out;
+    }
+    let guard = &access.guards[table as usize];
+    if !guard.secured {
+        return out;
+    }
+    let mut any: Vec<PExpr> = Vec::new();
+    for e in (if change { &guard.change } else { &guard.read }).iter() {
+        any.push(moved(e, 0));
+    }
+    if any.len() == 0 {
+        out.push(PExpr::Const(Constant { v: Value::Int(0) }));
+    } else {
+        out.push(PExpr::Call(PCall { op: Op::Or, args: any }));
+    }
+    out
 }
 
 pub fn empty_select() -> PSelect {

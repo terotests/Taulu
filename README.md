@@ -26,6 +26,11 @@ The full description is [docs/SPEC.md](docs/SPEC.md). In short:
 - **Database file:** `taulu db.taulu` keeps the database in a file; several processes can use it at
   the same time, and their transactions run one after another (`flock`). The file is the same for
   every version, and a crash in the middle of a commit leaves the file as it was before it
+- **Users and row-level security:** `CREATE ROLE`, `CREATE USER`, and `CREATE POLICY … USING (cond)`,
+  which says which rows a role sees and changes, everywhere the table is read or changed
+- **Offline copies:** `SYNC 'server.taulu'` makes a copy with only the rows its user may read. It works
+  without the server; the transactions wait in the copy's log, and the next SYNC puts each on
+  the server whole or hands it back in `taulu_rejected`. Also in a browser (Worker and OPFS)
 - **Text** is UTF-8: `LENGTH`, `SUBSTR` and `LIKE` count characters, and texts sort by code point
 - **Queries:** `SELECT`, `DISTINCT`, `WHERE`, `ORDER BY`, `LIMIT`/`OFFSET`, `INNER`, `LEFT` and
   `CROSS JOIN`, subqueries in FROM and in expressions, correlated ones too
@@ -112,6 +117,30 @@ several times, so small commits are faster. Opening reads the whole log, where S
 the pages a query needs, so opening a large database is slower, and it gets slower the more
 changes the file holds until compaction exists. An update writes the old and the new row.
 
+## Offline copies
+
+    taulu server.taulu                # admin: tables, roles, users, policies
+    taulu my.taulu --user alice       # SYNC 'server.taulu'; then work offline, SYNC again when online
+
+The server checks the policies again on every pushed transaction. A transaction made from rows that
+somebody has changed since is rejected whole: the change that reached the server first stands, and
+the statements come back in `taulu_rejected` with the reason. A SYNC that is cut off in the middle can
+be run again; no transaction is applied twice. The server is a file the program can open, so for now
+SYNC works on one machine (or one browser); [docs/STORAGE.md](docs/STORAGE.md) says what a network needs.
+
+With 20,000 rows on the server, of which the user may read 5,000 (`bench/sync_speed.py`), ms with starting
+the program:
+
+| | Blood | Rust | Ranger `.rs`, cargo | Ranger `.rgr`, Rust | Ranger `.rgr`, C++ | Ranger `.rgr`, JS | Rust, WASI in Node |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| First SYNC (makes the copy) | 34 | 54 | 43 | 147 | 76 | 234 | 92 |
+| Statistics offline, `GROUP BY` | 9 | 15 | 17 | 52 | 31 | 118 | 64 |
+| SYNC with 1 transaction waiting | 31 | 54 | 52 | 119 | 86 | 269 | 101 |
+| SYNC with 2,000 transactions waiting | 54 | 69 | 73 | 243 | 119 | 359 | 123 |
+
+`tests/sync.py` simulates this: a server and six users on different builds who go offline and online,
+with changes on the server meanwhile, processes killed during SYNC, and everybody syncing at once.
+
 ## WebAssembly
 
 | | SQLite | Blood | Rust | Ranger `.rs` | Ranger `.rgr` |
@@ -153,9 +182,9 @@ checks that they agree.
 | Source | Builds |
 | --- | --- |
 | `blood/` | `blood`, `blood-wasm` |
-| `rust/` | `rust`, `rust-wasm` |
-| `ranger/` | `ranger-js`, `-go`, `-cpp`, `-rust`, `-python`, `-php`, `-java`, `-wasm` |
-| `ranger-rs/` | `rangerrs-cargo`, `rangerrs-wasm`, and through Ranger `rangerrs-js`, `-go`, `-cpp`, `-python`, `-php`, `-java` |
+| `rust/` | `rust`, `rust-wasm`, `rust-wasi` |
+| `ranger/` | `ranger-js`, `-go`, `-cpp`, `-rust`, `-python`, `-php`, `-java`, `-wasm`, `-wasi` |
+| `ranger-rs/` | `rangerrs-cargo`, `rangerrs-wasm`, `rangerrs-wasi`, and through Ranger `rangerrs-js`, `-go`, `-cpp`, `-python`, `-php`, `-java` |
 
 ## Build and test
 
@@ -165,8 +194,12 @@ checks that they agree.
     tests/run.py                      # all builds in out/, 20 random scripts
     tests/run.py -n 200 rust          # one build, 200 random scripts
     tests/storage.py                  # the database file: parts, all builds on one file, processes at once
+    tests/security.py                 # users, roles and policies, with random databases
+    tests/sync.py                     # the simulation of a server and offline users
+    tests/browser.mjs                 # offline copies in Chromium (needs playwright)
     bench/speed.py                    # times against the sqlite3 shell
     bench/storage_speed.py            # the database file against sqlite3 with a file
+    bench/sync_speed.py rust          # offline copies and SYNC
     bench/wasm.mjs                    # times against SQLite's WebAssembly build
     bench/size.mjs                    # sizes of the builds
 

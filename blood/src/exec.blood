@@ -213,6 +213,19 @@ priv fn source_rows(step: Step, db: Catalog, own: Vec<Vec<Value>>) -> [Vec<Value
     }
 }
 
+/// Whether row `id` of the source exists for the session's user. A scan may come to the same row
+/// again, so what it finds is kept for the statement; an index leads only to the rows it is asked for.
+priv fn exists_for_user(step: Step, rows: [Vec<Value>], id: u64, db: Catalog, mut run: Run) -> bool fails { SqlError } {
+    if step.guard.is_empty() { return true }
+    if step.unique.is_some() || step.named.is_some() { return passes_all(step.guard, rows[id], db, mut run)? }
+    if run.judged[step.scan].is_empty() { run.judged[step.scan] = Vec.filled(rows.len(), .Unread) }
+    if run.judged[step.scan][id] == .Unread {
+        let ok = passes_all(step.guard, rows[id], db, mut run)?
+        run.judged[step.scan][id] = if ok { .Passes } else { .Hidden }
+    }
+    run.judged[step.scan][id] == .Passes
+}
+
 /// Copies the columns that the query reads into their places in `row`.
 priv fn fill(step: Step, mut row: Vec<Value>, from: Vec<Value>) {
     for c in step.used { row[step.offset + c.to_u64()] = from[c].clone() }
@@ -245,6 +258,7 @@ priv fn join_from(step: Step, move left: Vec<Vec<Value>>, own: Vec<Vec<Value>>, 
         let matched = false
         for i in 0..n {
             let id = if all { i } else { ids[i].to_u64() }
+            if !exists_for_user(step, rows, id, db, mut run)? { continue }
             // The first source can be judged where it is, before anything is copied.
             let direct = step.offset == 0 && step.width == rows[id].len() && step.width == row.len() && !step.left
             if direct {
@@ -284,6 +298,7 @@ priv fn take_index(step: Step, rows: [Vec<Value>], lookups: u64, db: Catalog, mu
     let index = ScanIndex { table: HashTable.new(), keys: [], ids: [] }
     let row: Vec<Value> = Vec.filled(step.offset + step.width, .Null)
     for i in 0..rows.len() {
+        if !exists_for_user(step, rows, i, db, mut run)? { continue }
         let key = build_key(step, rows[i], mut row, db, mut run)?
         if key.any({ v => is_null(v) }) { continue }
         index.table.add(hash_row(key))
@@ -364,7 +379,7 @@ pub fn matching_rows(step: Step, db: Catalog, mut run: Run) -> Vec<u32> fails { 
     let out: Vec<u32> = []
     for i in 0..(if all { rows.len() } else { ids.len() }) {
         let id = if all { i } else { ids[i].to_u64() }
-        if passes_all(step.filter, rows[id], db, mut run)? { out.push(id.to_u32()) }
+        if passes_all(step.guard, rows[id], db, mut run)? && passes_all(step.filter, rows[id], db, mut run)? { out.push(id.to_u32()) }
     }
     out
 }

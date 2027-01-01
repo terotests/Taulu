@@ -33,6 +33,7 @@ class JournalTest {
           for op.vals v:Value k {
             push cells (Val.show(v))
           }
+          if (op.kind == 3) { sign = op.letter }
           push ops (sign + op.table + ":" + (join cells ","))
         }
       }
@@ -82,6 +83,36 @@ class JournalTest {
     JournalTest.torn(t)
     JournalTest.applying(t)
     JournalTest.indexes(t)
+    JournalTest.copies(t)
+    JournalTest.passes(t)
+  }
+
+  ; The ops about local copies.
+  sfn copies:void (t:Check) {
+    t.equal("an op about copies is its letter with values" Journal.note("C" JournalTest.vals("I1,Tbob")) "C I1 T3:bob\n")
+    def all:string "C I1 T3:bob\nW I1 I2\nE T8:conflict\nB I1 T3:bob I2\nX I1 T8:conflict T3:a;b\nL T3:a\nb\n+ q I1\n"
+    t.equal("the ops about copies are read" JournalTest.read(Journal.record(all)) "C:1,bob|W:1,2|E:conflict|B:1,bob,2|X:1,conflict,a;b|L:a\nb|+q:1")
+    t.equal("an op about copies with other values is not one" JournalTest.read(Journal.record("W I1\n")) "")
+    t.equal("an op with values of other types is not one" JournalTest.read(Journal.record("W I1 T1:a\n")) "")
+    t.equal("an unknown letter is not an op" JournalTest.read(Journal.record("Z I1\n")) "")
+    def rec:JournalRecord (Journal.ops(all 0 (strlen all)))
+    def c:Catalog (JournalTest.catalog())
+    t.int("applying rows stops at an op about copies" Journal.apply(c rec 0) 0)
+    t.int("applying rows goes on after them" Journal.apply(c rec 6) 7)
+    def one:string (Journal.record("+ q I1\n"))
+    def jr:JournalRead (Journal.read((one + one) 8))
+    def first:JournalRecord (itemAt jr.records 0)
+    t.int("a record knows the offset after it" first.end (8 + (strlen one)))
+  }
+
+  ; Many records that remove rows of a table without a key.
+  sfn passes:void (t:Check) {
+    def c:Catalog (JournalTest.catalog())
+    JournalTest.apply(c (Journal.record("+ q I1\n+ q I2\n+ q I3\n+ q N\n")))
+    JournalTest.apply(c (Journal.record("- q I1\n+ q I4\n") + Journal.record("- q N\n+ q I5\n") + Journal.record("- q I4\n- q I5\n+ q I6\n")))
+    t.equal("removing rows in many records gives the same table" JournalTest.rows(c "q") "2;3;6")
+    def q:Table (JournalTest.table(c "q"))
+    t.int("only the first of them reads the whole table" q.passes 1)
   }
 
   sfn encoding:void (t:Check) {

@@ -4,17 +4,20 @@
 ; catalog.
 ;
 ;   record:  R <length> <check>\n<payload>      payload: ops, each ending with \n
-;   Q <text>                 CREATE or DROP of a table, view or index, as written
+;   Q <text>                 CREATE or DROP, as written
 ;   + <table> <value> ...    a row added
 ;   - <table> <value> ...    a row removed
+;   C W E B X L <value> ...  local copies, see sync
 ;   value: N | I<decimal> | T<bytes>:<text>
 Import "value.rgr"
 Import "catalog.rgr"
 Import "vfs.rgr"
 
-; kind: 0 Q (text), 1 + (a row added), 2 - (a row removed)
+; kind: 0 Q (text), 1 + (a row added), 2 - (a row removed), 3 one of the ops
+; about local copies, with its letter
 class JournalOp {
   def kind:int 0
+  def letter:string ""
   def text:string ""
   def table:string ""
   def vals:[Value]
@@ -22,6 +25,8 @@ class JournalOp {
 
 class JournalRecord {
   def ops:[JournalOp]
+  ; the offset after the record
+  def end:int 0
   ; the payload is not ops
   def bad:boolean false
 }
@@ -178,6 +183,30 @@ class Journal {
     return ((join parts " ") + "\n")
   }
 
+  ; An op about local copies: its letter and its values.
+  sfn note:string (letter:string vals:[Value]) {
+    def parts:[string]
+    push parts letter
+    for vals v:Value i {
+      push parts (Journal.value(v))
+    }
+    return ((join parts " ") + "\n")
+  }
+
+  ; The kinds of the values that the op of a letter has, "" when there is no
+  ; such op.
+  sfn shape:string (letter:string) {
+    switch letter {
+      case "C" { return "12" }
+      case "W" { return "11" }
+      case "E" { return "2" }
+      case "B" { return "121" }
+      case "X" { return "122" }
+      case "L" { return "2" }
+    }
+    return ""
+  }
+
   ; A record of the ops of a transaction.
   sfn record:string (payload:string) {
     def head:string ("R " + (to_string Journal.bytes(payload)) + " " + (to_string Journal.check(payload)) + "\n")
@@ -220,6 +249,7 @@ class Journal {
       }
       push out.records rec
       out.end = (out.end + ((start - at) + len))
+      rec.end = out.end
       at = stop
     }
     return out
@@ -272,25 +302,41 @@ class Journal {
         if (pos.bad || (q.kind != 2)) { return none }
         op.text = q.s
       } {
-        if ((c != 43) && (c != 45)) { return none }
-        op.kind = 1
-        if (c == 45) { op.kind = 2 }
-        def start:int pos.at
-        while ((pos.at < b) && ((Journal.code(s pos.at) != 32) && (Journal.code(s pos.at) != 10))) {
-          pos.at = (pos.at + 1)
+        if ((c == 43) || (c == 45)) {
+          op.kind = 1
+          if (c == 45) { op.kind = 2 }
+          def start:int pos.at
+          while ((pos.at < b) && ((Journal.code(s pos.at) != 32) && (Journal.code(s pos.at) != 10))) {
+            pos.at = (pos.at + 1)
+          }
+          op.table = (substring s start pos.at)
+        } {
+          op.kind = 3
+          op.letter = (substring s (pos.at - 2) (pos.at - 1))
+          ; the values are read like those of a row, each after a space
+          pos.at = (pos.at - 1)
         }
-        op.table = (substring s start pos.at)
         while ((pos.at < b) && (Journal.code(s pos.at) == 32)) {
           pos.at = (pos.at + 1)
           push op.vals (Journal.parseValue(s pos b))
           if pos.bad { return none }
         }
+        if ((op.kind == 3) && (false == Journal.fits(op))) { return none }
       }
       if (Journal.code(s pos.at) != 10) { return none }
       pos.at = (pos.at + 1)
       push rec.ops op
     }
     return rec
+  }
+
+  ; Does an op about local copies have the values that its letter asks for?
+  sfn fits:boolean (op:JournalOp) {
+    def kinds:string ""
+    for op.vals v:Value i {
+      kinds = (kinds + (to_string v.kind))
+    }
+    return ((kinds != "") && (kinds == Journal.shape(op.letter)))
   }
 
   sfn parseValue:Value (s:string pos:JournalPos b:int) {
@@ -337,7 +383,11 @@ class Journal {
 
   ; ---- applying ----
 
-  ; Applies the row ops of a record from op `from` on, up to the next Q op,
+  sfn isRow:boolean (op:JournalOp) {
+    return ((op.kind == 1) || (op.kind == 2))
+  }
+
+  ; Applies the row ops of a record from op `from` on, up to the next other op,
   ; whose place it returns (the number of ops when there is none). Ops of one
   ; table next to each other are applied together in one pass over it.
   sfn apply:int (cat:Catalog rec:JournalRecord from:int) {
@@ -345,12 +395,12 @@ class Journal {
     def i:int from
     while (i < n) {
       def op:JournalOp (itemAt rec.ops i)
-      if (op.kind == 0) { return i }
+      if (Journal.isRow(op) == false) { return i }
       def k:int (i + 1)
       def more:boolean true
       while ((k < n) && more) {
         def next:JournalOp (itemAt rec.ops k)
-        if ((next.kind == 0) || (next.table != op.table)) {
+        if ((Journal.isRow(next) == false) || (next.table != op.table)) {
           more = false
         } {
           k = (k + 1)
@@ -368,7 +418,8 @@ class Journal {
 
   ; Ops a up to b, all of table t. A removed row is one of those added before it
   ; in the same ops, else found by a UNIQUE column, else in the one pass over
-  ; the table that comes before the added rows go in.
+  ; the table that comes before the added rows go in. From the second such pass
+  ; on the table has an index of whole rows instead, until Catalog.settle.
   sfn applyRows:void (cat:Catalog t:Table rec:JournalRecord a:int b:int) {
     def added:[Row]
     def addedAt:[string:RowList]
@@ -387,7 +438,8 @@ class Journal {
         push same.rows r
       } {
         if (false == Journal.takeAdded(addedAt key)) {
-          def hit@(optional):Row (Journal.byKey(t op.vals key))
+          if ((t.passes > 0) && (false == t.keyed(op.vals))) { t.indexWhole() }
+          def hit@(optional):Row (t.equal(op.vals))
           if (!null? hit) {
             def h:Row (unwrap hit)
             h.live = false
@@ -404,6 +456,7 @@ class Journal {
       i = (i + 1)
     }
     if (pending > 0) {
+      t.passes = (t.passes + 1)
       for t.rows r2:Row j {
         if (r2.live && (pending > 0)) {
           def k2:string (Val.rowKey(r2.v))
@@ -444,40 +497,23 @@ class Journal {
     return true
   }
 
-  ; The live row with these values, found by a UNIQUE column that is not NULL.
-  sfn byKey@(optional):Row (t:Table vals:[Value] key:string) {
-    def none@(optional):Row
-    def n:int (array_length t.cols)
-    if ((array_length vals) != n) { return none }
-    def i:int 0
-    while (i < n) {
-      def c:ColDef (itemAt t.cols i)
-      def v:Value (itemAt vals i)
-      if (c.unique && (v.kind != 0)) {
-        def hit@(optional):Row (t.lookup(i v))
-        if (null? hit) { return none }
-        def h:Row (unwrap hit)
-        if (Val.rowKey(h.v) != key) { return none }
-        return hit
-      }
-      i = (i + 1)
-    }
-    return none
-  }
-
   ; ---- the file ----
 
-  ; Appends a record at `end`, cutting away what is after it (a torn record),
-  ; and puts it on the disk. The new end, or -1 when the file refuses.
+  ; Appends the ops of a transaction as a record.
   sfn append:int (f:Vfs end:int payload:string) {
+    return Journal.appendRecords(f end Journal.record(payload))
+  }
+
+  ; Appends whole records at `end`, cutting away what is after it (a torn
+  ; record), and puts them on the disk. The new end, or -1 when the file refuses.
+  sfn appendRecords:int (f:Vfs end:int records:string) {
     def size:int (f.size())
     if (size < 0) { return -1 }
     if (size != end) {
       if (false == f.cut(end)) { return -1 }
     }
-    def rec:string (Journal.record(payload))
-    if (false == f.writeAt(end rec)) { return -1 }
+    if (false == f.writeAt(end records)) { return -1 }
     if (false == f.flush()) { return -1 }
-    return (end + Journal.bytes(rec))
+    return (end + Journal.bytes(records))
   }
 }

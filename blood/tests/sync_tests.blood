@@ -1,0 +1,207 @@
+namespace taulu
+
+priv const SCHEMA: [str; 10] = [
+    "CREATE ROLE r", "CREATE USER bob ROLE r", "CREATE USER ann ROLE r", "CREATE TABLE t (id INT PRIMARY KEY, owner TEXT, n INT NOT NULL)",
+    "CREATE TABLE d (a INT, b TEXT)", "CREATE POLICY own ON t TO r USING (owner = CURRENT_USER)", "CREATE POLICY all_n ON t FOR SELECT TO r USING (n = 0)",
+    "CREATE UNIQUE INDEX i ON t (owner, n)", "CREATE VIEW v AS SELECT * FROM gone", "CREATE TABLE g (a INT UNIQUE)",
+]
+
+/// A server's catalog for the user `bob`.
+priv fn server_db() -> Catalog fails { SqlError } {
+    let db = Catalog.new()
+    add_system_tables(mut db)
+    for s in SCHEMA { load_definition(s, mut db) }
+    db.insert_rows(db.table_id("t")?, rows_from("1|bob|1;2|ann|2;3|ann|0"))?
+    db.insert_rows(db.table_id("d")?, rows_from("1|x;1|x;NULL|y"))?
+    db.user = "bob"
+    db
+}
+
+/// Pending records of copy 1 from seq 1 on; the ops of each, and its sql is `s1`, `s2`, ...
+priv fn pending_bytes(all: Vec<str>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for i in 0..all.len() { out.push_str(record_of("W I1 I${i + 1}\nL T2:s${i + 1}\n${all[i]}")) }
+    out
+}
+
+/// What the server answers to these transactions: `+` for each accepted, the reason for the others.
+priv fn tried(all: Vec<str>) -> str fails { SqlError } {
+    let db = server_db()?
+    answer_text(push_bytes(mut db, mut Links.new(), all)?)
+}
+
+priv fn push_bytes(mut db: Catalog, mut links: Links, all: Vec<str>) -> Answer fails { SqlError } { push_pending(mut db, mut links, pending_bytes(all).view_of())? }
+
+priv fn answer_text(a: Answer) -> str { "${a.accepted} ${std.text.join(a.rejected.map { c => show_change(c) }, ",")}" }
+
+priv fn table_rows(db: Catalog, name: str) -> str fails { SqlError } {
+    let rows = db.tables[db.table_id(name)?].rows.clone()
+    rows.sort_by { a, b => compare(a[0], b[0]) }
+    show_rows(rows)
+}
+
+test "sync: a row the user may change is changed" {
+    let db = server_db()?
+    assert answer_text(push_bytes(mut db, mut Links.new(), ["- t I1 T3:bob I1\n+ t I1 T3:bob I5\n"])?) == "1 "
+    assert table_rows(db, "t")? == "1|bob|5;2|ann|2;3|ann|0"
+}
+test "sync: - of a row that is gone is a conflict" { assert tried(["- t I1 T3:bob I9\n"])? == "0 X 1 conflict s1" }
+test "sync: an op on an unknown table, a view or a system table is a conflict" { assert tried(["- x I1\n", "+ x I1\n", "+ v I1\n", "+ taulu_pending I1 T1:x\n"])? == "0 X 1 conflict s1,X 2 conflict s2,X 3 conflict s3,X 4 conflict s4" }
+test "sync: an op with other columns is a conflict" { assert tried(["+ d I1\n", "+ d T1:x T1:x\n", "- d I1 I1\n"])? == "0 X 1 conflict s1,X 2 conflict s2,X 3 conflict s3" }
+test "sync: - of a row the user may not change is a permission error" { assert tried(["- t I2 T3:ann I2\n", "- t I3 T3:ann I0\n"])? == "0 X 1 permission s1,X 2 permission s2" }
+test "sync: + of a row the user may not add is a permission error before a constraint" { assert tried(["+ t I1 T3:ann I1\n"])? == "0 X 1 permission s1" }
+test "sync: + that breaks a key, NOT NULL or a UNIQUE index is a constraint error" {
+    assert tried(["+ t I2 T3:bob I7\n", "+ t I7 T3:bob N\n", "+ t I7 T3:bob I1\n", "+ g I1\n+ g I1\n"])? == "0 X 1 constraint s1,X 2 constraint s2,X 3 constraint s3,X 4 constraint s4"
+}
+test "sync: a constraint is judged with the rows at that op" { assert tried(["- t I1 T3:bob I1\n+ t I1 T3:bob I1\n", "+ g I1\n- g I1\n+ g I1\n"])? == "2 " }
+test "sync: a rejected transaction changes nothing and the next are tried" {
+    let db = server_db()?
+    assert answer_text(push_bytes(mut db, mut Links.new(), ["- d I1 T1:x\n+ d I5 T1:z\n- d I7 N\n", "- d I1 T1:x\n- d I1 T1:x\n", "- d I1 T1:x\n"])?) == "1 X 1 conflict s1,X 3 conflict s3"
+    assert table_rows(db, "d")? == "NULL|y"
+}
+test "sync: the server's records are W and the ops, or W and the reason" {
+    let db = server_db()?
+    let a = push_bytes(mut db, mut Links.new(), ["+ g I4\n", "+ g I4\n"])?
+    assert a.records.into_str_lossy() == "${record_of("W I1 I1\n+ g I4\n")}${record_of("W I1 I2\nE T10:constraint\n")}"
+}
+test "sync: what the server has decided is not tried again" {
+    let db = server_db()?
+    let links = Links.new()
+    let all: Vec<str> = ["+ g I4\n", "+ g I4\n", "+ d I9 N\n"]
+    let first = answer_text(push_bytes(mut db, mut links, all)?)
+    let before = "${table_rows(db, "g")?}/${table_rows(db, "d")?}"
+    let again = push_bytes(mut db, mut links, all)?
+    assert answer_text(again) == first && again.records.len() == 0 && "${table_rows(db, "g")?}/${table_rows(db, "d")?}" == before
+}
+test "sync: a server reads back what it decided" {
+    let db = server_db()?
+    let links = Links.new()
+    note(mut links, mut db, .Copy { copy: 1, user: "bob" }, 0)
+    note(mut links, mut db, .Work { copy: 1, seq: 1 }, 0)
+    note(mut links, mut db, .Work { copy: 1, seq: 2 }, 0)
+    note(mut links, mut db, .Refused("conflict"), 0)
+    assert links.copies == ["bob"]
+    assert answer_text(push_bytes(mut db, mut links, ["- d N N\n", "+ d I1 N\n"])?) == "1 X 2 conflict s2"
+}
+test "sync: a pending record without its sql is a storage error" {
+    let db = server_db()?
+    assert (try push_pending(mut db, mut Links.new(), record_of("W I1 I1\n+ g I1\n"))) is .Err(e) && e.kind == .Storage
+}
+
+/// The ops of the snapshot for `user`.
+priv fn snapshot_ops(user: str) -> str fails { SqlError } {
+    let db = server_db()?
+    db.user = user.clone()
+    std.text.join(read_records(snapshot(db, 3, 8, [.Rejected { n: 2, reason: "conflict", sql: "q" }])?.view_of())?.records[0].map { c => show_change(c) }, "/")
+}
+
+priv fn schema_ops(without: str) -> str { std.text.join(SCHEMA[..].to_vec().filter({ s => s != without }).map { s => "Q $s" }, "/") }
+
+test "sync: a snapshot has the schema, the user and the rows the user reads" {
+    assert snapshot_ops("bob")? == "B 3 bob 8/X 2 conflict q/${schema_ops("CREATE USER ann ROLE r")}/+ t 1|bob|1/+ t 3|ann|0/+ d 1|x/+ d 1|x/+ d NULL|y"
+}
+test "sync: another user gets another snapshot" {
+    assert snapshot_ops("ann")? == "B 3 ann 8/X 2 conflict q/${schema_ops("CREATE USER bob ROLE r")}/+ t 2|ann|2/+ t 3|ann|0/+ d 1|x/+ d 1|x/+ d NULL|y"
+}
+test "sync: admin reads every row" { assert snapshot_ops("admin")?.ends_with("/+ t 1|bob|1/+ t 2|ann|2/+ t 3|ann|0/+ d 1|x/+ d 1|x/+ d NULL|y") }
+
+test "sync: a snapshot empties the copy and pending records fill taulu_pending" {
+    let db = server_db()?
+    let links = Links.new()
+    note(mut links, mut db, .Snapshot { copy: 3, user: "ann", seq: 8 }, 77)
+    assert db.live_tables().is_empty() && db.copied && db.user == "ann" && links.from == 77
+    note(mut links, mut db, .Rejected { n: 2, reason: "conflict", sql: "q" }, 77)
+    for c in pending_head(links, "a; b") { note(mut links, mut db, c, 90) }
+    for c in pending_head(links, "c") { note(mut links, mut db, c, 99) }
+    assert links.seq == 10 && show_rows(db.tables[PENDING].rows) == "1|a; b;2|c" && show_rows(db.tables[REJECTED].rows) == "2|conflict|q"
+}
+
+/// Runs each script against its file in a temporary folder; `DIR/` in a script is that folder.
+/// A `cp` script copies its file to the name after it.
+priv fn simulated(steps: Vec<(str, str, str)>) -> str needs { std.sys.Env, std.sys.Fs } {
+    let dir = std.test.TempDir.with_prefix("sync") catch { std.sys.IoError { .. } => return "no folder" }
+    let root = "${dir.path()}/"
+    let out: Vec<str> = []
+    for s in steps {
+        let path = dir.join(s.0) ?? ""
+        if s.2.starts_with("cp ") {
+            let bytes = std.sys.Fs.read_text(path) ?? ""
+            let _ = try std.sys.write_text(dir.join(s.2.replace("cp ", "")) ?? "", bytes)
+            continue
+        }
+        let user: Option<str> = if s.1.is_empty() { .None } else { .Some(s.1.clone()) }
+        out.push(match try run_file(s.2.replace("DIR/", root), path, user) {
+            .Ok(text) => std.text.join(text.trim().split("\n"), "/")
+            .Err(e) => "stopped ${e.kind.word()}"
+        })
+    }
+    std.test.TempDir.close_quiet(move dir)
+    std.text.join(out, " | ")
+}
+
+priv const SERVER: (str, str, str) = ("s", "", "CREATE ROLE r; CREATE USER bob ROLE r; CREATE TABLE t (id INT PRIMARY KEY, o TEXT); CREATE POLICY p ON t TO r USING (o = CURRENT_USER); INSERT INTO t VALUES (1, 'bob'), (2, 'ann');")
+priv const MADE: str = "ok/ok/ok/ok/inserted 2"
+
+test "sync: a copy holds the user's rows, works offline and pushes" {
+    provide { std.sys.Host } {
+        assert simulated([
+            SERVER, ("l", "bob", "SYNC 'DIR/s'; SELECT id FROM t;"), ("l", "", "INSERT INTO t VALUES (3, 'bob') ; SELECT * FROM taulu_pending; SELECT CURRENT_USER u;"),
+            ("l", "bob", "SYNC 'DIR/s'; SELECT COUNT(*) n FROM taulu_pending;"), ("s", "", "SELECT COUNT(*) n FROM t;"),
+        ]) == "$MADE | pushed 0 rejected 0/id/1/(1 rows) | inserted 1/n|sql/1|INSERT INTO t VALUES (3, 'bob') /(1 rows)/u/bob/(1 rows) | pushed 1 rejected 0/n/0/(1 rows) | n/3/(1 rows)"
+    }
+}
+test "sync: the first change stands and the later one is given back" {
+    provide { std.sys.Host } {
+        assert simulated([
+            SERVER, ("l", "bob", "SYNC 'DIR/s'; BEGIN; DELETE FROM t WHERE id = 1; INSERT INTO t VALUES (4, 'bob'); DELETE FROM t WHERE id = 9; COMMIT;"),
+            ("s", "", "DELETE FROM t WHERE id = 1;"), ("l", "", "SYNC 'DIR/s'; SELECT * FROM taulu_rejected; SELECT * FROM t; SYNC 'DIR/s'; SELECT * FROM taulu_rejected;"),
+        ]) == "$MADE | pushed 0 rejected 0/ok/deleted 1/inserted 1/deleted 0/ok | deleted 1 | pushed 0 rejected 1/n|reason|sql/1|conflict|DELETE FROM t WHERE id = 1; INSERT INTO t VALUES (4, 'bob')/(1 rows)/id|o/(0 rows)/pushed 0 rejected 0/n|reason|sql/(0 rows)"
+    }
+}
+test "sync: a policy changed on the server rejects with permission" {
+    provide { std.sys.Host } {
+        assert simulated([
+            SERVER, ("l", "bob", "SYNC 'DIR/s'; DELETE FROM t;"), ("s", "", "DROP POLICY p ON t; CREATE POLICY p ON t FOR SELECT TO r USING (1);"),
+            ("l", "", "SYNC 'DIR/s'; SELECT n, reason FROM taulu_rejected; SELECT COUNT(*) n FROM t;"),
+        ]) == "$MADE | pushed 0 rejected 0/deleted 1 | ok/ok | pushed 0 rejected 1/n|reason/1|permission/(1 rows)/n/2/(1 rows)"
+    }
+}
+test "sync: a push repeated with the old copy changes nothing" {
+    let look = "SYNC 'DIR/s'; SELECT n, reason FROM taulu_rejected; SELECT id FROM t ORDER BY id;"
+    let want = "pushed 2 rejected 1/n|reason/2|constraint/(1 rows)/id/1/5/6/(3 rows)"
+    provide { std.sys.Host } {
+        assert simulated([
+            SERVER, ("l", "bob", "SYNC 'DIR/s'; INSERT INTO t VALUES (5, 'bob'); INSERT INTO t VALUES (2, 'bob'); INSERT INTO t VALUES (6, 'bob');"), ("l", "", "cp old"),
+            ("l", "", look.clone()), ("old", "", look), ("s", "", "SELECT COUNT(*) n FROM t;"),
+        ]) == "$MADE | pushed 0 rejected 0/inserted 1/inserted 1/inserted 1 | $want | $want | n/4/(1 rows)"
+    }
+}
+test "sync: a copy is of its own user" {
+    provide { std.sys.Host } {
+        assert simulated([SERVER, ("l", "", "SET USER bob; SYNC 'DIR/s';"), ("l", "ann", "SELECT 1;"), ("l", "BOB", "CREATE TABLE x (a INT); SET USER bob;")]) == "$MADE | ok/pushed 0 rejected 0 | stopped permission | error: permission/error: permission"
+    }
+}
+test "sync: SYNC needs a server that is an ordinary database and a copy that is new" {
+    provide { std.sys.Host } {
+        assert simulated([
+            SERVER, ("l", "bob", "SYNC 'DIR/none'; SYNC 'DIR/l'; SYNC 'DIR/s';"), ("m", "bob", "SYNC 'DIR/l'; SELECT 1 a;"), ("own", "", "CREATE TABLE t (a INT); SYNC 'DIR/s';"),
+            ("s", "", "BEGIN; SYNC 'DIR/l'; ROLLBACK;"),
+        ]) == "$MADE | error: storage/error: storage/pushed 0 rejected 0 | error: storage/a/1/(1 rows) | ok/error: storage | ok/error: transaction/ok"
+    }
+}
+test "sync: a server that never registered the copy is refused and nothing changes" {
+    provide { std.sys.Host } {
+        assert simulated([
+            SERVER, ("l", "bob", "SYNC 'DIR/s'; DELETE FROM t;"), ("z", "", "CREATE TABLE t (a INT);"), ("y", "ann", "SYNC 'DIR/z';"),
+            ("l", "", "SYNC 'DIR/z'; SELECT COUNT(*) n FROM taulu_pending; SYNC 'DIR/s';"),
+        ]) == "$MADE | pushed 0 rejected 0/deleted 1 | ok | pushed 0 rejected 0 | error: storage/n/1/(1 rows)/pushed 1 rejected 0"
+    }
+}
+test "sync: many pending transactions over a table without a key are not quadratic" {
+    let s = "SYNC 'DIR/s';"
+    for i in 0..2000 { s.push("UPDATE d SET b = 'y' WHERE a = ${i + 1};") }
+    let numbers = "WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 20000) SELECT n, 'x' FROM r"
+    provide { std.sys.Host } {
+        assert simulated([("s", "", "CREATE TABLE d (a INT, b TEXT); CREATE INDEX i ON d (a); INSERT INTO d $numbers;"), ("l", "ann", s), ("l", "", "SYNC 'DIR/s'; SELECT COUNT(*) n FROM d WHERE b = 'y';")]).ends_with(" | pushed 2000 rejected 0/n/2000/(1 rows)")
+    }
+}

@@ -23,12 +23,16 @@ mod lexer;
 mod parser;
 #[path = "../../ranger-rs/src/plan.rs"]
 mod plan;
+#[path = "../../ranger-rs/src/security.rs"]
+mod security;
+#[path = "../../ranger-rs/src/sync.rs"]
+mod sync;
 #[path = "../../ranger-rs/src/value.rs"]
 mod value;
 #[path = "../../ranger-rs/src/window.rs"]
 mod window;
 
 fn run_script(s: &str) -> String {
-    engine::run(s)
+    engine::run(s, "admin")
 }
 include!("../abi.rs");

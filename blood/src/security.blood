@@ -1,0 +1,79 @@
+/// Who may do what: the statements only the owner runs, and the policies that say which rows of a
+/// table the session's user reads and changes.
+namespace taulu
+
+/// What a guard is for: FOR SELECT policies let rows be read, FOR ALL policies read and changed.
+@derive(Copy, Eq)
+pub enum Access { Read, Change }
+
+priv fn denied() -> SqlError { SqlError { kind: .Permission } }
+
+/// Whether the statement is a CREATE or a DROP.
+pub fn defines(s: Statement) -> bool {
+    match s {
+        .CreateTable { .. } | .CreateView { .. } | .CreateIndex { .. } | .CreateRole(_) | .CreateUser { .. } | .CreatePolicy { .. } => true
+        .DropTable(_) | .DropView(_) | .DropIndex(_) | .DropPolicy { .. } => true
+        _ => false
+    }
+}
+
+/// Only the owner changes the schema or the user, and nobody does in a local copy.
+pub fn check_allowed(s: Statement, db: Catalog) fails { SqlError } {
+    if (db.copied || db.user != ADMIN) && (defines(s) || s is .SetUser(_)) { fail denied() }
+}
+
+/// Whether a policy of the table is for one of the session user's roles.
+priv fn is_for_user(p: Policy, db: Catalog) -> bool {
+    if db.users.get_view(db.user) is .Some(u) { p.roles.any { r => u.roles.contains(r) } } else { false }
+}
+
+/// What a row of `table` must pass for the session's user to read it, or to change or add it: nothing
+/// when no rule limits the user, otherwise one condition over the columns of the table.
+pub fn guard(db: Catalog, table: u32, access: Access) -> Vec<Expr> fails { SqlError } {
+    if db.user == ADMIN || db.tables[table].policies.is_empty() { return [] }
+    let out: Vec<Expr> = []
+    for p in db.tables[table].policies {
+        if access == .Change && p.reads_only || !is_for_user(p, db) { continue }
+        let cond = bind_policy(db, table, p.cond)?
+        out = [if out.is_empty() { cond } else { Expr.Bin { op: .Or, a: out[0].clone(), b: cond } }]
+    }
+    if out.is_empty() { [Expr.Lit(.Int(0))] } else { out }
+}
+
+/// The condition of a policy for the session's user; the row is that of the table alone.
+priv fn bind_policy(db: Catalog, table: u32, cond: Ex) -> Expr fails { SqlError } {
+    let b = Binder.new()
+    let scope = Scope.new()
+    let cols = table_cols(db, table)
+    for _ in cols { scope.used.push(false) }
+    scope.sources.push(ScopeSource { name: db.tables[table].name.clone(), offset: 0, cols })
+    b.scopes.push(move scope)
+    let (e, ty) = bind_expr(mut b, db, cond)?
+    need_type(ty, .Int)?
+    e
+}
+
+/// CREATE POLICY with its errors: the table, the name, the roles, then the condition. The
+/// database file does not check again.
+pub fn make_policy(mut db: Catalog, name: str, table: str, reads_only: bool, roles: Vec<str>, cond: Ex, checked: bool) fails { SqlError } {
+    let id = db.table_id(table)?
+    if checked {
+        if has_subquery(cond) { fail SqlError { kind: .Syntax } }
+        if db.policy_at(id, name).is_some() || !db.has_roles(roles) { fail SqlError { kind: .Table } }
+        let _ = bind_policy(db, id, cond)?
+    }
+    db.create_policy(id, name, reads_only, roles, cond)
+}
+
+/// A `Run` for guards, which use no subqueries.
+pub fn guard_run() -> Run { Run.new(Common { temps: [], subs: 0, scans: 0 }) }
+
+/// Fails with `permission` unless the session's user may add each of `rows` to the table.
+pub fn check_rows(db: Catalog, table: u32, rows: Vec<Vec<Value>>) fails { SqlError } {
+    let change = guard(db, table, .Change)?
+    if change.is_empty() { return }
+    let run = guard_run()
+    for row in rows {
+        if !passes_all(change, row, db, mut run)? { fail denied() }
+    }
+}

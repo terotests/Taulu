@@ -1,6 +1,8 @@
 /// The format of the database file: the line `taulu 1`, then one record per committed
 /// transaction, `R <length> <check>\n` and a payload of ops, each ending with `\n`:
-/// `Q <text>` (a CREATE or DROP as written), `+ <table> <value> ...` and `- <table> <value> ...`.
+/// `Q <text>` (a CREATE or DROP as written), `+ <table> <value> ...` and `- <table> <value> ...`,
+/// and those of local copies: `C <id> <user>`, `W <copy> <seq>`, `E <reason>`,
+/// `B <copy> <user> <seq>`, `X <n> <reason> <sql>` and `L <sql>`.
 /// A value is `N`, `I<decimal>` or `T<n>:<n bytes>`.
 namespace taulu
 
@@ -48,7 +50,7 @@ priv fn put_value(v: Value, mut out: std.bytes.Bytes) {
     }
 }
 
-priv fn put_row(sign: u8, table: str, row: Vec<Value>, mut out: std.bytes.Bytes) {
+pub fn put_row(sign: u8, table: str, row: Vec<Value>, mut out: std.bytes.Bytes) {
     out.push_byte(sign)
     out.push_byte(' ')
     out.push_str(table)
@@ -59,27 +61,47 @@ priv fn put_row(sign: u8, table: str, row: Vec<Value>, mut out: std.bytes.Bytes)
     out.push_byte('\n')
 }
 
-/// The record of a transaction that made `changes`.
+/// Adds the op of `letter` with these values to a payload.
+priv fn put_op(letter: u8, values: [Value], mut out: std.bytes.Bytes) {
+    out.push_byte(letter)
+    for v in values {
+        out.push_byte(' ')
+        put_value(v, mut out)
+    }
+    out.push_byte('\n')
+}
+
+/// Adds one op to a payload.
+pub fn put_change(c: Change, mut out: std.bytes.Bytes) {
+    match c {
+        .Define(text) => put_op('Q', [.Text(text.clone())], mut out)
+        .Add { table, row } => put_row('+', table, row, mut out)
+        .Remove { table, row } => put_row('-', table, row, mut out)
+        .Copy { copy, user } => put_op('C', [.Int(copy), .Text(user.clone())], mut out)
+        .Work { copy, seq } => put_op('W', [.Int(copy), .Int(seq)], mut out)
+        .Refused(reason) => put_op('E', [.Text(reason.clone())], mut out)
+        .Snapshot { copy, user, seq } => put_op('B', [.Int(copy), .Text(user.clone()), .Int(seq)], mut out)
+        .Rejected { n, reason, sql } => put_op('X', [.Int(n), .Text(reason.clone()), .Text(sql.clone())], mut out)
+        .Sql(text) => put_op('L', [.Text(text.clone())], mut out)
+    }
+}
+
+/// The record with these ops.
 pub fn encode(changes: [Change]) -> std.bytes.Bytes {
     let payload = std.bytes.Bytes.new()
-    for c in changes {
-        match c {
-            .Define(text) => {
-                payload.push_str("Q ")
-                put_value(.Text(text.clone()), mut payload)
-                payload.push_byte('\n')
-            }
-            .Add { table, row } => put_row('+', table, row, mut payload)
-            .Remove { table, row } => put_row('-', table, row, mut payload)
-        }
-    }
-    let out = std.bytes.Bytes.new()
+    for c in changes { put_change(c, mut payload) }
+    seal(payload.view_of())
+}
+
+/// The record with this payload.
+pub fn seal(payload: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 32)
     out.push_str("R ")
     out.push_u64(payload.len())
     out.push_byte(' ')
-    out.push_u64(checksum(payload.view_of()))
+    out.push_u64(checksum(payload))
     out.push_byte('\n')
-    out.push_bytes(payload.view_of())
+    out.push_bytes(payload)
     out
 }
 
@@ -135,6 +157,36 @@ priv fn Reader.value(mut r: Reader, b: [u8]) -> Value fails { SqlError } {
     }
 }
 
+priv fn Reader.int(mut r: Reader, b: [u8]) -> i64 fails { SqlError } {
+    let .Int(n) = r.value(b)? else { fail storage_error() }
+    n
+}
+
+priv fn Reader.text(mut r: Reader, b: [u8]) -> str fails { SqlError } {
+    let .Text(t) = r.value(b)? else { fail storage_error() }
+    t
+}
+
+/// The op of `letter`, other than `+` and `-`, without its newline.
+priv fn Reader.record_op(mut r: Reader, b: [u8], letter: u8) -> Change fails { SqlError } {
+    match letter {
+        'Q' => .Define(r.text(b)?)
+        'E' => .Refused(r.text(b)?)
+        'L' => .Sql(r.text(b)?)
+        'C' | 'W' | 'B' | 'X' => {
+            let first = r.int(b)?
+            r.expect(b, ' ')?
+            if letter == 'W' { return .Work { copy: first, seq: r.int(b)? } }
+            let text = r.text(b)?
+            if letter == 'C' { return .Copy { copy: first, user: text } }
+            r.expect(b, ' ')?
+            if letter == 'B' { return .Snapshot { copy: first, user: text, seq: r.int(b)? } }
+            .Rejected { n: first, reason: text, sql: r.text(b)? }
+        }
+        _ => fail storage_error()
+    }
+}
+
 /// The name of a table: up to the next space or newline.
 priv fn Reader.name(mut r: Reader, b: [u8]) -> str fails { SqlError } {
     let from = r.at
@@ -150,13 +202,11 @@ pub fn decode(b: [u8]) -> Vec<Change> fails { SqlError } {
     while r.at < b.len() {
         let op = r.byte(b)?
         r.expect(b, ' ')?
-        if op == 'Q' {
-            let .Text(text) = r.value(b)? else { fail storage_error() }
-            out.push(.Define(text))
+        if op != '+' && op != '-' {
+            out.push(r.record_op(b, op)?)
             r.expect(b, '\n')?
             continue
         }
-        if op != '+' && op != '-' { fail storage_error() }
         let table = r.name(b)?
         let row: Vec<Value> = []
         while !r.takes(b, '\n') {
@@ -216,14 +266,14 @@ priv fn Added.cancel(mut a: Added, row: Vec<Value>) -> bool {
     false
 }
 
-/// Applies the changes of rows from `from` on, up to the next `Define` or the end, and tells
+/// Applies the changes of rows from `from` on, up to the next op of another kind or the end, and tells
 /// where it stopped. The `-` and `+` of one table next to each other take one pass over it.
 pub fn apply_rows(mut db: Catalog, changes: [Change], from: u64) -> u64 fails { SqlError } {
     let i = from
     while i < changes.len() {
         let table = match changes[i] {
-            .Define(_) => return i
             .Add { table, .. } | .Remove { table, .. } => table.clone()
+            _ => return i
         }
         let id = db.table_id(table) catch { SqlError { .. } => fail storage_error() }
         let width = db.tables[id].cols.len()
@@ -241,7 +291,7 @@ pub fn apply_rows(mut db: Catalog, changes: [Change], from: u64) -> u64 fails { 
                     if row.len() != width { fail storage_error() }
                     if !added.cancel(row) { gone.push(row.clone()) }
                 }
-                .Define(_) => break
+                _ => break
             }
             i += 1
         }

@@ -9,11 +9,31 @@ pub struct KeyIndex { col: u32, map: Map<Value, u32> }
 /// A CREATE INDEX: the places of the rows by the values of its columns, without the rows that
 /// have NULL in one of them. One that is dropped stays in its place, not `live`, so that the
 /// places of the others do not change; ROLLBACK of the DROP makes it live again.
-pub struct Index { name: str, cols: Vec<u32>, unique: bool, live: bool, map: Map<Vec<Value>, Vec<u32>> }
+pub struct Index { name: str, cols: Vec<u32>, unique: bool, live: bool, map: Map<Vec<Value>, Vec<u32>>, text: u32 }
 
-pub struct TableData { name: str, cols: Vec<ColumnDef>, rows: Vec<Vec<Value>>, keys: Vec<KeyIndex>, indexes: Vec<Index> }
+/// A CREATE POLICY. Its condition is bound when it is used, for the user of that moment.
+pub struct Policy { name: str, reads_only: bool, roles: Vec<str>, cond: Ex, text: u32 }
 
-pub struct View { cols: Vec<str>, q: Query }
+/// `text` here and below is the place of the CREATE among the catalog's `texts`.
+pub struct TableData {
+    name: str
+    cols: Vec<ColumnDef>
+    rows: Vec<Vec<Value>>
+    keys: Vec<KeyIndex>
+    indexes: Vec<Index>
+    policies: Vec<Policy>
+    text: u32
+    /// The places of the rows by the hash of all their values. It is made when rows are looked for
+    /// by their values again and again and no key leads to them, and kept up to date until `forget_places`.
+    places: Map<u64, Vec<u32>>
+    placed: bool
+    /// Whether a pass over the rows has already looked for some by their values.
+    searched: bool
+}
+
+pub struct View { cols: Vec<str>, q: Query, text: u32 }
+
+pub struct User { roles: Vec<str>, text: u32 }
 
 @derive(Copy, Eq)
 pub enum Entry { Table(u32), View(u32), Index { table: u32, at: u32 } }
@@ -24,14 +44,31 @@ pub enum Undo {
     Inserted { table: u32, count: u64 }
     Deleted { table: u32, row: u32, old: Vec<Value> }
     Updated { table: u32, rows: Vec<u32>, old: Vec<Vec<Value>> }
+    RoleMade(str)
+    UserMade(str)
+    /// The latest policy of the table.
+    PolicyMade(u32)
+    PolicyDropped { table: u32, at: u64, policy: Policy }
 }
 
 /// A change as the database file keeps it. A table is named as in the file, in lower case.
 pub enum Change {
-    /// A CREATE or DROP of a table, view or index, as written.
+    /// A CREATE or DROP, as written.
     Define(str)
     Add { table: str, row: Vec<Value> }
     Remove { table: str, row: Vec<Value> }
+    /// Server: a new local copy; its number is 1 + the copies before it.
+    Copy { copy: i64, user: str }
+    /// The first op of a record that a copy made: its transaction `seq`.
+    Work { copy: i64, seq: i64 }
+    /// Server: after `Work`, the reason why that transaction was rejected.
+    Refused(str)
+    /// Local copy: a new snapshot, which replaces everything before it.
+    Snapshot { copy: i64, user: str, seq: i64 }
+    /// Local copy: a transaction that the last SYNC could not put on the server.
+    Rejected { n: i64, reason: str, sql: str }
+    /// Local copy: after `Work`, the statements of the pending transaction.
+    Sql(str)
 }
 
 /// The rows of a WITH query, a view or a subquery in FROM, for one statement.
@@ -47,10 +84,29 @@ pub struct Catalog {
     /// Whether changes are kept in `changes`, as they are with a database file.
     recording: bool
     changes: Vec<Change>
+    /// The user the session runs as; what it may do depends on it.
+    user: str
+    /// Whether this is a local copy of a server, whose schema cannot be changed here.
+    copied: bool
+    roles: Map<str, u32>
+    users: Map<str, User>
+    /// The CREATE statements as written, in the order they ran, also of what is gone.
+    texts: Vec<str>
+    /// The text of the statement that runs now, when it is a CREATE and there is a database file.
+    statement: str
 }
 
+/// The user that owns every database; no rule limits it.
+pub const ADMIN: str = "admin"
+
+/// Whether `name` is one of the tables that the engine fills, which nobody else changes.
+pub fn is_system(name: str) -> bool { name == "taulu_pending" || name == "taulu_rejected" }
+
 pub fn Catalog.new() -> Catalog {
-    Catalog { names: Map.new(), tables: [], views: [], undo: [], open: false, temps: [], recording: false, changes: [] }
+    Catalog {
+        names: Map.new(), tables: [], views: [], undo: [], open: false, temps: [], recording: false, changes: [],
+        user: ADMIN, copied: false, roles: Map.new(), users: Map.new(), texts: [], statement: "",
+    }
 }
 
 priv fn violated() -> SqlError { SqlError { kind: .Constraint } }
@@ -59,13 +115,19 @@ priv fn no_table() -> SqlError { SqlError { kind: .Table } }
 
 pub fn Catalog.entry(c: Catalog, name: str) -> Option<Entry> { c.names.lookup(name) }
 
-/// The number of the table `name`; a view is not one.
+/// The number of the table `name` to change it; a view is not one, nor is a system table.
 pub fn Catalog.table_id(c: Catalog, name: str) -> u32 fails { SqlError } {
-    if c.names.lookup(name) is .Some(e) && e is .Table(id) { return id }
+    if !is_system(name) && c.names.lookup(name) is .Some(e) && e is .Table(id) { return id }
     fail no_table()
 }
 
 priv fn log(mut c: Catalog, move u: Undo) { if c.open { c.undo.push(move u) } }
+
+/// Keeps the text of the CREATE that runs, and gives its place.
+priv fn keep_text(mut c: Catalog) -> u32 {
+    c.texts.push(std.mem.take(mut c.statement))
+    (c.texts.len() - 1).to_u32()
+}
 
 priv fn define(mut c: Catalog, name: str, entry: Entry) fails { SqlError } {
     if c.names.contains(name) { fail no_table() }
@@ -79,12 +141,14 @@ pub fn Catalog.create_table(mut c: Catalog, name: str, cols: Vec<ColumnDef>) fai
     for i in 0..cols.len() {
         if cols[i].unique { keys.push(KeyIndex { col: i.to_u32(), map: Map.new() }) }
     }
-    c.tables.push(TableData { name: name.clone(), cols: cols.clone(), rows: [], keys, indexes: [] })
+    let text = keep_text(mut c)
+    c.tables.push(TableData { name: name.clone(), cols: cols.clone(), rows: [], keys, indexes: [], policies: [], text, places: Map.new(), placed: false, searched: false })
 }
 
 pub fn Catalog.create_view(mut c: Catalog, name: str, cols: Vec<str>, move q: Query) fails { SqlError } {
     define(mut c, name, .View(c.views.len().to_u32()))?
-    c.views.push(View { cols: cols.clone(), q })
+    let text = keep_text(mut c)
+    c.views.push(View { cols: cols.clone(), q, text })
 }
 
 /// Frees the rows of a table, or the index, that no name leads to any more.
@@ -94,6 +158,8 @@ priv fn release(mut c: Catalog, entry: Entry) {
             c.tables[id].rows = []
             c.tables[id].keys = []
             c.tables[id].indexes = []
+            c.tables[id].policies = []
+            forget_places(mut c.tables[id])
         }
         .Index { table, at } => if at.to_u64() < c.tables[table].indexes.len() {
             c.tables[table].indexes[at].live = false
@@ -108,8 +174,9 @@ priv fn forget(mut c: Catalog, name: str, entry: Entry) {
     if c.open { c.undo.push(.Dropped { name: name.clone(), entry }) } else { release(mut c, entry) }
 }
 
-/// DROP TABLE, with the indexes of the table, or DROP VIEW.
+/// DROP TABLE, with the indexes and policies of the table, or DROP VIEW.
 pub fn Catalog.drop_entry(mut c: Catalog, name: str, view_wanted: bool) fails { SqlError } {
+    if is_system(name) { fail no_table() }
     let .Some(entry) = c.names.lookup(name) else { fail no_table() }
     if entry is .Index { .. } || (entry is .View(_)) != view_wanted { fail no_table() }
     if entry is .Table(id) {
@@ -144,7 +211,7 @@ pub fn index_key(ix: Index, row: [Value]) -> Option<Vec<Value>> {
 /// UNIQUE index that the rows already break; the database file does not check again.
 pub fn Catalog.create_index(mut c: Catalog, name: str, table: u32, cols: Vec<u32>, unique: bool, checked: bool) fails { SqlError } {
     if c.names.contains(name) { fail no_table() }
-    let ix = Index { name: name.clone(), cols: cols.clone(), unique, live: true, map: Map.new() }
+    let ix = Index { name: name.clone(), cols: cols.clone(), unique, live: true, map: Map.new(), text: c.texts.len().to_u32() }
     let t = c.tables[table]
     for id in 0..t.rows.len() {
         let .Some(key) = index_key(ix, t.rows[id]) else { continue }
@@ -152,7 +219,71 @@ pub fn Catalog.create_index(mut c: Catalog, name: str, table: u32, cols: Vec<u32
         ix.map.push_entry(key, id.to_u32())
     }
     define(mut c, name, .Index { table, at: t.indexes.len().to_u32() })?
+    let _ = keep_text(mut c)
     c.tables[table].indexes.push(move ix)
+}
+
+pub fn Catalog.create_role(mut c: Catalog, name: str) fails { SqlError } {
+    if name == ADMIN || c.roles.contains(name) { fail no_table() }
+    c.roles.insert(name.clone(), keep_text(mut c))
+    log(mut c, .RoleMade(name.clone()))
+}
+
+pub fn Catalog.create_user(mut c: Catalog, name: str, roles: Vec<str>) fails { SqlError } {
+    if name == ADMIN || c.users.contains(name) || !c.has_roles(roles) { fail no_table() }
+    c.users.insert(name.clone(), User { roles: roles.clone(), text: keep_text(mut c) })
+    log(mut c, .UserMade(name.clone()))
+}
+
+pub fn Catalog.has_roles(c: Catalog, roles: Vec<str>) -> bool { !roles.any { r => !c.roles.contains(r) } }
+
+/// The place of the policy `name` among those of `table`.
+pub fn Catalog.policy_at(c: Catalog, table: u32, name: str) -> Option<u64> { c.tables[table].policies.find_index { p => p.name == name } }
+
+/// CREATE POLICY once its table, name, roles and condition have been checked.
+pub fn Catalog.create_policy(mut c: Catalog, table: u32, name: str, reads_only: bool, roles: Vec<str>, cond: Ex) {
+    let text = keep_text(mut c)
+    c.tables[table].policies.push(Policy { name: name.clone(), reads_only, roles: roles.clone(), cond: cond.clone(), text })
+    log(mut c, .PolicyMade(table))
+}
+
+pub fn Catalog.drop_policy(mut c: Catalog, name: str, table: str) fails { SqlError } {
+    let id = c.table_id(table)?
+    let .Some(at) = c.policy_at(id, name) else { fail no_table() }
+    let policy = c.tables[id].policies.remove(at) catch { NotFound {} => fail no_table() }
+    log(mut c, .PolicyDropped { table: id, at, policy })
+}
+
+/// The numbers of the tables that have a name, without the system tables, in the order they were created.
+pub fn Catalog.live_tables(c: Catalog) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for name in c.names.keys_view() {
+        if c.names.lookup(name) is .Some(e) && e is .Table(id) && !is_system(name) { out.push(id) }
+    }
+    out.sort()
+    out
+}
+
+/// The CREATE statements of every table, index, view, role and policy that exists, and of the
+/// user `user` if it does, in the order they ran.
+pub fn Catalog.definitions(c: Catalog, user: str) -> Vec<str> {
+    let at: Vec<u32> = []
+    for name in c.names.keys_view() {
+        if is_system(name) { continue }
+        let .Some(entry) = c.names.lookup(name) else { continue }
+        at.push(match entry {
+            .Table(id) => c.tables[id].text
+            .View(id) => c.views[id].text
+            .Index { table, at: i } => c.tables[table].indexes[i].text
+        })
+    }
+    for id in c.live_tables() {
+        for p in c.tables[id].policies { at.push(p.text) }
+    }
+    for text in c.roles.values_view() { at.push(text) }
+    if c.users.get_view(user) is .Some(u) { at.push(u.text) }
+    at.sort()
+    at.map { i => c.texts[i].clone() }
 }
 
 /// Adds to `ids` the places of the rows whose values in the columns of index `at` are `key`.
@@ -172,6 +303,7 @@ priv fn has_bad_null(t: TableData, row: Vec<Value>) -> bool {
 
 /// Points the keys and indexes of `row` to its place `id`.
 priv fn add_keys(mut t: TableData, id: u64) {
+    if t.placed { t.places.push_entry(hash_row(t.rows[id]), id.to_u32()) }
     for i in 0..t.keys.len() {
         let col = t.keys[i].col
         let v = t.rows[id][col].clone()
@@ -189,17 +321,24 @@ priv fn drop_keys(mut t: TableData, id: u64) {
         let col = t.keys[i].col
         let _ = t.keys[i].map.remove(t.rows[id][col])
     }
-    let place = id.to_u32()
+    if t.placed {
+        let h = hash_row(t.rows[id])
+        drop_place(mut t.places, h, id.to_u32())
+    }
     for i in 0..t.indexes.len() {
         if !t.indexes[i].live { continue }
-        let .Some(key) = index_key(t.indexes[i], t.rows[id]) else { continue }
-        let left: u64 = 0
-        let _ = t.indexes[i].map.modify(key, { ids =>
-            if ids.find_index({ x => x == place }) is .Some(k) { let _ = try ids.swap_remove(k) }
-            left = ids.len()
-        })
-        if left == 0 { let _ = t.indexes[i].map.remove(key) }
+        if index_key(t.indexes[i], t.rows[id]) is .Some(key) { drop_place(mut t.indexes[i].map, key, id.to_u32()) }
     }
+}
+
+/// Takes `place` out of the places kept under `key`.
+priv fn drop_place<K: Eq + Hash>(mut map: Map<K, Vec<u32>>, key: K, place: u32) {
+    let left: u64 = 0
+    let _ = map.modify(key, { ids =>
+        if ids.find_index({ x => x == place }) is .Some(k) { let _ = try ids.swap_remove(k) }
+        left = ids.len()
+    })
+    if left == 0 { let _ = map.remove(key) }
 }
 
 priv fn pop_rows(mut t: TableData, count: u64) {
@@ -362,18 +501,28 @@ priv fn undo_one(mut c: Catalog, move u: Undo) {
         .Inserted { table, count } => pop_rows(mut c.tables[table], count)
         .Deleted { table, row, old } => put_row_back(mut c.tables[table], row.to_u64(), move old)
         .Updated { table, rows, old } => exchange(mut c.tables[table], rows, mut old)
+        .RoleMade(name) => { let _ = c.roles.remove(name) }
+        .UserMade(name) => { let _ = c.users.remove(name) }
+        .PolicyMade(table) => c.tables[table].policies.truncate(c.tables[table].policies.len() - 1)
+        .PolicyDropped { table, at, policy } => { let _ = try c.tables[table].policies.insert(at, policy) }
     }
 }
 
 /// Applies what a database file says was done to table `table`: removes one row equal to each
 /// of `gone` (NULL equals NULL) in one pass, then adds `added`. Constraints are not checked;
-/// the key indexes are kept up to date. Nothing is logged.
+/// the key indexes are kept up to date. Nothing is logged. From the second time on that no key leads
+/// to the rows they are found without a pass.
 pub fn Catalog.load_rows(mut c: Catalog, table: u32, gone: Vec<Vec<Value>>, move added: Vec<Vec<Value>>) {
     let found = by_key(c.tables[table], gone)
     if found.len() == gone.len() {
         found.sort()
         for i in 0..found.len() { let _ = take_row(mut c.tables[table], found[found.len() - 1 - i].to_u64()) }
+    } else if c.tables[table].searched {
+        for r in gone {
+            if find_row(mut c.tables[table], r) is .Some(id) { let _ = take_row(mut c.tables[table], id.to_u64()) }
+        }
     } else {
+        c.tables[table].searched = true
         let wanted = RowSet.new(c.tables[table].cols.len())
         let counts: Vec<u64> = []
         for r in gone {
@@ -397,6 +546,33 @@ pub fn Catalog.load_rows(mut c: Catalog, table: u32, gone: Vec<Vec<Value>>, move
         c.tables[table].rows.push(move row)
         add_keys(mut c.tables[table], id)
     }
+}
+
+/// The place of one row equal to `row` (NULL equals NULL), through a key when it has one.
+pub fn find_row(mut t: TableData, row: Vec<Value>) -> Option<u32> {
+    for k in t.keys {
+        if is_null(row[k.col]) { continue }
+        let .Some(id) = k.map.lookup(row[k.col]) else { return .None }
+        return if same_row(row, t.rows[id]) { .Some(id) } else { .None }
+    }
+    if !t.placed {
+        for id in 0..t.rows.len() { t.places.push_entry(hash_row(t.rows[id]), id.to_u32()) }
+        t.placed = true
+    }
+    let .Some(ids) = t.places.get_view(hash_row(row)) else { return .None }
+    for id in ids {
+        if same_row(row, t.rows[id]) { return .Some(id) }
+    }
+    .None
+}
+
+/// Frees what `find_row` made, so that later changes do not keep it up to date.
+pub fn Catalog.forget_places(mut c: Catalog) { for t in mut c.tables { forget_places(mut t) } }
+
+priv fn forget_places(mut t: TableData) {
+    if t.placed { t.places = Map.new() }
+    t.placed = false
+    t.searched = false
 }
 
 /// The places of `rows` found by the first key index, without reading the table; fewer when a

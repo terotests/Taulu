@@ -7,6 +7,10 @@ pub struct InSet { set: RowSet, has_null: bool }
 /// Rows of one source by the values of their keys; rows with a NULL key are left out.
 pub struct ScanIndex { table: HashTable, keys: Vec<Value>, ids: Vec<u32> }
 
+/// Whether a row passes the guard of its source, once it has been read.
+@derive(Copy, Eq)
+pub enum Judged { Unread, Passes, Hidden }
+
 /// What a running statement keeps: the rows of the enclosing queries, the results of the
 /// subqueries that run once, and the indexes built for sources that are read again and again.
 pub struct Run {
@@ -15,6 +19,8 @@ pub struct Run {
     sets: Vec<Option<InSet>>
     indexes: Vec<Option<ScanIndex>>
     scanned: Vec<bool>
+    /// For each source with a guard that is read by scanning, what is known of its rows.
+    judged: Vec<Vec<Judged>>
     /// The new rows while a recursive query runs.
     delta: Vec<Vec<Value>>
     /// How many rows were read from tables, to check that an index spares the others.
@@ -22,7 +28,7 @@ pub struct Run {
 }
 
 pub fn Run.new(c: Common) -> Run {
-    let r = Run { outer: [], values: [], sets: [], indexes: [], scanned: [], delta: [], reads: 0 }
+    let r = Run { outer: [], values: [], sets: [], indexes: [], scanned: [], judged: [], delta: [], reads: 0 }
     for _ in 0..c.subs {
         r.values.push(.None)
         r.sets.push(.None)
@@ -30,6 +36,7 @@ pub fn Run.new(c: Common) -> Run {
     for _ in 0..c.scans {
         r.indexes.push(.None)
         r.scanned.push(false)
+        r.judged.push([])
     }
     r
 }

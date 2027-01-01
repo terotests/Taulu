@@ -119,6 +119,38 @@ high.
 | Lines added, with unit tests | 631 | 776 | 1,196 | 785 |
 | Unit tests | 650 | 927 | 567 | 654 |
 
+## Round 6: users, row-level security, offline copies
+
+One agent per language (Opus 5.6), starting from the code of round 5 ([the task](rounds/6-security-sync.md)): roles,
+users and policies, local copies, SYNC with conflicts and retries, and two new modules. SQLite has none
+of it, so the expected answers come from a model in `tests/sync.py`, and for reading through policies
+from SQLite over tables that hold only the visible rows.
+
+Faults found after the agents said they were done:
+
+| | Blood | Ranger .rgr | Ranger .rs | Rust |
+| --- | --- | --- | --- | --- |
+| Hand-made cases wrong, first run | 0 of 49 | 0 of 49 | 0 of 49 | 0 of 49 |
+| Simulations wrong, first run | 0 of 6 | 0 of 6 | 0 of 6 | 0 of 6 |
+| Random databases wrong | 0 of 250 | 0 of 250 | 0 of 250 | 0 of 250 |
+| Found by comparing the versions | 0 | 1 | 0 | 0 |
+
+The one difference was `CREATE ROLE admin`, which the task did not say clearly; `.rgr` allowed it. It now
+fails in all four. The `.rs` and `.rgr` sources gave the same answers on all their other targets
+without changes. To see that the tests can fail, five faults were planted in the Rust version (a repeated
+push not recognized, the server not checking policies, a rejected transaction half applied, hidden rows in a
+copy, a read-only policy that lets change): all five were noticed. How often the agents' own builds and
+tests failed on the way is not known; only tokens, time and tool calls are reported.
+
+| | Blood | Ranger .rgr | Ranger .rs | Rust |
+| --- | --- | --- | --- | --- |
+| Net tokens | 236,000 | 245,000 | 262,000 | 210,000 |
+| Time | 13 min | 15 min | 21 min | 12 min |
+| Tool calls | 31 | 33 | 40 | 22 |
+| Lines added, engine | 875 | 1,345 | 1,488 | 1,143 |
+| Lines added, with unit tests | 1,509 | 1,943 | 2,623 | 1,805 |
+| Unit tests | 767 | 1,130 | 674 | 810 |
+
 ## All rounds
 
 Net tokens with Rust as 1. Round 0 is the mean of five agents, the others one agent each, so
@@ -132,3 +164,4 @@ small differences can be chance.
 | 3: from nothing, with unit tests | 1.5 | 1.3 | 1.7 | 1 |
 | 4: added, with a file layer per target | 1.5 | 1.5 | 1.8 | 1 |
 | 5: indexes | 1.3 | 1.2 | 1.2 | 1 |
+| 6: row-level security, offline copies | 1.1 | 1.2 | 1.2 | 1 |

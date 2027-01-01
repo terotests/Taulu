@@ -358,3 +358,60 @@ fn a_remove_finds_its_row_through_a_unique_index() {
     apply_file(&mut c, &file(vec!["+ n I1 T1:a\n+ n I2 T1:a\n+ n I1 T1:b\n", "- n I2 T1:a\n"]));
     assert_eq!((table(&c, 1), index_contents(&c, 1)), ("1|a 1|b".to_string(), "[1, 0]:1 1".to_string()));
 }
+
+// ---- the ops of copies
+
+/// The kinds and values of the ops of one record, or `torn`.
+fn ops_of(payload: &str) -> string {
+    match Reader::new(&record(payload), 0).next() {
+        Some(ops) => {
+            let mut out: Vec<string> = Vec::new();
+            for op in ops.iter() {
+                let mut s = format!("{}", op.kind as u8 as char);
+                for v in op.row.v.iter() {
+                    s.push_str(&format!(" {}", show(v)));
+                }
+                out.push(s);
+            }
+            out.join(",")
+        }
+        None => "torn".to_string(),
+    }
+}
+
+#[test]
+fn a_value_op_writes_its_letter_and_values() {
+    assert_eq!((value_op(COPY, &row(vec![Value::Int(2), text("ann")])), value_op(REJECTED, &row(vec![text("conflict")]))), ("C I2 T3:ann\n".to_string(), "E T8:conflict\n".to_string()));
+}
+
+#[test]
+fn every_op_of_copies_reads_back() {
+    let all = "C I1 T3:ann\nW I1 I5\nE T8:conflict\nB I1 T3:ann I7\nX I2 T8:conflict T3:a\nb\nL T2:x;\n";
+    assert_eq!(ops_of(all), "C 1 ann,W 1 5,E conflict,B 1 ann 7,X 2 conflict a\nb,L x;");
+}
+
+#[test]
+fn an_op_of_copies_with_other_values_is_refused() {
+    assert_eq!((ops_of("C T1:a I1\n"), ops_of("W I1\n"), ops_of("W I1 I2 I3\n"), ops_of("E N\n"), ops_of("Z\n")), ("torn".to_string(), "torn".to_string(), "torn".to_string(), "torn".to_string(), "torn".to_string()));
+}
+
+#[test]
+fn several_records_are_appended_at_once_after_a_torn_one_is_cut() {
+    let d = crate::vfs::open(&crate::vfs_test::scratch("journal-records"));
+    crate::vfs::append(&d, "taulu 1\nR 9");
+    let two = format!("{}{}", record("+ t I1\n"), record("+ t I2\n"));
+    let end = append_records(&d, 8, &two);
+    assert_eq!((crate::vfs::read(&d, 0), end), (format!("taulu 1\n{}", two), 8 + two.len() as int));
+}
+
+#[test]
+fn a_row_taken_and_given_back_is_found_again() {
+    let mut c = catalog();
+    apply_file(&mut c, &file(vec!["+ n I1 N\n"]));
+    let r = pair(Value::Int(1), Value::Null);
+    let mut a = Applier::new();
+    let first = a.take(&c, 1, &r);
+    let second = a.take(&c, 1, &r);
+    a.give(&c, 1, first, &r);
+    assert_eq!((first, second, a.take(&c, 1, &r)), (0, -1, 0));
+}

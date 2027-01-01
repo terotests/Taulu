@@ -1,0 +1,223 @@
+Import "../src/sync.rgr"
+
+class SyncTest {
+  ; A server in memory: t with a key and an owner, d without a key and policies.
+  ; alice reads and changes her own rows, bob reads all of t and changes none.
+  sfn server:Engine () {
+    def en:Engine (new Engine)
+    def out:string (en.script("CREATE ROLE own; CREATE ROLE see; CREATE USER alice ROLE own; CREATE USER bob ROLE see; CREATE TABLE gone (a INT); CREATE VIEW v AS SELECT a FROM gone; DROP TABLE gone; CREATE TABLE t (id INT PRIMARY KEY, o TEXT NOT NULL, n INT UNIQUE); CREATE TABLE d (a INT, b TEXT); CREATE POLICY p ON t TO own USING (o = CURRENT_USER); CREATE POLICY q ON t FOR SELECT TO see USING (1); CREATE UNIQUE INDEX di ON d (a, b); INSERT INTO t VALUES (1, 'alice', 10), (2, 'bob', 20), (3, 'alice', 30); INSERT INTO d VALUES (1, NULL), (1, NULL), (2, 'x')"))
+    return en
+  }
+  sfn db:Database (en:Engine) {
+    return (unwrap en.db)
+  }
+  sfn rows:string (db:Database name:string) {
+    def c:Catalog (unwrap db.cat)
+    return JournalTest.rows(c name)
+  }
+
+  ; What trying the ops gives, and the rows of t and d after that.
+  sfn tried:string (user:string payload:string) {
+    def d:Database (SyncTest.db(SyncTest.server()))
+    def reason:string (Sync.try(d user Journal.ops(payload 0 (strlen payload))))
+    if (reason == "") { return ("ok " + SyncTest.rows(d "t") + " " + SyncTest.rows(d "d")) }
+    if (SyncTest.rows(d "t") != "1,alice,10;2,bob,20;3,alice,30") { return "t changed" }
+    if (SyncTest.rows(d "d") != "1,NULL;1,NULL;2,x") { return "d changed" }
+    return reason
+  }
+  sfn is:void (t:Check name:string payload:string expected:string) {
+    t.equal(name SyncTest.tried("alice" payload) expected)
+  }
+
+  sfn all:void (t:Check) {
+    SyncTest.trying(t)
+    SyncTest.snapshots(t)
+    SyncTest.pushing(t)
+    SyncTest.reading(t)
+    SyncTest.files(t)
+  }
+
+  sfn trying:void (t:Check) {
+    SyncTest.is(t "a row with equal values is removed and one added" "- t I1 T5:alice I10\n+ t I1 T5:alice I11\n" "ok 1,alice,11;2,bob,20;3,alice,30 1,NULL;1,NULL;2,x")
+    SyncTest.is(t "one of several equal rows is removed" "- d I1 N\n" "ok 1,alice,10;2,bob,20;3,alice,30 1,NULL;2,x")
+    SyncTest.is(t "as many equal rows are removed as there are ops" "- d I1 N\n- d I1 N\n- d I1 N\n" "conflict")
+    SyncTest.is(t "a row added by the transaction can be removed" "+ d I5 N\n- d I5 N\n" "ok 1,alice,10;2,bob,20;3,alice,30 1,NULL;1,NULL;2,x")
+    SyncTest.is(t "- of an unknown table is a conflict" "- z I1\n" "conflict")
+    SyncTest.is(t "+ to an unknown table is a conflict" "+ z I1\n" "conflict")
+    SyncTest.is(t "+ to a view is a conflict" "+ v I1\n" "conflict")
+    SyncTest.is(t "- with another number of columns is a conflict" "- d I1\n" "conflict")
+    SyncTest.is(t "+ with another number of columns is a conflict" "+ d I1 N N\n" "conflict")
+    SyncTest.is(t "- with another type is a conflict" "- d T1:1 N\n" "conflict")
+    SyncTest.is(t "+ with another type is a conflict" "+ d I1 I1\n" "conflict")
+    SyncTest.is(t "- of a row that has changed is a conflict" "- t I1 T5:alice I11\n" "conflict")
+    SyncTest.is(t "- of a row that is gone is a conflict" "- d I9 N\n" "conflict")
+    SyncTest.is(t "- of a row that the user may not change is permission" "- t I2 T3:bob I20\n" "permission")
+    SyncTest.is(t "+ of a row that no policy allows is permission" "+ t I4 T3:bob I40\n" "permission")
+    SyncTest.is(t "permission comes before constraint" "+ t I1 T3:bob I40\n" "permission")
+    SyncTest.is(t "a taken PRIMARY KEY is constraint" "+ t I2 T5:alice I40\n" "constraint")
+    SyncTest.is(t "a taken UNIQUE value is constraint" "+ t I4 T5:alice I20\n" "constraint")
+    SyncTest.is(t "a taken key of a UNIQUE index is constraint" "+ d I2 T1:x\n" "constraint")
+    SyncTest.is(t "NULL in a PRIMARY KEY is constraint" "+ t N T5:alice I40\n" "constraint")
+    SyncTest.is(t "the first op that fails undoes the ones before it" "- t I1 T5:alice I10\n+ t I9 T5:alice I10\n- d I1 N\n+ d I2 T1:x\n" "constraint")
+    SyncTest.is(t "a key is free after the - of its row" "- t I1 T5:alice I10\n- t I3 T5:alice I30\n+ t I3 T5:alice I10\n+ t I1 T5:alice I30\n" "ok 1,alice,30;2,bob,20;3,alice,10 1,NULL;1,NULL;2,x")
+    t.equal("NOT NULL is a constraint for admin too" SyncTest.tried("admin" "+ t I4 N I40\n") "constraint")
+    t.equal("a FOR SELECT policy does not let change" SyncTest.tried("bob" "- t I2 T3:bob I20\n") "permission")
+    t.equal("admin may change every row" SyncTest.tried("admin" "- t I2 T3:bob I20\n") "ok 1,alice,10;3,alice,30 1,NULL;1,NULL;2,x")
+  }
+
+  ; The payload of a snapshot, its Q ops short: only the thing and its name.
+  sfn snapshot:string (user:string) {
+    def d:Database (SyncTest.db(SyncTest.server()))
+    def notes:[string]
+    push notes "X I2 T8:conflict T1:q\n"
+    def p:string (Sync.snapshot(d user 4 9 notes))
+    def rec:JournalRecord (Journal.ops(p 0 (strlen p)))
+    def out:[string]
+    for rec.ops op:JournalOp i {
+      def words:[string]
+      for op.vals v:Value j {
+        push words (Val.show(v))
+      }
+      if (op.kind == 0) {
+        def q:[string] (strsplit op.text " ")
+        def at:int 2
+        if ((itemAt q 1) == "UNIQUE") { at = 3 }
+        push out (itemAt q at)
+      } {
+        push out (op.letter + op.table + ":" + (join words ","))
+      }
+    }
+    return (join out " ")
+  }
+
+  sfn snapshots:void (t:Check) {
+    def schema:string "v t d p q di"
+    t.equal("a snapshot for alice has her rows, her CREATE USER and the schema in order" SyncTest.snapshot("alice") ("B:4,alice,9 X:2,conflict,q own see alice " + schema + " t:1,alice,10 t:3,alice,30 d:1,NULL d:1,NULL d:2,x"))
+    t.equal("a snapshot for bob has the rows of his policy" SyncTest.snapshot("bob") ("B:4,bob,9 X:2,conflict,q own see bob " + schema + " t:1,alice,10 t:2,bob,20 t:3,alice,30 d:1,NULL d:1,NULL d:2,x"))
+    t.equal("a snapshot for an unknown user has no rows of a table with policies" SyncTest.snapshot("eve") ("B:4,eve,9 X:2,conflict,q own see " + schema + " d:1,NULL d:1,NULL d:2,x"))
+    t.equal("a snapshot for admin has every row" SyncTest.snapshot("admin") ("B:4,admin,9 X:2,conflict,q own see " + schema + " t:1,alice,10 t:2,bob,20 t:3,alice,30 d:1,NULL d:1,NULL d:2,x"))
+  }
+
+  ; The pending record number `seq` of copy 1.
+  sfn pending:string (seq:int sql:string ops:string) {
+    def c:Copies (new Copies)
+    c.id = 1
+    c.seq = (seq - 1)
+    return Journal.record((Sync.pendingHead(c sql) + ops))
+  }
+
+  sfn pushing:void (t:Check) {
+    def d:Database (SyncTest.db(SyncTest.server()))
+    def text:string (SyncTest.pending(1 "one" "- t I1 T5:alice I10\n+ t I1 T5:alice I11\n"))
+    text = (text + SyncTest.pending(2 "two" "- t I1 T5:alice I10\n") + SyncTest.pending(3 "three" "+ t I5 T5:alice N\n"))
+    def p:Pushed (Sync.push(d "alice" text))
+    t.equal("accepted and rejected transactions are counted" ((to_string p.accepted) + "," + (to_string p.rejected)) "2,1")
+    t.equal("a rejected transaction is noted with its n, reason and sql" (join p.notes "") "X I2 T8:conflict T3:two\n")
+    def records:string (Journal.record("W I1 I1\n- t I1 T5:alice I10\n+ t I1 T5:alice I11\n"))
+    records = (records + Journal.record("W I1 I2\nE T8:conflict\n") + Journal.record("W I1 I3\n+ t I5 T5:alice N\n"))
+    t.equal("the server writes W with the changes or with the reason" (join p.records "") records)
+    def after:string (SyncTest.rows(d "t"))
+    t.equal("accepted transactions are on the server" after "1,alice,11;2,bob,20;3,alice,30;5,alice,NULL")
+    def again:Pushed (Sync.push(d "alice" text))
+    t.equal("a push repeated counts the same" ((to_string again.accepted) + "," + (to_string again.rejected)) "2,1")
+    t.equal("a push repeated rejects the same" (join again.notes "") (join p.notes ""))
+    t.int("a push repeated writes nothing" (array_length again.records) 0)
+    t.equal("a push repeated changes nothing" SyncTest.rows(d "t") after)
+  }
+
+  ; Takes the ops of a payload into a database.
+  sfn take:void (d:Database payload:string) {
+    def rec:JournalRecord (Journal.ops(payload 0 (strlen payload)))
+    for rec.ops op:JournalOp i {
+      Sync.read(d op 99)
+    }
+  }
+
+  sfn reading:void (t:Check) {
+    def s:Database (new Database)
+    SyncTest.take(s "C I1 T5:alice\nC I2 T3:bob\n")
+    SyncTest.take(s "W I2 I1\n")
+    SyncTest.take(s "W I2 I2\nE T10:constraint\n")
+    def c:Copies (unwrap s.copies)
+    t.yes("a server knows a copy by its id and user" Sync.knows(c 2 "bob"))
+    t.no("a copy of another user is not known" Sync.knows(c 2 "alice"))
+    t.no("a copy with an id that was not given is not known" Sync.knows(c 3 "bob"))
+    t.equal("an accepted transaction is remembered" (unwrap (get c.outcomes "2:1")) "")
+    t.equal("a rejected one is remembered with its reason" (unwrap (get c.outcomes "2:2")) "constraint")
+
+    def l:Database (new Database)
+    SyncTest.take(l "B I7 T5:alice I4\nX I1 T8:conflict T1:a\n")
+    SyncTest.take(l "W I7 I5\nL T1:b\n")
+    def m:Copies (unwrap l.copies)
+    t.equal("a local copy knows its id, user and last seq" ((to_string m.id) + m.user + (to_string m.seq)) "7alice5")
+    t.int("a local copy knows where its pending records begin" m.start 99)
+    t.equal("X fills taulu_rejected" SyncTest.rows(l "taulu_rejected") "1,conflict,a")
+    t.equal("L fills taulu_pending" SyncTest.rows(l "taulu_pending") "1,b")
+    t.equal("the next pending record has the next seq" Sync.pendingHead(m "c") "W I7 I6\nL T1:c\n")
+
+    def d:Database (SyncTest.db(SyncTest.server()))
+    def fresh:Exchange (Sync.exchange(d (new Copies) "bob" ""))
+    t.equal("a new copy is written with C alone" fresh.serverRecords Journal.record("C I1 T3:bob\n"))
+    t.equal("the snapshot of a new copy has seq 0" (substring fresh.snapshot 0 14) "B I1 T3:bob I0")
+    def strange:Exchange (Sync.exchange(d m "alice" ""))
+    t.equal("a copy that the server has not registered is refused" strange.error "storage")
+  }
+
+  sfn run:string (path:string asUser:string script:string) {
+    return (join (strsplit (Engine.runAs(script path asUser)) "\n") "/")
+  }
+  ; A new file with the bytes of another.
+  sfn copyFile:string (from:string name:string) {
+    def to:string (EngineTest.emptied(name))
+    def f:Vfs (new Vfs)
+    if (false == (f.open(to) && f.writeAt(0 EngineTest.content(from)))) { print ("cannot write " + to) }
+    f.close()
+    return to
+  }
+
+  sfn files:void (t:Check) {
+    def s:string (EngineTest.emptied("sync-server.taulu"))
+    def l:string (EngineTest.emptied("sync-local.taulu"))
+    def sync:string ("SYNC '" + s + "'; ")
+    def made:string (SyncTest.run(s "" "CREATE ROLE r; CREATE USER alice ROLE r; CREATE TABLE t (id INT PRIMARY KEY, o TEXT, n INT); CREATE POLICY p ON t TO r USING (o = CURRENT_USER); INSERT INTO t VALUES (1, 'alice', 1), (2, 'bob', 2), (3, 'alice', 3);"))
+    t.equal("the first SYNC brings what the user may read" SyncTest.run(l "alice" (sync + "SELECT id FROM t ORDER BY id;")) "pushed 0 rejected 0/id/1/3/(2 rows)")
+    t.equal("a local copy runs as its user" SyncTest.run(l "" "SELECT CURRENT_USER;") "?/alice/(1 rows)")
+    t.equal("a local copy of another user does not start" SyncTest.run(l "bob" "SELECT 1;") "error: permission")
+    t.equal("the schema and the user of a local copy stay" SyncTest.run(l "" "CREATE TABLE x (a INT); DROP TABLE t; SET USER alice;") "error: permission/error: permission/error: permission")
+    def pending:string "INSERT INTO t VALUES (2, 'alice', 0); UPDATE t SET n = 5 WHERE id = 9; BEGIN; UPDATE t SET n = 30 WHERE id = 3; DELETE FROM t WHERE id = 9; SELECT 1 a; INSERT INTO t VALUES (4, 'alice', 4) ; COMMIT; BEGIN; DELETE FROM t; ROLLBACK; DELETE FROM t WHERE id = 1; "
+    def shown:string "SELECT n, sql FROM taulu_pending ORDER BY n;"
+    def list:string "n|sql/1|INSERT INTO t VALUES (2, 'alice', 0)/2|UPDATE t SET n = 30 WHERE id = 3; INSERT INTO t VALUES (4, 'alice', 4) /3|DELETE FROM t WHERE id = 1/(3 rows)"
+    t.equal("the transactions of a copy are pending, with the statements that changed rows" SyncTest.run(l "" (pending + shown)) ("inserted 1/updated 0/ok/updated 1/deleted 0/a/1/(1 rows)/inserted 1/ok/ok/deleted 4/ok/deleted 1/" + list))
+    t.equal("they are pending in the next run too" SyncTest.run(l "" shown) list)
+    def old:string (SyncTest.copyFile(l "sync-old.taulu"))
+    def other:string (SyncTest.run(s "" "UPDATE t SET n = 100 WHERE id = 1;"))
+    def after:string "SELECT * FROM t ORDER BY id; SELECT n, reason FROM taulu_rejected ORDER BY n; SELECT * FROM taulu_pending;"
+    def expected:string "pushed 1 rejected 2/id|o|n/1|alice|100/3|alice|30/4|alice|4/(3 rows)/n|reason/1|constraint/3|conflict/(2 rows)/n|sql/(0 rows)"
+    t.equal("SYNC pushes, and lists what the server rejected" SyncTest.run(l "" (sync + after)) expected)
+    def bytes:string (EngineTest.content(s))
+    t.equal("SYNC with the old copy gives the same again" SyncTest.run(old "" (sync + after)) expected)
+    t.equal("and leaves the server as it was" EngineTest.content(s) bytes)
+    t.equal("the next SYNC has nothing to push or to list" SyncTest.run(l "" (sync + "SELECT * FROM taulu_rejected;")) "pushed 0 rejected 0/n|reason|sql/(0 rows)")
+    def f:Vfs (new Vfs)
+    def whole:string (EngineTest.content(old))
+    def torn:string (EngineTest.emptied("sync-torn.taulu"))
+    if (f.open(torn)) {
+      f.writeAt(0 (substring whole 0 ((strlen whole) - 5)))
+    }
+    f.close()
+    t.equal("a snapshot that is not whole leaves the copy as before the SYNC" SyncTest.run(torn "" shown) list)
+
+    t.equal("SYNC needs a file" (Engine.run(sync)) "error: storage")
+    t.equal("SYNC in a transaction is an error" SyncTest.run(l "" ("BEGIN; " + sync)) "ok/error: transaction")
+    def fresh:string (EngineTest.emptied("sync-fresh.taulu"))
+    t.equal("SYNC with a file that is not there is an error" SyncTest.run(fresh "" "SYNC 'bin/no-such-file';") "error: storage")
+    t.no("and does not make it" Vfs.exists("bin/no-such-file"))
+    t.equal("SYNC with a local copy is an error" SyncTest.run(fresh "" ("SYNC '" + l + "';")) "error: storage")
+    t.equal("SYNC with the session's own file is an error" SyncTest.run(fresh "" ("SYNC '" + fresh + "';")) "error: storage")
+    t.int("after these the file is still empty" EngineTest.bytes(fresh) 8)
+    t.equal("SYNC of an ordinary database is an error" SyncTest.run(s "" ("SYNC '" + l + "';")) "error: storage")
+    def second:string (EngineTest.emptied("sync-second.taulu"))
+    def made2:string (SyncTest.run(second "" "CREATE TABLE t (a INT);"))
+    t.equal("a copy belongs to one server" SyncTest.run(l "" ("SYNC '" + second + "';")) "error: storage")
+  }
+}

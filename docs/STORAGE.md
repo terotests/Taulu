@@ -47,6 +47,28 @@ Next steps, in the order they pay off:
    typed rows, so that a program keeps the database open, and a small server
    process for clients that cannot share a file.
 
+## Offline copies
+
+Round 6 ([the task](rounds/6-security-sync.md)) uses the same log to move changes between databases. A
+local copy is a database file whose log holds a snapshot of what one user may read, and after it the
+user's own transactions. SYNC tries those on the server one by one, in order, and appends a new
+snapshot. Some choices and their limits:
+
+- **Conflicts are found by row values.** A `-` op names the old row; if the server no longer has it,
+  somebody changed it, and the transaction is rejected whole. What a transaction only read is not
+  checked: a total computed from rows that have changed since is accepted.
+- **The whole snapshot is sent again** at each SYNC. That is right also when a policy changed, but costs
+  the size of what the user may read. Sending only the records after the last SYNC, filtered by the
+  policies, is the next step; a new snapshot is then needed only after a `Q`.
+- **The copy's log grows** by a snapshot per SYNC until there is compaction (below).
+- **A copy belongs to one place.** The server knows a transaction by copy and number. Two devices that
+  work on duplicates of one copy file would use the same numbers, and the server would take the second
+  one's transactions for the first one's. Each device must make its own copy with SYNC.
+- **Row-level security needs a server.** Who can open the server's file can read all of it, and names
+  its own user with `--user`. The policies protect data when a server process holds the file,
+  knows who is asking and sends only snapshots. The `sync` module's server side takes and gives
+  records as bytes for that; the process and the connection are not there yet.
+
 ## Compaction and size
 
 The log grows with every change, also when the same row is updated again and
@@ -83,5 +105,7 @@ and no COOP/COEP headers: a tab that takes the lock reads what the others
 appended, the same way a process does. Where OPFS is missing, IndexedDB can hold
 the records (one entry per record) behind the same `vfs`.
 
-Next, the WebAssembly modules in [wasm/](../wasm) get `vfs` as imports, so the
-same module runs natively (WASI) and in the browser with a JavaScript `vfs`.
+This works now for the Rust, `.rs` and `.rgr` versions: the `-wasi` builds are the whole program compiled
+for WASI, and [wasm/opfs.mjs](../wasm/opfs.mjs) gives them OPFS files and Web Locks in a Worker.
+`tests/browser.mjs` runs an offline copy that way in Chromium, with the tab closed in between and two tabs
+syncing at once. Blood's compiler has no WASI target that we have tried; its module has no files.

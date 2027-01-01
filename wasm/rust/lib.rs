@@ -23,6 +23,10 @@ mod lexer;
 mod parser;
 #[path = "../../rust/src/plan.rs"]
 mod plan;
+#[path = "../../rust/src/security.rs"]
+mod security;
+#[path = "../../rust/src/sync.rs"]
+mod sync;
 #[path = "../../rust/src/value.rs"]
 mod value;
 #[path = "../../rust/src/window.rs"]

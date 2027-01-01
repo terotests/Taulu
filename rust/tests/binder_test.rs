@@ -236,3 +236,34 @@ fn an_index_with_a_column_without_a_key_is_not_used() {
     let Statement::Query(q) = Parser::new("SELECT * FROM u WHERE a = 1 AND c > 2").next_statement().unwrap().unwrap() else { panic!() };
     assert_eq!(bind_query(&c, &q).unwrap().first.joins.steps[0].lookup, None);
 }
+
+// Policies and CURRENT_USER
+/// What a policy `p` on the table for the role `r` with the condition gives.
+fn policy(table: &str, roles: &[&str], cond: &str) -> String {
+    let mut c = catalog();
+    c.create_role("r").unwrap();
+    let sql = format!("CREATE POLICY p ON {} TO {} USING ({})", table, roles.join(", "), cond);
+    let Some(Ok(Statement::CreatePolicy { name, table, roles, cond, .. })) = Parser::new(&sql).next_statement() else {
+        return "no policy".to_string();
+    };
+    bind_policy(&c, &name, &table, &roles, &cond).map_or_else(|e| e.to_string(), |_| "ok".to_string())
+}
+
+/// The kinds of errors of conditions on `t`.
+fn conditions(list: &[&str]) -> Vec<String> {
+    list.iter().map(|cond| policy("t", &["r"], cond)).collect()
+}
+
+case!(conditions_of_policies, conditions(&["a = 1", "t.b = CURRENT_USER", "NULL", "CASE WHEN a > 1 THEN LENGTH(b) END", "b LIKE 'x%' OR a IN (1, 2)"]), ["ok"; 5]);
+case!(an_aggregate_in_a_policy, conditions(&["COUNT(*) > 1", "SUM(a)", "ROW_NUMBER() OVER () = 1"]), ["aggregate"; 3]);
+case!(a_subquery_in_a_policy, conditions(&["(SELECT 1)", "EXISTS (SELECT 1)", "a IN (SELECT 1)", "a = 1 AND COALESCE(1, (SELECT 1))"]), ["syntax"; 4]);
+case!(an_unknown_column_in_a_policy, conditions(&["zz", "t.zz = 1"]), ["column"; 2]);
+case!(a_policy_must_be_int, conditions(&["b", "a + b", "CURRENT_USER"]), ["type"; 3]);
+case!(another_table_in_a_policy, conditions(&["u.c = 1"]), ["table"]);
+case!(a_policy_needs_a_table_and_known_roles, [policy("nope", &["r"], "1"), policy("v", &["r"], "1"), policy("taulu_pending", &["r"], "1"), policy("t", &["r", "q"], "1")], ["table"; 4]);
+case!(current_user_is_a_text_without_a_name, (names("SELECT CURRENT_USER"), types("SELECT CURRENT_USER")), ("?".to_string(), Ok(vec![Type::Text])));
+fails!(current_user_is_no_int, Type, "SELECT CURRENT_USER + 1", "SELECT 1 WHERE CURRENT_USER");
+passes!(current_user_needs_no_group, "SELECT a, CURRENT_USER, COUNT(*) FROM t GROUP BY a");
+fails!(the_engines_tables_are_read_only, Table, "INSERT INTO taulu_pending VALUES (1, 'a')", "UPDATE taulu_rejected SET n = 1", "DELETE FROM taulu_pending");
+case!(the_engines_tables_can_be_read, (names("SELECT * FROM taulu_pending"), names("SELECT * FROM taulu_rejected")), ("n,sql".to_string(), "n,reason,sql".to_string()));
+case!(no_index_on_the_engines_tables, bind_index(&catalog(), "i", "taulu_pending", &["n".to_string()]), Err(Error::Table));

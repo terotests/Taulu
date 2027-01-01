@@ -21,6 +21,7 @@ class Evaluator {
       case EK.InList { return Evaluator.inList(run e env) }
       case EK.Case { return Evaluator.caseWhen(run e env) }
       case EK.CaseOf { return Evaluator.caseOf(run e env) }
+      case EK.User { return (unwrap run.user) }
     }
     return Evaluator.simple(run e env)
   }
@@ -38,6 +39,18 @@ class Evaluator {
       i = (i + 1)
     }
     return true
+  }
+
+  ; Does one of the conditions, those of policies, hold for the row?
+  sfn passesAny:boolean (run:Run list:[PExpr] env:Env) {
+    def n:int (array_length list)
+    def i:int 0
+    while (i < n) {
+      def e:PExpr (itemAt list i)
+      if (Evaluator.passes(run e env)) { return true }
+      i = (i + 1)
+    }
+    return false
   }
 
   sfn arg:Value (run:Run e:PExpr i:int env:Env) {

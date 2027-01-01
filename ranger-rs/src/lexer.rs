@@ -25,7 +25,7 @@ pub struct Token {
     pub end: int,
 }
 
-const KEYWORDS: &str = "create table int text primary key not null unique default drop insert into values select update set where delete from begin commit rollback distinct group by having union all except intersect order asc desc limit offset as cross join inner on left outer is in between and like or case when then else end exists with recursive view over partition rows unbounded preceding current row following index";
+const KEYWORDS: &str = "create table int text primary key not null unique default drop insert into values select update set where delete from begin commit rollback distinct group by having union all except intersect order asc desc limit offset as cross join inner on left outer is in between and like or case when then else end exists with recursive view over partition rows unbounded preceding current row following index role user policy for to using sync current_user";
 
 const FUNCTIONS: &str = "length upper lower substr abs coalesce nullif count sum avg min max row_number rank dense_rank ntile lag lead first_value last_value";
 

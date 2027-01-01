@@ -239,6 +239,13 @@ class Exec {
 
   ; ---- sources ----
 
+  ; Do the policies of the table let the user have the row?
+  sfn visible:boolean (run:Run sp:SourcePlan r:Row) {
+    if (false == sp.guarded) { return true }
+    def none@(optional):Env
+    return Evaluator.passesAny(run sp.guards Exec.envFor(r none))
+  }
+
   ; The rows of a source that pass its own filters.
   sfn rowsOf:[Row] (run:Run sp:SourcePlan outer@(optional):Env) {
     if (!null? sp.rows) {
@@ -269,7 +276,7 @@ class Exec {
     def out:RowList (new RowList)
     def plain:boolean ((array_length sp.filters) == 0)
     for all r:Row i {
-      if r.live {
+      if (r.live && Exec.visible(run sp r)) {
         if (plain || Evaluator.passesAll(run sp.filters Exec.envFor(r outer))) { push out.rows r }
       }
     }
@@ -456,7 +463,7 @@ class Exec {
     }
     for found r:Row j {
       def own:Env (Exec.envFor(r outer))
-      if (Evaluator.passesAll(run sp.filters own)) {
+      if (Exec.visible(run sp r) && Evaluator.passesAll(run sp.filters own)) {
         if ((false == more) || (a == Exec.joinKey(run sp.build own))) { push out r }
       }
     }

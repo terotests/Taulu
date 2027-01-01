@@ -63,6 +63,9 @@ pub struct Step {
     used: Vec<u32>
     left: bool
     scan: u32
+    /// What a row of the source itself must pass to exist for the session's user, before anything
+    /// else looks at it: none or one condition over the source's own columns.
+    guard: Vec<Expr>
     keys: Vec<KeyPair>
     /// The unique column that the only key looks up.
     unique: Option<u32>

@@ -46,6 +46,14 @@ pub enum Statement {
     /// `CREATE [UNIQUE] INDEX name ON table (column, ...)`.
     CreateIndex { name: String, table: String, columns: Vec<String>, unique: bool },
     DropIndex(String),
+    CreateRole(String),
+    CreateUser { name: String, roles: Vec<String> },
+    /// `all` is FOR ALL, otherwise the policy is FOR SELECT.
+    CreatePolicy { name: String, table: String, all: bool, roles: Vec<String>, cond: Expr },
+    DropPolicy { name: String, table: String },
+    SetUser(String),
+    /// `SYNC 'path'`: the path of the server's database file.
+    Sync(String),
     Insert { table: String, columns: Option<Vec<String>>, source: InsertSource },
     Update { table: String, set: Vec<(String, Expr)>, filter: Option<Expr> },
     Delete { table: String, filter: Option<Expr> },
@@ -53,6 +61,25 @@ pub enum Statement {
     Commit,
     Rollback,
     Query(Query),
+}
+
+impl Statement {
+    /// Whether it is a CREATE or a DROP, which the file keeps as written.
+    pub fn is_definition(&self) -> bool {
+        matches!(
+            self,
+            Statement::CreateTable { .. }
+                | Statement::DropTable(_)
+                | Statement::CreateView { .. }
+                | Statement::DropView(_)
+                | Statement::CreateIndex { .. }
+                | Statement::DropIndex(_)
+                | Statement::CreateRole(_)
+                | Statement::CreateUser { .. }
+                | Statement::CreatePolicy { .. }
+                | Statement::DropPolicy { .. }
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -264,6 +291,8 @@ pub struct Over {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
     Literal(Value),
+    /// The name of the session's user.
+    CurrentUser,
     Column(Option<String>, String),
     Neg(Box<Expr>),
     Not(Box<Expr>),
@@ -285,32 +314,44 @@ pub enum Expr {
 }
 
 impl Expr {
+    /// The expressions this one is made of, without those of subqueries.
+    fn parts(&self) -> Vec<&Expr> {
+        match self {
+            Expr::Literal(_) | Expr::CurrentUser | Expr::Column(..) => Vec::new(),
+            Expr::Scalar(_) | Expr::Exists(_) => Vec::new(),
+            Expr::Neg(a) | Expr::Not(a) | Expr::IsNull(a, _) | Expr::InQuery(a, _, _) => vec![a],
+            Expr::And(a, b) | Expr::Or(a, b) | Expr::Binary(_, a, b) | Expr::Like(a, b, _) => {
+                vec![a, b]
+            }
+            Expr::InList(a, list, _) => std::iter::once(&**a).chain(list).collect(),
+            Expr::Between(a, b, c, _) => vec![a, b, c],
+            Expr::Case { operand, whens, other } => {
+                let whens = whens.iter().flat_map(|(w, t)| [w, t]);
+                operand.iter().chain(other).map(|e| &**e).chain(whens).collect()
+            }
+            Expr::Call(_, args) | Expr::Aggregate { args, .. } => args.iter().collect(),
+            Expr::Window { args, over, .. } => {
+                let order = over.order.iter().map(|k| &k.expr);
+                args.iter().chain(&over.partition).chain(order).collect()
+            }
+        }
+    }
+
     /// Whether the expression has an aggregate, or with `windows` a window
     /// function, that belongs to the query the expression is written in.
     pub fn has_aggregate(&self, windows: bool) -> bool {
-        let any = |list: &[Expr]| list.iter().any(|e| e.has_aggregate(windows));
         match self {
-            Expr::Literal(_) | Expr::Column(..) | Expr::Scalar(_) | Expr::Exists(_) => false,
-            Expr::Neg(a) | Expr::Not(a) | Expr::IsNull(a, _) | Expr::InQuery(a, _, _) => {
-                a.has_aggregate(windows)
-            }
-            Expr::And(a, b) | Expr::Or(a, b) | Expr::Binary(_, a, b) | Expr::Like(a, b, _) => {
-                a.has_aggregate(windows) || b.has_aggregate(windows)
-            }
-            Expr::InList(a, list, _) => a.has_aggregate(windows) || any(list),
-            Expr::Between(a, b, c, _) => [a, b, c].iter().any(|e| e.has_aggregate(windows)),
-            Expr::Case { operand, whens, other } => {
-                operand.iter().chain(other).any(|e| e.has_aggregate(windows))
-                    || whens.iter().any(|(w, t)| w.has_aggregate(windows) || t.has_aggregate(windows))
-            }
-            Expr::Call(_, args) => any(args),
             Expr::Aggregate { .. } => true,
-            Expr::Window { args, over, .. } => {
-                windows
-                    || any(args)
-                    || any(&over.partition)
-                    || over.order.iter().any(|k| k.expr.has_aggregate(windows))
-            }
+            Expr::Window { .. } if windows => true,
+            _ => self.parts().iter().any(|e| e.has_aggregate(windows)),
+        }
+    }
+
+    /// Whether a subquery stands in the expression.
+    pub fn has_query(&self) -> bool {
+        match self {
+            Expr::Scalar(_) | Expr::Exists(_) | Expr::InQuery(..) => true,
+            _ => self.parts().iter().any(|e| e.has_query()),
         }
     }
 }

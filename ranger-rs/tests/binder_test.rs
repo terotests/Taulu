@@ -4,7 +4,11 @@ use crate::ast::Statement;
 use crate::binder::Binder;
 use crate::catalog::{Catalog, Column};
 use crate::parser::Parser;
-use crate::plan::{PQuery, PSource};
+use std::rc::Rc;
+
+use crate::ast::Expr;
+use crate::catalog::Policy;
+use crate::plan::{Access, Guard, PExpr, PQuery, PSource};
 use crate::value::{Ty, Value};
 
 fn column(name: &str, ty: Ty, unique: bool) -> Column {
@@ -593,4 +597,113 @@ fn an_equality_on_every_column_of_an_index_uses_it() {
         Err(e) => e,
     };
     assert_eq!(got, "key1 pairs2 filter0 on0 after0");
+}
+
+// ---- users and policies
+
+fn cond(src: &str) -> Rc<Expr> {
+    match Parser::new(&format!("CREATE POLICY p ON t TO r USING ({});", src)).statement() {
+        Ok(Statement::CreatePolicy(p)) => p.cond,
+        _ => panic!("no policy"),
+    }
+}
+
+/// `ok`, or the error that the condition of a policy on `t` has.
+fn policy(src: &str) -> string {
+    match Binder::new().policy(&catalog(), "t", &cond(src)) {
+        Ok(_) => "ok".to_string(),
+        Err(e) => e,
+    }
+}
+
+#[test]
+fn a_condition_of_a_policy_uses_the_columns_of_its_table() {
+    assert_eq!((policy("a > 1 AND t.s = CURRENT_USER"), policy("nope"), policy("t.nope"), policy("u.id")), ("ok".to_string(), "column".to_string(), "column".to_string(), "table".to_string()));
+}
+
+#[test]
+fn a_condition_of_a_policy_is_an_int() {
+    assert_eq!((policy("s"), policy("a || s"), policy("a = s"), policy("NULL")), ("type".to_string(), "type".to_string(), "type".to_string(), "ok".to_string()));
+}
+
+#[test]
+fn an_aggregate_or_window_function_in_a_policy_is_an_aggregate_error() {
+    assert_eq!((policy("COUNT(*) > 1"), policy("RANK() OVER () = 1")), ("aggregate".to_string(), "aggregate".to_string()));
+}
+
+#[test]
+fn a_subquery_anywhere_in_a_policy_is_a_syntax_error() {
+    assert_eq!((policy("a IN (SELECT 1)"), policy("1 + (SELECT 1)"), policy("NOT EXISTS (SELECT 1)"), policy("COALESCE(a, (SELECT 1))")), ("syntax".to_string(), "syntax".to_string(), "syntax".to_string(), "syntax".to_string()));
+}
+
+#[test]
+fn a_policy_needs_a_table() {
+    assert_eq!((Binder::new().policy(&catalog(), "v", &cond("1")).err(), Binder::new().policy(&catalog(), "nope", &cond("1")).err()), (Some("table".to_string()), Some("table".to_string())));
+}
+
+#[test]
+fn current_user_is_a_text() {
+    assert_eq!((cols("SELECT CURRENT_USER AS a, CURRENT_USER;"), check("SELECT CURRENT_USER + 1;")), ("a:Text ?:Text".to_string(), "type".to_string()));
+}
+
+/// The access of ann to `t` with a FOR SELECT and a FOR ALL policy, of which
+/// those in `mine` are hers.
+fn access(mine: Vec<int>) -> Access {
+    let mut c = catalog();
+    c.create_policy(Policy { name: "p".to_string(), on: "t".to_string(), table: 0, all: false, roles: vec![], cond: cond("a = 1") });
+    c.create_policy(Policy { name: "q".to_string(), on: "t".to_string(), table: 0, all: true, roles: vec![], cond: cond("a = 2") });
+    Binder::of(Rc::new(Access { user: "ann".to_string(), guards: vec![] })).access(&c, &mine)
+}
+
+fn counts(g: &Guard) -> (bool, usize, usize) {
+    (g.secured, g.read.len(), g.change.len())
+}
+
+#[test]
+fn a_select_policy_is_for_reading_and_an_all_policy_for_both() {
+    let a = access(vec![0, 1]);
+    assert_eq!((counts(&a.guards[0]), counts(&a.guards[1])), ((true, 2, 1), (false, 0, 0)));
+}
+
+#[test]
+fn a_table_with_only_policies_of_others_is_secured() {
+    assert_eq!(counts(&access(vec![]).guards[0]), (true, 0, 0));
+}
+
+fn secured() -> Binder {
+    Binder::of(Rc::new(access(vec![0])))
+}
+
+#[test]
+fn every_read_of_a_secured_table_gets_the_guard_as_its_first_filter() {
+    let q = match Parser::new("SELECT 1 FROM t WHERE s = 'x';").statement() {
+        Ok(Statement::Select(q)) => secured().query(&catalog(), &q),
+        _ => Err("syntax".to_string()),
+    };
+    let first = match q {
+        Ok(p) => match &p.parts[0].select.sources[0].filter[0] {
+            PExpr::Call(c) => format!("{:?}", c.op),
+            _ => "other".to_string(),
+        },
+        Err(e) => e,
+    };
+    assert_eq!(first, "Or");
+}
+
+#[test]
+fn a_change_of_a_secured_table_has_a_check_and_an_open_one_has_none() {
+    let checks = |src: &str| match Parser::new(src).statement() {
+        Ok(Statement::Update(u)) => secured().change(&catalog(), &u.table, &u.cond, &u.sets).map(|p| p.check.len()),
+        Ok(Statement::Insert(i)) => secured().insert(&catalog(), &i).map(|p| p.check.len()),
+        _ => Err("syntax".to_string()),
+    };
+    assert_eq!((checks("UPDATE t SET a = 1;"), checks("INSERT INTO t VALUES (1, 1, 'x');"), checks("UPDATE u SET b = 1;")), (Ok(1), Ok(1), Ok(0)));
+}
+
+#[test]
+fn a_system_table_is_read_but_not_changed() {
+    let mut c = catalog();
+    c.create_system_table("sys", vec![column("n", Ty::Int, false)]);
+    let got = (check_on(&c, "SELECT n FROM sys;"), check_on(&c, "INSERT INTO sys VALUES (1);"), check_on(&c, "UPDATE sys SET n = 1;"), check_on(&c, "DELETE FROM sys;"), check_on(&c, "CREATE INDEX i ON sys (n);"));
+    assert_eq!(got, ("ok".to_string(), "table".to_string(), "table".to_string(), "table".to_string(), "table".to_string()));
 }

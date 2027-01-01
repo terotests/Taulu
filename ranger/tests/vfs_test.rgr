@@ -34,6 +34,10 @@ class VfsTest {
     t.yes("a file is the same when opened again" (g.open("bin/vfs-test.taulu") && (g.readFrom(0) == "taulu 1\n")))
     g.close()
     t.int("a closed file has no size" g.size() -1)
+    t.yes("a file that is there exists" Vfs.exists("bin/vfs-test.taulu"))
+    t.no("a file that is not there does not" Vfs.exists("bin/vfs-nothing.taulu"))
+    t.no("asking does not make it" Vfs.exists("bin/vfs-nothing.taulu"))
+    t.no("a path without a file name does not" Vfs.exists("bin/"))
     def h:Vfs (new Vfs)
     t.no("a file in a folder that does not exist does not open" h.open("bin/no-such-folder/x.taulu"))
   }

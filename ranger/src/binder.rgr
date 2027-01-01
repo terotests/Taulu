@@ -9,9 +9,12 @@ class Binder {
   def cat:Catalog
   ; the first error found
   def error:string ""
+  ; the tables whose policies limit the user, from Security
+  def rules:AccessMap
 
   Constructor (c:Catalog) {
     cat = c
+    rules = (new AccessMap)
   }
 
   fn fail:void (kind:string) {
@@ -57,6 +60,7 @@ class Binder {
       case EK.InQuery { return this.subquery(e s) }
       case EK.Agg { return this.aggregate(e s) }
       case EK.Win { return this.window(e s) }
+      case EK.User { return this.node(e 2) }
     }
     return this.operation(e s)
   }
@@ -404,6 +408,12 @@ class Binder {
         push b.cols c.name
         push b.types c.ty
       }
+      def a@(optional):Access (rules.of(t.name))
+      if (!null? a) {
+        def ac:Access (unwrap a)
+        sp.guarded = true
+        sp.guards = ac.reads
+      }
       return b
     }
     if (null? e.view) {
@@ -663,6 +673,7 @@ class Binder {
   fn createTable:Table (st:Stmt) {
     def t:Table (new Table)
     t.name = st.name
+    t.text = st.text
     if (cat.exists(st.name)) { this.fail("table") }
     for st.defs d:ColDef i {
       for st.defs d2:ColDef j {
@@ -675,15 +686,19 @@ class Binder {
     return t
   }
 
-  fn createView:View (st:Stmt) {
+  ; `check` is false for a view from the database file: what it reads may have
+  ; been dropped after it was made.
+  fn createView:View (st:Stmt check:boolean) {
     def v:View (new View)
     def noScope@(optional):Scope
     def noCtes@(optional):CteDef
     def q:Query (unwrap st.query)
     v.name = st.name
+    v.text = st.text
     v.cols = st.cols
     v.query = q
     if (cat.exists(st.name)) { this.fail("table") }
+    if (false == check) { return v }
     def p:QueryPlan (this.query(q noScope noCtes))
     this.columnNames(st.cols p)
     return v
@@ -693,24 +708,45 @@ class Binder {
   fn createIndex:Index (st:Stmt) {
     def ix:Index (new Index)
     ix.name = st.name
+    ix.text = st.text
     ix.table = st.table
     ix.unique = st.unique
     if (cat.exists(st.name)) { this.fail("table") }
-    def e:Entry (cat.find(st.table))
-    if (null? e.table) {
-      this.fail("table")
-      return ix
-    }
-    def t:Table (unwrap e.table)
+    def t:Table (this.target(st.table))
+    if (error != "") { return ix }
     ix.cols = (this.places(t st.cols))
     return ix
+  }
+
+  ; The condition of CREATE POLICY, over the row of its table.
+  fn createPolicy:PExpr (st:Stmt) {
+    def t:Table (this.target(st.table))
+    if st.hasQuery { this.fail("syntax") }
+    if (error != "") { return (new PExpr) }
+    def s:Scope (new Scope)
+    push s.sources (this.source(Binder.tableSource(t.name) s))
+    def cond:Expr (unwrap st.cond)
+    def e:PExpr (this.expr(cond s))
+    this.want(e 1)
+    for s.refs r:PExpr i {
+      r.idx = r.col
+    }
+    return e
+  }
+
+  ; A table as a source of its own, by its own name.
+  sfn tableSource:Source (name:string) {
+    def src:Source (new Source)
+    src.name = name
+    src.alias = name
+    return src
   }
 
   fn drop:void (st:Stmt) {
     def e:Entry (cat.find(st.name))
     switch st.kind {
       case SK.DropTable {
-        if (null? e.table) { this.fail("table") }
+        this.target(st.name)
       }
       case SK.DropView {
         if (null? e.view) { this.fail("table") }
@@ -721,13 +757,16 @@ class Binder {
     }
   }
 
+  ; A table that a statement may change: not a view and not a system table.
   fn target:Table (name:string) {
     def e:Entry (cat.find(name))
     if (null? e.table) {
       this.fail("table")
       return (new Table)
     }
-    return (unwrap e.table)
+    def t:Table (unwrap e.table)
+    if t.system { this.fail("table") }
+    return t
   }
 
   ; The places of named columns in a table.
@@ -747,6 +786,7 @@ class Binder {
     def ip:InsertPlan (new InsertPlan)
     def t:Table (this.target(st.name))
     ip.table = t
+    ip.access = (rules.of(t.name))
     def at:[int] (this.places(t st.cols))
     if ((array_length st.cols) == 0) {
       for t.cols c:ColDef i {
@@ -800,10 +840,15 @@ class Binder {
     cp.table = t
     if (error != "") { return cp }
     def s:Scope (new Scope)
-    def src:Source (new Source)
-    src.name = st.name
-    src.alias = st.name
-    push s.sources (this.source(src s))
+    def b:Bound (this.source(Binder.tableSource(t.name) s))
+    push s.sources b
+    cp.access = (rules.of(t.name))
+    if (!null? cp.access) {
+      ; only what the user may change is found, not all that the user can read
+      def own:SourcePlan (unwrap b.plan)
+      def ac:Access (unwrap cp.access)
+      own.guards = ac.changes
+    }
     def jp:JoinPlanner (new JoinPlanner)
     jp.scope = s
     if (!null? st.cond) {

@@ -61,7 +61,7 @@ drops the policies of the table.
 Errors, found before the statement runs, `permission` before every other kind:
 
 - `permission`: as above.
-- `table`: CREATE ROLE or USER of a name that exists (also `admin`), CREATE POLICY of a
+- `table`: CREATE ROLE or USER of a name that exists (neither may be called `admin`), CREATE POLICY of a
   name that the table already has, an unknown table, role or policy name.
 - `aggregate`: an aggregate or window function in `cond`. `syntax`: a subquery in `cond`.
   `column` and `type` as in WHERE (cond is INT).
@@ -83,7 +83,7 @@ CREATE or DROP of them, or of an index or a policy on them, fail with `table`; t
 
 `sql` is the INSERT, UPDATE and DELETE statements of the transaction that printed a
 count above 0, each exactly as written from its first word up to (not including) its
-`;`, joined by `; `. Outside a local copy both tables are empty.
+`;` (white space and comments before the `;` included), joined by `; `. Outside a local copy both tables are empty.
 
 ## 4. Local copies and SYNC
 

@@ -112,7 +112,7 @@ fn path(name: &str) -> String {
 /// What a script prints when run against the file.
 fn run_file(script: &str, path: &str) -> String {
     let mut out = String::new();
-    if let Err(kind) = run_with(script, Some(path), &mut |text| out.push_str(text)) {
+    if let Err(kind) = run_with(script, Some(path), None, &mut |text| out.push_str(text)) {
         out.push_str(&format!("error: {}\n", kind));
     }
     out
@@ -159,8 +159,8 @@ case!(a_change_of_another_process_is_seen, {
     let p = path("others");
     let mut first = String::new();
     let mut second = String::new();
-    run_with("CREATE TABLE t (a INT);", Some(&p), &mut |t| first.push_str(t)).unwrap();
-    run_with("INSERT INTO t VALUES (5);", Some(&p), &mut |t| second.push_str(t)).unwrap();
+    run_with("CREATE TABLE t (a INT);", Some(&p), None, &mut |t| first.push_str(t)).unwrap();
+    run_with("INSERT INTO t VALUES (5);", Some(&p), None, &mut |t| second.push_str(t)).unwrap();
     run_file("SELECT a FROM t;", &p)
 }, "a\n5\n(1 rows)\n");
 
@@ -209,3 +209,88 @@ fn a_unique_index_read_from_the_file_is_not_checked_again() {
     std::fs::write(&p, [crate::journal::HEADER.to_vec(), crate::journal::record(&ops)].concat()).unwrap();
     assert_eq!(run_file("DROP INDEX u; SELECT COUNT(*) AS n FROM t;", &p), "ok\nn\n2\n(1 rows)\n");
 }
+
+// Users and policies
+const USERS: &str = "CREATE ROLE r; CREATE USER ann ROLE r; CREATE TABLE p (id INT PRIMARY KEY, own TEXT NOT NULL, n INT);
+    INSERT INTO p VALUES (1, 'ann', 1), (2, 'bo', 2), (3, 'bo', 30); CREATE POLICY mine ON p TO r USING (own = CURRENT_USER); CREATE POLICY high ON p FOR SELECT TO r USING (n > 20); SET USER ann;";
+
+/// What the statements print as `ann` after `USERS`.
+fn as_ann(script: &str) -> String {
+    run(&format!("{}{}", USERS, script)).replacen("ok\nok\nok\ninserted 3\nok\nok\nok\n", "", 1)
+}
+
+macro_rules! as_ann {
+    ($name:ident, $script:expr, $want:expr) => {
+        case!($name, as_ann($script), $want.to_string());
+    };
+}
+
+as_ann!(a_user_reads_the_rows_of_the_policies, "SELECT id FROM p ORDER BY id; SELECT CURRENT_USER AS u;", "id\n1\n3\n(2 rows)\nu\nann\n(1 rows)\n");
+as_ann!(update_and_delete_leave_other_rows_alone, "UPDATE p SET n = 50; DELETE FROM p WHERE id > 1; SELECT id, n FROM p ORDER BY id;", "updated 1\ndeleted 0\nid|n\n1|50\n3|30\n(2 rows)\n");
+as_ann!(a_row_that_would_leave_the_user_is_permission, "UPDATE p SET own = 'bo'; INSERT INTO p VALUES (4, 'ann', 1), (5, 'bo', 1); SELECT id, own FROM p ORDER BY id;", "error: permission\nerror: permission\nid|own\n1|ann\n3|bo\n(2 rows)\n");
+as_ann!(permission_comes_before_constraint, "INSERT INTO p VALUES (1, 'bo', 1); INSERT INTO p VALUES (1, NULL, 1); UPDATE p SET id = 2, own = 'x';", "error: permission\n".repeat(3));
+as_ann!(constraints_see_hidden_rows, "INSERT INTO p VALUES (2, 'ann', 1); UPDATE p SET id = 2;", "error: constraint\n".repeat(2));
+as_ann!(insert_select_reads_as_the_user, "INSERT INTO p SELECT id + 10, CURRENT_USER, n FROM p;", "inserted 2\n");
+as_ann!(only_admin_defines, "CREATE TABLE p (a INT); DROP TABLE nope; CREATE POLICY x ON p TO r USING (EXISTS (SELECT 1)); DROP POLICY mine ON p; SET USER admin; BEGIN; SET USER bo; ROLLBACK;",
+    "error: permission\n".repeat(5) + "ok\nerror: permission\nok\n");
+script!(set_user_in_a_transaction, "BEGIN; SET USER ann; ROLLBACK; SET USER ann; SELECT CURRENT_USER AS u;", "ok\nerror: transaction\nok\nok\nu\nann\n(1 rows)\n");
+script!(sync_without_a_file_is_storage, "SYNC 'x'; BEGIN; SYNC 'x';", "error: storage\nok\nerror: storage\n");
+script!(rollback_undoes_roles_users_and_policies, "CREATE TABLE t (a INT); CREATE ROLE r; BEGIN; CREATE ROLE s; CREATE USER u ROLE s; CREATE POLICY p ON t TO r USING (1); ROLLBACK; CREATE USER u ROLE s; CREATE ROLE s; CREATE USER u ROLE s; DROP POLICY p ON t;",
+    "ok\n".repeat(7) + "error: table\nok\nok\nerror: table\n");
+
+const USER_PARTS: [&str; 3] = [
+    "CREATE ROLE r; CREATE USER ann ROLE r; CREATE TABLE p (id INT, own TEXT); CREATE POLICY a ON p TO r USING (own = CURRENT_USER); INSERT INTO p VALUES (1, 'ann'), (2, 'bo');",
+    "CREATE POLICY b ON p FOR SELECT TO r USING (id = 2); DROP POLICY b ON p; CREATE ROLE r; CREATE USER ann; CREATE POLICY a ON p TO r USING (1);",
+    "SET USER ann; SELECT id FROM p; INSERT INTO p VALUES (3, 'bo');",
+];
+
+#[test]
+fn a_script_with_users_run_in_parts_against_one_file_gives_what_it_gives_in_one_run() {
+    let file = path("user-parts");
+    let parts: String = USER_PARTS.iter().map(|part| run_file(part, &file)).collect();
+    assert_eq!(parts, run(&USER_PARTS.join("")));
+}
+
+// Local copies
+/// Runs the script on the file as the user.
+fn run_as(script: &str, path: &str, user: &str) -> String {
+    let mut out = String::new();
+    if let Err(kind) = run_with(script, Some(path), Some(user), &mut |text| out.push_str(text)) {
+        out.push_str(&format!("error: {}\n", kind));
+    }
+    out
+}
+
+/// The path of a local copy of `ann`, of a server with `USERS`.
+fn copy(name: &str) -> (String, String) {
+    let server = path(name);
+    run_file(USERS, &server);
+    let local = server.replace("db.taulu", "ann.taulu");
+    assert_eq!(run_as(&format!("SYNC '{}';", server), &local, "ann"), "pushed 0 rejected 0\n");
+    (server, local)
+}
+
+case!(pending_lists_the_statements_that_changed_rows, {
+    let (_, local) = copy("pending");
+    run_file("BEGIN; INSERT INTO p VALUES (7, 'ann', 1) ; DELETE FROM p WHERE id = 99; UPDATE p SET n = 2 WHERE id = 7; COMMIT; BEGIN; DELETE FROM p; ROLLBACK; DELETE FROM p WHERE id = 99; DELETE FROM p; SELECT * FROM taulu_pending;", &local).split_once("n|sql\n").unwrap().1.to_string()
+}, "1|INSERT INTO p VALUES (7, 'ann', 1) ; UPDATE p SET n = 2 WHERE id = 7\n2|DELETE FROM p\n(2 rows)\n".to_string());
+case!(a_local_copy_keeps_its_schema_and_user, { let (_, local) = copy("fixed"); run_file("CREATE TABLE x (a INT); DROP TABLE p; SET USER admin; SELECT CURRENT_USER AS u;", &local) }, "error: permission\n".repeat(3) + "u\nann\n(1 rows)\n");
+case!(a_local_copy_of_another_user_runs_nothing, { let (_, local) = copy("another"); (run_as("SELECT 1;", &local, "bo"), run_as("SELECT 1 AS a;", &local, "ANN")) }, ("error: permission\n".to_string(), "a\n1\n(1 rows)\n".to_string()));
+case!(sync_in_a_transaction, { let (server, local) = copy("open-sync"); run_file(&format!("BEGIN; SYNC '{}'; COMMIT;", server), &local) }, "ok\nerror: transaction\nok\n");
+case!(sync_brings_the_changes_of_others, {
+    let (server, local) = copy("others-sync");
+    run_file("UPDATE p SET n = 99 WHERE id = 3; DROP POLICY high ON p; CREATE TABLE late (a INT); INSERT INTO late VALUES (5);", &server);
+    run_file(&format!("SYNC '{}'; SELECT id FROM p; SELECT a FROM late;", server), &local)
+}, "pushed 0 rejected 0\nid\n1\n(1 rows)\na\n5\n(1 rows)\n");
+case!(the_first_change_that_reaches_the_server_stands, {
+    let (server, local) = copy("first");
+    run_file("UPDATE p SET n = 5 WHERE id = 1;", &local);
+    run_file("UPDATE p SET n = 6 WHERE id = 1;", &server);
+    run_file(&format!("SYNC '{}'; SELECT * FROM taulu_rejected; SELECT n FROM p WHERE id = 1;", server), &local)
+}, "pushed 0 rejected 1\nn|reason|sql\n1|conflict|UPDATE p SET n = 5 WHERE id = 1\n(1 rows)\nn\n6\n(1 rows)\n");
+case!(a_view_whose_table_is_gone_comes_along, {
+    let (server, local) = copy("view");
+    run_file("CREATE TABLE gone (a INT); CREATE VIEW v AS SELECT a FROM gone; DROP TABLE gone;", &server);
+    let script = format!("SYNC '{}'; SELECT * FROM v; DROP VIEW v;", server);
+    (run_file(&script, &local), run_file("SELECT * FROM v; DROP VIEW v;", &server))
+}, ("pushed 0 rejected 0\nerror: table\nerror: permission\n".to_string(), "error: table\nok\n".to_string()));

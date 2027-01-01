@@ -1,7 +1,7 @@
 use super::*;
 use crate::ast::{InsertSource as Given, Statement};
 use crate::binder;
-use crate::catalog::View;
+use crate::catalog::{Policy, View};
 use crate::parser::Parser;
 
 /// Creates the tables and views of a script and adds its VALUES.
@@ -9,6 +9,7 @@ pub fn catalog(script: &str) -> Catalog {
     let mut catalog = Catalog::default();
     let mut parser = Parser::new(script);
     while let Some(statement) = parser.next_statement() {
+        catalog.set_statement(parser.statement_text());
         match statement.unwrap() {
             Statement::CreateTable { name, columns } => {
                 catalog.create_table(&name, binder::bind_columns(&columns).unwrap()).unwrap()
@@ -28,6 +29,13 @@ pub fn catalog(script: &str) -> Catalog {
                 let places = binder::bind_index(&catalog, &name, &table, &columns).unwrap();
                 catalog.create_index(&name, &table, places, unique, true).unwrap()
             }
+            Statement::CreateRole(name) => catalog.create_role(&name).unwrap(),
+            Statement::CreateUser { name, roles } => catalog.create_user(&name, roles).unwrap(),
+            Statement::CreatePolicy { name, table, all, roles, cond } => {
+                let cond = Rc::new(binder::bind_policy(&catalog, &name, &table, &roles, &cond).unwrap());
+                catalog.create_policy(&table, Policy { name, all, roles, cond }).unwrap()
+            }
+            Statement::SetUser(name) => catalog.set_user(&name),
             other => panic!("not for setting up: {:?}", other),
         }
     }
@@ -263,7 +271,7 @@ fn places(filter: &str) -> Vec<u32> {
     let Some(Ok(Statement::Delete { table, filter })) =
         Parser::new(&format!("DELETE FROM p WHERE {}", filter)).next_statement() else { panic!("no DELETE") };
     let plan = binder::bind_update(&c, &table, &[], &filter).unwrap();
-    matching(&table, &plan.joins, &c).unwrap().iter().map(|(p, _)| *p).collect()
+    matching(&table, &plan, &c).unwrap().iter().map(|(p, _)| *p).collect()
 }
 
 case!(matching_finds_a_key, places("id = 1 + 1"), vec![1]);
@@ -366,7 +374,7 @@ fn big_places(indexes: &str, filter: &str) -> (Vec<u32>, usize) {
         Parser::new(&format!("DELETE FROM big WHERE {}", filter)).next_statement() else { panic!("no DELETE") };
     let plan = binder::bind_update(&c, &table, &[], &filter).unwrap();
     let before = c.table("big").unwrap().rows_read();
-    let mut places: Vec<u32> = matching(&table, &plan.joins, &c).unwrap().iter().map(|(p, _)| *p).collect();
+    let mut places: Vec<u32> = matching(&table, &plan, &c).unwrap().iter().map(|(p, _)| *p).collect();
     places.sort();
     (places, c.table("big").unwrap().rows_read() - before)
 }
@@ -377,3 +385,32 @@ fn matching_finds_rows_through_an_index() {
     let (slow, _) = big_places("", "k = 7 AND v < 4");
     assert_eq!((fast == slow, fast.is_empty(), read), (true, false, 20));
 }
+
+// Row-level security
+const GUARDED: &str = "
+    CREATE ROLE r; CREATE USER ann ROLE r; CREATE USER bo;
+    CREATE TABLE t (id INT PRIMARY KEY, g INT, own TEXT); CREATE INDEX tg ON t (g);
+    INSERT INTO t VALUES (1, 1, 'ann'), (2, 1, 'bo'), (3, 2, 'ann'), (4, 2, 'bo'), (5, 3, 'bo');
+    CREATE TABLE o (tid INT, v INT); INSERT INTO o VALUES (1, 10), (2, 20), (3, 30), (9, 90);
+    CREATE VIEW v AS SELECT id, g FROM t;
+    CREATE POLICY mine ON t TO r USING (own = CURRENT_USER); SET USER ann;";
+
+fn guarded(sql: &str) -> String {
+    set_in(&catalog(GUARDED), sql)
+}
+
+case!(a_scan_gives_the_rows_the_user_may_read, guarded("SELECT id FROM t"), "1 3");
+case!(a_lookup_by_key_finds_no_hidden_row, guarded("SELECT (SELECT g FROM t WHERE id = 1), (SELECT g FROM t WHERE id = 2)"), "1|NULL");
+case!(a_lookup_by_an_index_finds_no_hidden_row, guarded("SELECT id FROM t WHERE g = 1"), "1");
+case!(aggregates_see_the_readable_rows, guarded("SELECT COUNT(*), MAX(id) FROM t"), "2|3");
+case!(a_join_by_key_sees_the_readable_rows, guarded("SELECT v, id FROM o LEFT JOIN t ON id = tid"), "10|1 20|NULL 30|3 90|NULL");
+case!(a_join_by_another_column_sees_the_readable_rows, guarded("SELECT v, t.own FROM o JOIN t ON t.id + 0 = o.tid"), "10|ann 30|ann");
+case!(a_nested_loop_sees_the_readable_rows, guarded("SELECT x.id, y.id FROM t x JOIN t y ON x.id < y.id"), "1|3");
+case!(a_cross_join_sees_the_readable_rows, guarded("SELECT COUNT(*) FROM o, t"), "8");
+case!(a_view_runs_as_its_user, guarded("SELECT id FROM v"), "1 3");
+case!(a_with_query_sees_the_readable_rows, guarded("WITH x AS (SELECT id FROM t) SELECT id FROM x"), "1 3");
+case!(subqueries_see_the_readable_rows, guarded("SELECT tid FROM o WHERE tid IN (SELECT id FROM t) AND EXISTS (SELECT 1 FROM t WHERE id > tid)"), "1");
+case!(a_correlated_subquery_sees_the_readable_rows, guarded("SELECT v, (SELECT COUNT(*) FROM t WHERE t.id + 1 > o.tid) FROM o"), "10|2 20|1 30|1 90|0");
+case!(a_hidden_row_is_hidden_before_the_where_runs, guarded("SELECT id FROM t WHERE id = 2 OR (SELECT a.id FROM t a WHERE a.own = t.own AND a.id < 3) = 1"), "1 3");
+case!(a_user_without_a_role_sees_nothing, { let mut c = catalog(GUARDED); c.set_user("bo"); list_in(&c, "SELECT COUNT(*) FROM t") }, "0");
+case!(each_row_is_read_once_under_a_policy, { let c = catalog(GUARDED); list_in(&c, "SELECT id FROM t"); c.table("t").unwrap().rows_read() }, 5);

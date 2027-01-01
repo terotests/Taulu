@@ -93,3 +93,28 @@ fn the_exclusive_lock_is_free_after_the_shared_ones_are_let_go() {
     unlock(&a);
     assert_eq!((lock(&b, true), unlock(&b)), (true, true));
 }
+
+#[test]
+fn open_existing_does_not_create_a_file() {
+    let path = scratch("vfs-existing-none");
+    assert_eq!((open_existing(&path).fd, std::path::Path::new(&path).exists()), (-1, false));
+}
+
+#[test]
+fn open_existing_reads_and_appends_to_a_file_that_is_there() {
+    let path = scratch("vfs-existing");
+    append(&open(&path), "ab");
+    let d = open_existing(&path);
+    append(&d, "c");
+    assert_eq!(read(&d, 0), "abc");
+}
+
+#[test]
+fn a_closed_file_lets_go_of_its_lock() {
+    let path = scratch("vfs-close");
+    let a = open(&path);
+    lock(&a, true);
+    let closed = close(&a);
+    let b = open(&path);
+    assert_eq!((closed, lock(&b, true), unlock(&b)), (true, true, true));
+}

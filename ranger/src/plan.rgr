@@ -39,6 +39,7 @@ class HashTable {
 
 ; What kind of source: 0 table, 1 query, 2 WITH name, 3 the new rows of a
 ; recursive WITH name.
+; `guarded`: the user reads only the rows that one of the guards holds for.
 class SourcePlan {
   def kind:int 0
   def table@(optional):Table
@@ -46,6 +47,8 @@ class SourcePlan {
   def cte@(optional):CtePlan
   def width:int 0
   def left:boolean false
+  def guarded:boolean false
+  def guards:[PExpr]
   ; gives the same rows all through the statement
   def stable:boolean true
   ; conditions on the row of this source alone
@@ -138,6 +141,25 @@ class CtePlan {
   def fresh:[Row]
 }
 
+; What a user may do with a table that has policies: read the rows that one of
+; `reads` holds for, and change those that one of `changes` holds for. The
+; conditions are over the row of the table.
+class Access {
+  def reads:[PExpr]
+  def changes:[PExpr]
+}
+
+; The tables whose policies limit the user.
+class AccessMap {
+  def tables:[string:Access]
+
+  fn of@(optional):Access (table:string) {
+    def none@(optional):Access
+    if (false == (has tables ("t:" + table))) { return none }
+    return (get tables ("t:" + table))
+  }
+}
+
 class PExprList {
   def items:[PExpr]
 }
@@ -148,6 +170,8 @@ class InsertPlan {
   def places:[int]
   def rows:[PExprList]
   def query@(optional):QueryPlan
+  ; what the new rows have to fulfil, in ChangePlan too
+  def access@(optional):Access
 }
 
 ; UPDATE and DELETE: `rows` finds the rows.
@@ -156,6 +180,7 @@ class ChangePlan {
   def rows:SelectPlan
   def cols:[int]
   def sets:[PExpr]
+  def access@(optional):Access
 }
 
 ; ---- running ----
@@ -166,9 +191,14 @@ class Env {
   def outer@(optional):Env
 }
 
-; "" or the error that stopped the statement.
+; "" or the error that stopped the statement, and the value of CURRENT_USER.
 class Run {
   def error:string ""
+  def user:Value
+
+  Constructor (name:string) {
+    user = (Val.text(name))
+  }
 }
 
 ; ---- while binding ----

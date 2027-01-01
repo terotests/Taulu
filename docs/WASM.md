@@ -11,6 +11,15 @@ Each call starts from an empty database. `tests/run.py` runs the modules with th
 other builds. `scripts/build.sh` makes two of each: `taulu.wasm` for speed (`-O3`) and
 `taulu-small.wasm` for size (`-Oz`).
 
+## With database files
+
+`rust-wasi`, `rangerrs-wasi` and `ranger-wasi` are the program itself, with the database file, `--user` and SYNC, for
+WASI (`wasm32-wasip1`). `wasm/wasi.mjs` gives it the few system calls it makes; `wasm/wasi-run.mjs` runs it in
+Node, and `wasm/opfs.mjs` in a browser's Worker, with files in OPFS and Web Locks as file locks:
+
+    const run = taulu(bytes);          // in a Worker
+    await run("SYNC 'server.taulu'; SELECT COUNT(*) AS n FROM sales;", 'my.taulu', { user: 'alice', server: 'server.taulu' });
+
 ## Sizes
 
 From `bench/size.mjs`. 1 kB is 1,000 bytes. Native programs are stripped; gzip and brotli are

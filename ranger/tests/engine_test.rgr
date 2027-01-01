@@ -43,6 +43,7 @@ class EngineTest {
   sfn all:void (t:Check) {
     EngineTest.round4(t)
     EngineTest.round5(t)
+    EngineTest.round6(t)
     EngineTest.is(t "an empty script prints nothing" " ; -- nothing\n ;" "")
     EngineTest.is(t "a query prints names, rows and their number" "SELECT 1 a, NULL, 'x y';" "a|?|?/1|NULL|x y/(1 rows)")
     EngineTest.is(t "a query without rows prints its names" "SELECT 1 a WHERE 0;" "a/(0 rows)")
@@ -126,6 +127,39 @@ class EngineTest {
     t.equal("a torn last record is ignored" EngineTest.stored(p4 "SELECT n FROM b;") "n/1/(1 rows)")
     def again:string (EngineTest.stored(p4 "INSERT INTO b VALUES (2);"))
     t.equal("the next commit cuts a torn record away" EngineTest.stored(p4 "SELECT n FROM b ORDER BY n;") "n/1/2/(2 rows)")
+  }
+
+  ; The same as alice, who may read the rows of t with s = 'a' or n = 20, and
+  ; change those with s = 'a'; 3 and 4 are hers, 1 and 2 as in `after`.
+  sfn alice:void (t:Check name:string script:string expected:string) {
+    def setup:string "INSERT INTO t VALUES (3, 30, 'b'), (4, 40, 'a'); CREATE ROLE r; CREATE USER alice ROLE r; CREATE POLICY p ON t TO r USING (s = 'a'); CREATE POLICY q ON t FOR SELECT TO r USING (n = 20); CREATE VIEW v AS SELECT COUNT(*) c FROM t; CREATE TABLE u (a INT); SET USER alice; "
+    EngineTest.after(t name (setup + script) ("inserted 2/ok/ok/ok/ok/ok/ok/ok/" + expected))
+  }
+
+  sfn round6:void (t:Check) {
+    EngineTest.is(t "the user is admin until SET USER" "SELECT CURRENT_USER a; SET USER Bob; SELECT CURRENT_USER a;" "a/admin/(1 rows)/ok/a/bob/(1 rows)")
+    t.equal("the user can be given at the start" (join (strsplit (Engine.runAs("SELECT CURRENT_USER a;" "" "ALICE")) "\n") "/") "a/alice/(1 rows)")
+    EngineTest.alice(t "a query shows only rows that a policy holds for" "SELECT id FROM t ORDER BY id;" "id/1/2/4/(3 rows)")
+    EngineTest.alice(t "a view runs as the user who uses it" "SELECT c FROM v;" "c/3/(1 rows)")
+    EngineTest.alice(t "INSERT SELECT reads only what the user may" "INSERT INTO u SELECT id FROM t; SELECT SUM(a) FROM u;" "inserted 3/?/7/(1 rows)")
+    EngineTest.alice(t "UPDATE leaves other rows alone and does not count them" "UPDATE t SET n = n + 1; SELECT id, n FROM t ORDER BY id;" "updated 2/id|n/1|11/2|20/4|41/(3 rows)")
+    EngineTest.alice(t "DELETE leaves other rows alone and does not count them" "DELETE FROM t; SELECT id FROM t;" "deleted 2/id/2/(1 rows)")
+    EngineTest.alice(t "the subqueries of DELETE see only what the user may read" "DELETE FROM t WHERE (SELECT COUNT(*) FROM t) = 3;" "deleted 2")
+    EngineTest.alice(t "INSERT of a row that no policy allows is permission" "INSERT INTO t VALUES (5, 1, 'a'), (6, 1, 'b'); SELECT COUNT(*) FROM t;" "error: permission/?/3/(1 rows)")
+    EngineTest.alice(t "UPDATE to a row that no policy allows is permission" "UPDATE t SET s = 'b' WHERE id = 1; SELECT s FROM t WHERE id = 1;" "error: permission/s/a/(1 rows)")
+    EngineTest.alice(t "permission comes before constraint" "INSERT INTO t VALUES (1, 1, 'b');" "error: permission")
+    EngineTest.alice(t "the key of a hidden row is taken" "INSERT INTO t VALUES (3, 1, 'a');" "error: constraint")
+    EngineTest.alice(t "only admin changes the schema, the rights and the user" "CREATE TABLE t (a INT); DROP VIEW nope; CREATE ROLE r; DROP POLICY p ON t; SET USER admin;" "error: permission/error: permission/error: permission/error: permission/error: permission")
+    EngineTest.alice(t "a table without policies is open to all" "INSERT INTO u VALUES (1); UPDATE u SET a = 2; DELETE FROM u;" "inserted 1/updated 1/deleted 1")
+    EngineTest.is(t "SET USER in a transaction is an error" "BEGIN; SET USER bob; ROLLBACK;" "ok/error: transaction/ok")
+    EngineTest.is(t "ROLLBACK undoes roles, users and policies" "CREATE TABLE t (a INT); BEGIN; CREATE ROLE r; CREATE USER u ROLE r; CREATE POLICY p ON t TO r USING (1); ROLLBACK; CREATE ROLE r; CREATE USER u; DROP POLICY p ON t;" "ok/ok/ok/ok/ok/ok/ok/ok/error: table")
+    EngineTest.is(t "DROP TABLE drops its policies" "CREATE ROLE r; CREATE TABLE t (a INT); CREATE POLICY p ON t TO r USING (a = 1); DROP TABLE t; CREATE TABLE t (b TEXT); DROP POLICY p ON t;" "ok/ok/ok/ok/ok/error: table")
+    EngineTest.is(t "the system tables are empty and read-only" "SELECT * FROM taulu_pending; SELECT * FROM taulu_rejected; INSERT INTO taulu_pending VALUES (1, 'a');" "n|sql/(0 rows)/n|reason|sql/(0 rows)/error: table")
+
+    def path:string (EngineTest.emptied("engine-users.taulu"))
+    def made:string (EngineTest.stored(path "CREATE ROLE r; CREATE USER bob ROLE r; CREATE TABLE t (a INT); CREATE POLICY p ON t TO r USING (a > 1); CREATE POLICY q ON t TO r USING (1); DROP POLICY q ON t; INSERT INTO t VALUES (1), (2); CREATE TABLE x (a INT); CREATE VIEW v AS SELECT a FROM x; DROP TABLE x; SET USER bob;"))
+    t.equal("users and policies are in the file, the user of a session is not" EngineTest.stored(path "SELECT CURRENT_USER c; SET USER bob; SELECT a FROM t; DROP POLICY p ON t;") "c/admin/(1 rows)/ok/a/2/(1 rows)/error: permission")
+    t.equal("a view whose table is gone is still there" EngineTest.stored(path "SELECT * FROM v; DROP VIEW v;") "error: table/ok")
   }
 
   sfn round5:void (t:Check) {

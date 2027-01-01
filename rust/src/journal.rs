@@ -7,7 +7,7 @@
 //!
 //! The payload is ops, each ending with `\n`: `Q <text>` (a CREATE or DROP as
 //! written), `+ <table> <value> ...` (add a row), `- <table> <value> ...` (remove
-//! one equal row). A value is `N`, `I<decimal>` or `T<n>:<n bytes>`.
+//! one equal row), and the marks of local copies, whose meaning `sync` knows. A value is `N`, `I<decimal>` or `T<n>:<n bytes>`.
 
 use crate::catalog::Catalog;
 use crate::value::{Error, FastBuild, Row, Value};
@@ -20,14 +20,26 @@ pub const HEADER: &[u8] = b"taulu 1\n";
 /// One change of a transaction.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
-    /// A CREATE TABLE, DROP TABLE, CREATE VIEW or DROP VIEW statement.
+    /// A CREATE or DROP statement.
     Sql(String),
     Add(String, Row),
     Remove(String, Row),
+    /// `C`: a new local copy, with its id and user.
+    Register(i64, String),
+    /// `W`: the record is the transaction of a copy with this number.
+    Push(i64, i64),
+    /// `E`: the transaction was rejected for the reason.
+    Reject(String),
+    /// `B`: a new snapshot of a copy and its user, and its last transaction so far.
+    Snapshot(i64, String, i64),
+    /// `X`: a rejected transaction: its n, the reason and its statements.
+    Returned(i64, String, String),
+    /// `L`: the statements of a pending transaction.
+    Statements(String),
 }
 
-/// Runs the statement of a `Q` op against the catalog.
-pub type RunSql<'a> = dyn FnMut(&mut Catalog, &str) + 'a;
+/// Carries out an op that is not about a row.
+pub type RunOp<'a> = dyn FnMut(&mut Catalog, &Op) + 'a;
 
 /// `check = (check * 31 + b) % 65521` over the bytes, from 0.
 pub fn checksum(bytes: &[u8]) -> u32 {
@@ -45,20 +57,54 @@ fn encode_value(out: &mut Vec<u8>, value: &Value) {
     }
 }
 
+/// The letter and the values of an op that is not about a row.
+fn fields(op: &Op) -> (u8, Vec<Value>) {
+    let text = |t: &String| Value::text(t);
+    match op {
+        Op::Sql(sql) => (b'Q', vec![text(sql)]),
+        Op::Register(id, user) => (b'C', vec![Value::Int(*id), text(user)]),
+        Op::Push(copy, seq) => (b'W', vec![Value::Int(*copy), Value::Int(*seq)]),
+        Op::Reject(reason) => (b'E', vec![text(reason)]),
+        Op::Snapshot(copy, user, seq) => (b'B', vec![Value::Int(*copy), text(user), Value::Int(*seq)]),
+        Op::Returned(n, reason, sql) => (b'X', vec![Value::Int(*n), text(reason), text(sql)]),
+        Op::Statements(sql) => (b'L', vec![text(sql)]),
+        Op::Add(..) | Op::Remove(..) => (b'?', Vec::new()),
+    }
+}
+
+/// The op of a letter and its values.
+fn from_fields(kind: u8, values: &[Value]) -> Option<Op> {
+    use Value::{Int, Text};
+    Some(match (kind, values) {
+        (b'Q', [Text(sql)]) => Op::Sql(sql.to_string()),
+        (b'C', [Int(id), Text(user)]) => Op::Register(*id, user.to_string()),
+        (b'W', [Int(copy), Int(seq)]) => Op::Push(*copy, *seq),
+        (b'E', [Text(reason)]) => Op::Reject(reason.to_string()),
+        (b'B', [Int(copy), Text(user), Int(seq)]) => Op::Snapshot(*copy, user.to_string(), *seq),
+        (b'X', [Int(n), Text(reason), Text(sql)]) => Op::Returned(*n, reason.to_string(), sql.to_string()),
+        (b'L', [Text(sql)]) => Op::Statements(sql.to_string()),
+        _ => return None,
+    })
+}
+
 /// The payload of the ops.
 pub fn payload(ops: &[Op]) -> Vec<u8> {
     let mut out = Vec::new();
     for op in ops {
         match op {
-            Op::Sql(text) => {
-                out.extend_from_slice(b"Q ");
-                encode_value(&mut out, &Value::text(text));
-            }
             Op::Add(table, row) | Op::Remove(table, row) => {
                 out.push(if matches!(op, Op::Add(..)) { b'+' } else { b'-' });
                 out.push(b' ');
                 out.extend_from_slice(table.as_bytes());
                 for value in row.iter() {
+                    out.push(b' ');
+                    encode_value(&mut out, value);
+                }
+            }
+            _ => {
+                let (kind, values) = fields(op);
+                out.push(kind);
+                for value in &values {
                     out.push(b' ');
                     encode_value(&mut out, value);
                 }
@@ -151,17 +197,16 @@ pub fn ops(payload: &[u8]) -> Result<Vec<Op>, Error> {
 fn op(bytes: &[u8], at: &mut usize) -> Option<Op> {
     let kind = *bytes.get(*at)?;
     *at += 1;
-    expect(bytes, at, b' ')?;
-    if kind == b'Q' {
-        let Value::Text(text) = value(bytes, at)? else { return None };
-        expect(bytes, at, b'\n')?;
-        return Some(Op::Sql(text.to_string()));
+    let of_row = kind == b'+' || kind == b'-';
+    let mut table = String::new();
+    if of_row {
+        expect(bytes, at, b' ')?;
+        let start = *at;
+        while !matches!(bytes.get(*at), Some(b' ' | b'\n') | None) {
+            *at += 1;
+        }
+        table = String::from_utf8_lossy(&bytes[start..*at]).into_owned();
     }
-    let start = *at;
-    while !matches!(bytes.get(*at), Some(b' ' | b'\n') | None) {
-        *at += 1;
-    }
-    let table = String::from_utf8_lossy(&bytes[start..*at]).into_owned();
     let mut row = Vec::new();
     while expect(bytes, at, b' ').is_some() {
         row.push(value(bytes, at)?);
@@ -170,7 +215,7 @@ fn op(bytes: &[u8], at: &mut usize) -> Option<Op> {
     match kind {
         b'+' => Some(Op::Add(table, row.into())),
         b'-' => Some(Op::Remove(table, row.into())),
-        _ => None,
+        _ => from_fields(kind, &row),
     }
 }
 
@@ -185,18 +230,18 @@ struct TableChanges {
 
 /// Applies the ops in order. The rows of each table between two `Q` ops are
 /// changed in one pass over the table.
-pub fn apply(catalog: &mut Catalog, ops: Vec<Op>, run_sql: &mut RunSql) {
+pub fn apply(catalog: &mut Catalog, ops: Vec<Op>, run_op: &mut RunOp) {
     let mut tables: Vec<(String, TableChanges)> = Vec::new();
     let mut find: HashMap<String, usize> = HashMap::new();
     for op in ops {
         let (table, row, add) = match op {
-            Op::Sql(text) => {
-                flush(catalog, &mut tables, &mut find);
-                run_sql(catalog, &text);
-                continue;
-            }
             Op::Add(table, row) => (table, row, true),
             Op::Remove(table, row) => (table, row, false),
+            other => {
+                flush(catalog, &mut tables, &mut find);
+                run_op(catalog, &other);
+                continue;
+            }
         };
         let at = *find.entry(table.clone()).or_insert_with(|| {
             tables.push((table, TableChanges::default()));
@@ -228,6 +273,9 @@ fn flush(catalog: &mut Catalog, tables: &mut Vec<(String, TableChanges)>, find: 
 pub struct Journal {
     vfs: Vfs,
     end: u64,
+    /// Where the last snapshot of a local copy ends; its pending records follow.
+    snapshot: u64,
+    path: String,
 }
 
 impl Journal {
@@ -239,7 +287,36 @@ impl Journal {
         let checked = Journal::check(&mut vfs);
         vfs.release()?;
         checked?;
-        Ok(Journal { vfs, end: HEADER.len() as u64 })
+        Ok(Journal::at_start(vfs, path))
+    }
+
+    /// Opens the file of another database, which must exist, with its exclusive lock.
+    pub fn open_existing(path: &str) -> Result<Journal, Error> {
+        let mut vfs = Vfs::open_existing(path)?;
+        vfs.take(Lock::Exclusive)?;
+        if vfs.read(0, HEADER.len())? != HEADER {
+            return Err(Error::Storage);
+        }
+        Ok(Journal::at_start(vfs, path))
+    }
+
+    fn at_start(vfs: Vfs, path: &str) -> Journal {
+        let end = HEADER.len() as u64;
+        Journal { vfs, end, snapshot: end, path: path.to_string() }
+    }
+
+    /// Whether nothing was ever committed to the file.
+    pub fn is_empty(&self) -> bool {
+        self.end == HEADER.len() as u64
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// The records after the last snapshot, as they are in the file.
+    pub fn after_snapshot(&mut self) -> Result<Vec<u8>, Error> {
+        self.vfs.read(self.snapshot, (self.end - self.snapshot) as usize)
     }
 
     fn check(vfs: &mut Vfs) -> Result<(), Error> {
@@ -252,26 +329,37 @@ impl Journal {
 
     /// Takes the lock and applies what other processes committed since the last
     /// read. On failure no lock is held.
-    pub fn take(&mut self, lock: Lock, catalog: &mut Catalog, run_sql: &mut RunSql) -> Result<(), Error> {
+    pub fn take(&mut self, lock: Lock, catalog: &mut Catalog, run_op: &mut RunOp) -> Result<(), Error> {
         self.vfs.take(lock)?;
-        let caught = self.catch_up(catalog, run_sql);
+        let caught = self.catch_up(catalog, run_op);
         if caught.is_err() {
             let _ = self.vfs.release();
         }
         caught
     }
 
-    /// Reads and applies the records after the last one read.
-    pub fn catch_up(&mut self, catalog: &mut Catalog, run_sql: &mut RunSql) -> Result<(), Error> {
+    /// Reads and applies the records after the last one read. A snapshot replaces
+    /// everything, so the records before the last one need not be applied.
+    pub fn catch_up(&mut self, catalog: &mut Catalog, run_op: &mut RunOp) -> Result<(), Error> {
         let bytes = self.vfs.read_from(self.end)?;
-        let (found, length) = records(&bytes);
+        let (mut found, length) = records(&bytes);
+        let mut snapshot = self.snapshot;
+        if let Some(last) = found.iter().rposition(|payload| payload.starts_with(b"B ")) {
+            found.drain(..last);
+            let end = found[0].as_ptr() as usize + found[0].len() - bytes.as_ptr() as usize;
+            snapshot = self.end + end as u64;
+        }
         let mut all = Vec::with_capacity(found.len());
-        for payload in found {
+        for payload in &found {
             all.push(ops(payload)?);
         }
-        for ops in all {
-            apply(catalog, ops, run_sql);
+        if !all.is_empty() {
+            for ops in all {
+                apply(catalog, ops, run_op);
+            }
+            catalog.end_apply();
         }
+        self.snapshot = snapshot;
         self.end += length as u64;
         Ok(())
     }
@@ -282,17 +370,28 @@ impl Journal {
         if ops.is_empty() {
             return Ok(());
         }
-        let record = record(ops);
+        self.append(&record(ops))?;
+        if matches!(ops[0], Op::Snapshot(..)) {
+            self.snapshot = self.end;
+        }
+        Ok(())
+    }
+
+    /// Appends whole records, as `commit` does.
+    pub fn append(&mut self, records: &[u8]) -> Result<(), Error> {
+        if records.is_empty() {
+            return Ok(());
+        }
         if self.vfs.len()? != self.end {
             self.vfs.cut(self.end)?;
         }
-        let written = self.vfs.append(&record).and_then(|_| self.vfs.flush());
+        let written = self.vfs.append(records).and_then(|_| self.vfs.flush());
         if written.is_err() {
             // Nothing of it may stay; the next writer cuts it otherwise.
             let _ = self.vfs.cut(self.end);
             return written;
         }
-        self.end += record.len() as u64;
+        self.end += records.len() as u64;
         Ok(())
     }
 

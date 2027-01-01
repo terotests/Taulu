@@ -1,6 +1,6 @@
 ; Runs the statements of a script, with transactions, and prints the results.
-; With a database file: locking, reading what other processes committed, and
-; committing to the journal.
+; With a database file: locking, reading what other processes committed,
+; committing to the journal, and SYNC with a server's file.
 Import "value.rgr"
 Import "ast.rgr"
 Import "parser.rgr"
@@ -11,22 +11,38 @@ Import "eval.rgr"
 Import "exec.rgr"
 Import "vfs.rgr"
 Import "journal.rgr"
+Import "security.rgr"
+Import "sync.rgr"
 
 class Engine {
+  def db:Database
   def cat:Catalog
+  ; who the session runs as; in a local copy always the user of the copy
+  def user:string "admin"
   ; the error of the statement that is running
   def error:string ""
   ; the database file, and the byte where it ends as this process last read it
   def file@(optional):Vfs
+  def path:string ""
   def end:int 0
   ; the ops of the statement that is running and of the open transaction
   def stmtOps:[string]
   def txOps:[string]
-  ; applying what the file says: CREATE UNIQUE INDEX is not checked again
+  ; and the statements that made them, for taulu_pending
+  def txSql:[string]
+  ; applying what the file says: CREATE UNIQUE INDEX, CREATE VIEW and who may
+  ; run what are not checked again
   def replaying:boolean false
 
   Constructor () {
-    cat = (new Catalog)
+    this.clear()
+  }
+
+  ; An empty database.
+  fn clear:void () {
+    def fresh:Database (new Database)
+    db = fresh
+    cat = fresh.cat
   }
 
   ; The printed results, joined by newlines, for a whole script.
@@ -37,8 +53,15 @@ class Engine {
 
   ; The same against a database file; `error: storage` alone when it is not one.
   sfn runFile:string (script:string path:string) {
+    return Engine.runAs(script path "")
+  }
+
+  ; The same as a user, "" when none was asked for. With the path "" the
+  ; database is in memory.
+  sfn runAs:string (script:string path:string asUser:string) {
     def en:Engine (new Engine)
-    if (false == en.attach(path)) { return "error: storage" }
+    def problem:string (en.start(path asUser))
+    if (problem != "") { return ("error: " + problem) }
     return en.script(script)
   }
 
@@ -57,30 +80,43 @@ class Engine {
 
   ; ---- the database file ----
 
-  ; Opens the file, making it a database when it is new or empty. False when it
-  ; cannot be opened or is not a database.
-  fn attach:boolean (path:string) {
-    def f:Vfs (new Vfs)
-    if (false == f.open(path)) { return false }
-    if (false == f.lock(true)) {
-      f.close()
-      return false
+  ; Gets ready to run a script: "" or the error for which it is not run.
+  fn start:string (path:string asUser:string) {
+    def wanted:string (Text.lower(asUser))
+    if (wanted != "") { user = wanted }
+    if (path == "") { return "" }
+    if (false == this.openFile(path true)) {
+      this.detach()
+      return "storage"
     }
+    def c:Copies (unwrap db.copies)
+    if ((c.id > 0) && ((wanted != "") && (wanted != c.user))) {
+      this.detach()
+      return "permission"
+    }
+    return ""
+  }
+
+  ; Opens the file and reads it. With `make` a new or empty file becomes a
+  ; database and the lock is let go of; without, the file has to be a database
+  ; already and stays locked. False when it cannot be opened or is not one.
+  fn openFile:boolean (name:string make:boolean) {
+    if ((false == make) && (false == Vfs.exists(name))) { return false }
+    def f:Vfs (new Vfs)
+    if (false == f.open(name)) { return false }
+    file = f
+    path = name
+    if (false == f.lock(true)) { return false }
     def head:string (Journal.header())
     def size:int (f.size())
-    def ok:boolean (size >= 0)
-    if (size == 0) {
-      ok = (f.writeAt(0 head) && f.flush())
-    } {
-      if ok { ok = (f.readAt(0 (Journal.bytes(head))) == head) }
-    }
-    if (false == ok) {
-      f.close()
-      return false
-    }
-    f.unlock()
-    file = f
     end = (Journal.bytes(head))
+    if (make && (size == 0)) {
+      if (false == (f.writeAt(0 head) && f.flush())) { return false }
+    } {
+      if ((size < end) || (f.readAt(0 end) != head)) { return false }
+    }
+    if (false == this.catchUp()) { return false }
+    if make { f.unlock() }
     return true
   }
 
@@ -96,48 +132,77 @@ class Engine {
   fn lockAndRead:boolean (exclusive:boolean) {
     def f:Vfs (unwrap file)
     if (false == f.lock(exclusive)) { return false }
+    return this.catchUp()
+  }
+
+  ; Applies the records after `end`. A snapshot replaces everything before it,
+  ; so reading begins with the last one.
+  fn catchUp:boolean () {
+    def f:Vfs (unwrap file)
     def size:int (f.size())
     if (size < 0) { return false }
     if (size <= end) { return true }
     def text:string (f.readAt(end (size - end)))
     if (text == "") { return false }
     def jr:JournalRead (Journal.read(text end))
-    for jr.records rec:JournalRecord i {
-      this.replay(rec)
+    def first:int 0
+    for jr.records any:JournalRecord i {
+      if (Sync.isSnapshot(any)) { first = i }
+    }
+    for jr.records rec:JournalRecord i2 {
+      if (i2 >= first) { this.replay(rec) }
     }
     end = jr.end
+    if ((array_length jr.records) > 0) { cat.settle() }
     return true
   }
 
   fn replay:void (rec:JournalRecord) {
+    if (Sync.isSnapshot(rec)) { this.clear() }
     def n:int (array_length rec.ops)
     def i:int 0
     while (i < n) {
       i = (Journal.apply((unwrap cat) rec i))
       if (i < n) {
         def op:JournalOp (itemAt rec.ops i)
-        def ps:Parser (new Parser(op.text))
-        def st:Stmt (ps.nextStmt())
-        error = ""
-        replaying = true
-        def ignored:string (this.execute(st))
-        replaying = false
-        if (ignored != "ok") { error = "" }
+        if (op.kind == 0) { this.replayQuery(op.text) } { Sync.read((unwrap db) op rec.end) }
         i = (i + 1)
       }
     }
+    def c:Copies (unwrap db.copies)
+    if (c.id > 0) { user = c.user }
     error = ""
     clear stmtOps
   }
 
-  ; Appends the ops as a record; false when the file refuses.
-  fn commitOps:boolean (ops:[string]) {
+  fn replayQuery:void (text:string) {
+    def ps:Parser (new Parser(text))
+    def st:Stmt (ps.nextStmt())
+    replaying = true
+    def ignored:string (this.execute(st))
+    replaying = false
+    if (ignored != "ok") { error = "" }
+  }
+
+  ; Appends the ops that the statements in `sql` made as a record, which in a
+  ; local copy is a pending one; false when the file refuses.
+  fn commitOps:boolean (ops:[string] sql:string) {
     if ((array_length ops) == 0) { return true }
     def f:Vfs (unwrap file)
-    def at:int (Journal.append(f end (join ops "")))
+    def c:Copies (unwrap db.copies)
+    def head:string ""
+    if (c.id > 0) { head = (Sync.pendingHead(c sql)) }
+    def at:int (Journal.append(f end (head + (join ops ""))))
     if (at < 0) { return false }
     end = at
     return true
+  }
+  ; After that, when the catalog has committed too.
+  fn committed:void (ops:[string] sql:string) {
+    def c:Copies (unwrap db.copies)
+    if ((c.id == 0) || ((array_length ops) == 0)) { return }
+    c.seq = (c.seq + 1)
+    Sync.addPending((unwrap db) sql)
   }
 
   fn release:void () {
@@ -166,37 +231,53 @@ class Engine {
     if (st.kind == SK.Bad) { return this.execute(st) }
     def own:boolean (false == cat.inTransaction)
     def tx:boolean (((st.kind == SK.Begin) || (st.kind == SK.Commit)) || (st.kind == SK.Rollback))
+    ; a query and SET USER read the file, anything else may change it
+    def writes:boolean ((st.kind != SK.Select) && (st.kind != SK.SetUser))
     if own {
-      if (false == this.lockAndRead((st.kind != SK.Select))) {
+      if (false == this.lockAndRead(writes)) {
         this.release()
         error = "storage"
         return ""
       }
     }
     if tx { return this.storedTransaction(st own) }
-    if (own && (st.kind != SK.Select)) { cat.begin() }
+    if (own && (st.kind == SK.Sync)) {
+      def done:string (this.sync(st))
+      this.release()
+      return done
+    }
+    if (own && writes) { this.begin() }
     def text:string (this.execute(st))
     if (false == own) {
       if (error == "") {
         for stmtOps o:string i {
           push txOps o
         }
+        if ((array_length stmtOps) > 0) { push txSql st.source }
       }
       return text
     }
-    if (st.kind != SK.Select) {
-      if ((error == "") && (false == this.commitOps(stmtOps))) { error = "storage" }
-      if (error == "") { cat.commit() } { cat.rollback() }
+    if writes {
+      if ((error == "") && (false == this.commitOps(stmtOps st.source))) { error = "storage" }
+      if (error == "") {
+        cat.commit()
+        this.committed(stmtOps st.source)
+      } {
+        this.rollback()
+      }
     }
     this.release()
     return text
   }
 
   fn storedTransaction:string (st:Stmt own:boolean) {
-    if ((st.kind == SK.Commit) && (false == own)) {
-      if (false == this.commitOps(txOps)) {
-        cat.rollback()
+    def sql:string (join txSql "; ")
+    def commits:boolean ((st.kind == SK.Commit) && (false == own))
+    if commits {
+      if (false == this.commitOps(txOps sql)) {
+        this.rollback()
         clear txOps
+        clear txSql
         this.release()
         error = "storage"
         return ""
@@ -207,9 +288,67 @@ class Engine {
       if own { this.release() }
       return text
     }
+    if commits { this.committed(txOps sql) }
     clear txOps
+    clear txSql
     if (st.kind != SK.Begin) { this.release() }
     return text
+  }
+
+  ; SYNC with a server's file, holding the exclusive lock of this one. Other
+  ; engines on the two files wait, so the server's is read, tried on and
+  ; appended to as one transaction.
+  fn sync:string (st:Stmt) {
+    def server:Engine (new Engine)
+    def mine:Copies (unwrap db.copies)
+    def empty:boolean (end == Journal.bytes(Journal.header()))
+    def text:string ""
+    error = "storage"
+    if ((st.path == path) || ((mine.id == 0) && (false == empty))) { return "" }
+    if (server.openFile(st.path false)) {
+      def theirs:Copies (unwrap server.db.copies)
+      if (theirs.id == 0) { text = (this.exchange(server)) }
+    }
+    server.detach()
+    return text
+  }
+
+  ; Appends to the server first: a copy that stops before its snapshot is whole
+  ; pushes again, and the server knows what it has decided.
+  fn exchange:string (server:Engine) {
+    def f:Vfs (unwrap file)
+    def mine:Copies (unwrap db.copies)
+    def text:string ""
+    if (mine.pending > 0) {
+      text = (f.readAt(mine.start (end - mine.start)))
+      if (text == "") { return "" }
+    }
+    def x:Exchange (Sync.exchange((unwrap server.db) mine user text))
+    if (x.error != "") { return "" }
+    if (x.serverRecords != "") {
+      def theirs:Vfs (unwrap server.file)
+      if (Journal.appendRecords(theirs server.end x.serverRecords) < 0) { return "" }
+    }
+    if (Journal.append(f end x.snapshot) < 0) { return "" }
+    if (false == this.catchUp()) {
+      error = "storage"
+      return ""
+    }
+    error = ""
+    return ("pushed " + (to_string x.accepted) + " rejected " + (to_string x.rejected))
+  }
+
+  ; ---- transactions of the catalog and the rights together ----
+
+  fn begin:void () {
+    cat.begin()
+    def sec:Security (unwrap db.sec)
+    sec.begin()
+  }
+  fn rollback:void () {
+    cat.rollback()
+    def sec:Security (unwrap db.sec)
+    sec.rollback()
   }
 
   ; What the statement changed, as ops for the journal.
@@ -225,7 +364,14 @@ class Engine {
 
   fn execute:string (st:Stmt) {
     def c:Catalog (unwrap cat)
+    def copies:Copies (unwrap db.copies)
+    if ((false == replaying) && (false == Security.mayRun(user (copies.id > 0) st.kind))) {
+      error = "permission"
+      return ""
+    }
     def b:Binder (new Binder(c))
+    def sec:Security (unwrap db.sec)
+    b.rules = (sec.accessOf(user))
     switch st.kind {
       case SK.Bad {
         error = "syntax"
@@ -245,7 +391,7 @@ class Engine {
         return "ok"
       }
       case SK.CreateView {
-        def v:View (b.createView(st))
+        def v:View (b.createView(st (false == replaying)))
         error = b.error
         if (error == "") {
           c.addView(v)
@@ -257,14 +403,56 @@ class Engine {
       case SK.DropTable { return this.drop(st b) }
       case SK.DropView { return this.drop(st b) }
       case SK.DropIndex { return this.drop(st b) }
+      case SK.CreateRole { return this.declare(st b) }
+      case SK.CreateUser { return this.declare(st b) }
+      case SK.CreatePolicy { return this.declare(st b) }
+      case SK.DropPolicy { return this.declare(st b) }
+      case SK.SetUser { return this.setUser(st) }
+      case SK.Sync {
+        ; with a file and outside a transaction it does not come here
+        error = "transaction"
+        if (null? file) { error = "storage" }
+        return ""
+      }
     }
     return this.transaction(st)
+  }
+
+  ; CREATE ROLE, USER and POLICY, and DROP POLICY
+  fn declare:string (st:Stmt b:Binder) {
+    def sec:Security (unwrap db.sec)
+    def seq:int (cat.nextSeq())
+    switch st.kind {
+      case SK.CreateRole { error = (sec.createRole(st seq)) }
+      case SK.CreateUser { error = (sec.createUser(st seq)) }
+      case SK.DropPolicy { error = (sec.dropPolicy(st.name st.table)) }
+      case SK.CreatePolicy {
+        def cond:PExpr (b.createPolicy(st))
+        error = b.error
+        if (error == "") { error = (sec.createPolicy(st cond seq)) }
+      }
+    }
+    if (error == "") { this.logQuery(st) }
+    return "ok"
+  }
+
+  fn setUser:string (st:Stmt) {
+    if cat.inTransaction {
+      error = "transaction"
+      return ""
+    }
+    user = st.name
+    return "ok"
   }
 
   fn drop:string (st:Stmt b:Binder) {
     b.drop(st)
     error = b.error
     if (error == "") {
+      if (st.kind == SK.DropTable) {
+        def sec:Security (unwrap db.sec)
+        sec.dropTable(st.name)
+      }
       cat.drop(st.name)
       this.logQuery(st)
     }
@@ -292,9 +480,9 @@ class Engine {
       return ""
     }
     switch st.kind {
-      case SK.Begin { cat.begin() }
+      case SK.Begin { this.begin() }
       case SK.Commit { cat.commit() }
-      case SK.Rollback { cat.rollback() }
+      case SK.Rollback { this.rollback() }
     }
     return "ok"
   }
@@ -307,7 +495,7 @@ class Engine {
     def plan:QueryPlan (b.query(q noScope noCtes))
     error = b.error
     if (error != "") { return "" }
-    def rn:Run (new Run)
+    def rn:Run (new Run(user))
     def rows:[Row] (Exec.query(rn plan none -1))
     error = rn.error
     if (error != "") { return "" }
@@ -328,7 +516,7 @@ class Engine {
     def ip:InsertPlan (b.insert(st))
     error = b.error
     if (error != "") { return "" }
-    def rn:Run (new Run)
+    def rn:Run (new Run(user))
     def t:Table (unwrap ip.table)
     def fresh:[Row]
     if (!null? ip.query) {
@@ -351,6 +539,10 @@ class Engine {
     }
     error = rn.error
     if (error != "") { return "" }
+    if (false == Security.mayAdd(rn ip.access fresh)) {
+      error = "permission"
+      return ""
+    }
     if (false == cat.insert(t fresh)) {
       error = "constraint"
       return ""
@@ -377,7 +569,7 @@ class Engine {
     error = b.error
     if (error != "") { return "" }
     def none@(optional):Env
-    def rn:Run (new Run)
+    def rn:Run (new Run(user))
     def t:Table (unwrap cp.table)
     def sp:SelectPlan (unwrap cp.rows)
     def rows:[Row] (Exec.source(rn sp none -1))
@@ -404,6 +596,10 @@ class Engine {
     }
     error = rn.error
     if (error != "") { return "" }
+    if (false == Security.mayAdd(rn cp.access fresh)) {
+      error = "permission"
+      return ""
+    }
     def before:[Row]
     if (!null? file) {
       for rows old:Row k2 {

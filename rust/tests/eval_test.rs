@@ -90,3 +90,7 @@ fn a_subquery_without_outer_columns_runs_once() {
     assert_eq!(list_in(&catalog(&script), sql), "10001");
     assert!(start.elapsed().as_secs() < 20, "expected a few seconds, came {:?}", start.elapsed());
 }
+
+// CURRENT_USER
+case!(current_user_is_admin_by_default, value("CURRENT_USER, CURRENT_USER = 'admin', LENGTH(CURRENT_USER)"), "admin|1|5");
+case!(current_user_is_the_user_of_the_catalog, { let mut c = catalog(DATA); c.set_user("ann"); list_in(&c, "SELECT CURRENT_USER || '!'") }, "ann!");

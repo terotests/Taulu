@@ -1,6 +1,6 @@
 //! The database file as the operating system gives it: open or create, read
 //! from an offset, append, cut at a length, flush to disk, take and let go of
-//! the shared or exclusive lock. Nothing else in the program touches files.
+//! the shared or exclusive lock, close. Nothing else in the program touches files.
 //!
 //! Each operation is written for every target. Rust, Go, C++, Python and PHP
 //! keep the file open and lock it with `flock`; JavaScript and Java have no
@@ -15,7 +15,7 @@ pub struct Disk {
 }
 
 #[ranger::target(rust)]
-static FILES: std::sync::Mutex<Vec<std::fs::File>> = std::sync::Mutex::new(Vec::new());
+static FILES: std::sync::Mutex<std::collections::BTreeMap<int, std::fs::File>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// Opens the file for reading and appending, creating it when it does not exist.
 pub fn open(path: &str) -> Disk {
@@ -24,8 +24,9 @@ pub fn open(path: &str) -> Disk {
             match std::fs::OpenOptions::new().read(true).append(true).create(true).open(path) {
                 Ok(f) => {
                     let mut files = FILES.lock().unwrap();
-                    files.push(f);
-                    files.len() as int - 1
+                    let fd = files.last_key_value().map_or(0, |last| *last.0 + 1);
+                    files.insert(fd, f);
+                    fd
                 }
                 Err(_) => -1,
             }
@@ -47,12 +48,57 @@ pub fn open(path: &str) -> Disk {
     Disk { fd: fd }
 }
 
+/// Opens a file that exists for reading and appending.
+pub fn open_existing(path: &str) -> Disk {
+    let fd: int = ranger::native!(
+        rust: {
+            match std::fs::OpenOptions::new().read(true).append(true).open(path) {
+                Ok(f) => {
+                    let mut files = FILES.lock().unwrap();
+                    let fd = files.last_key_value().map_or(0, |last| *last.0 + 1);
+                    files.insert(fd, f);
+                    fd
+                }
+                Err(_) => -1,
+            }
+        },
+        es6: "taulu_open_existing({path})",
+        es6_polyfill: "function taulu_open_existing(p) { try { const fs = require('fs'); return fs.openSync(p, fs.constants.O_RDWR | fs.constants.O_APPEND); } catch (e) { return -1; } }",
+        go: "taulu_open_existing({path})",
+        go_import: "os",
+        go_polyfill: "func taulu_open_existing(p string) int64 { f, err := os.OpenFile(p, os.O_RDWR|os.O_APPEND, 0666); if err != nil { return -1 }; taulu_files = append(taulu_files, f); return int64(len(taulu_files) - 1) }",
+        cpp: "::open(({path}).c_str(), O_RDWR | O_APPEND)",
+        python: "taulu_open_existing({path})",
+        python_polyfill: "def taulu_open_existing(p):\n    try:\n        return os.open(p, os.O_RDWR | os.O_APPEND)\n    except OSError:\n        return -1\n",
+        php: "(is_file({path}) ? taulu_open({path}) : -1)",
+        java7: "(new java.io.File({path}).isFile() ? TauluFile.open({path}) : -1)",
+    );
+    Disk { fd: fd }
+}
+
+/// Lets go of an open file, and of its lock.
+pub fn close(d: &Disk) -> bool {
+    let fd = d.fd;
+    let ok: bool = ranger::native!(
+        rust: { FILES.lock().unwrap().remove(&fd).is_some() },
+        es6: "taulu_close({fd})",
+        es6_polyfill: "function taulu_close(fd) { try { require('fs').closeSync(fd); return true; } catch (e) { return false; } }",
+        go: "(taulu_files[{fd}].Close() == nil)",
+        cpp: "(::close({fd}) == 0)",
+        python: "taulu_close({fd})",
+        python_polyfill: "def taulu_close(fd):\n    try:\n        os.close(fd)\n        return True\n    except OSError:\n        return False\n",
+        php: "fclose($GLOBALS['taulu_files'][{fd}])",
+        java7: "(({fd}) >= 0)",
+    );
+    ok
+}
+
 /// The length of the file in bytes, or -1.
 pub fn size(d: &Disk) -> int {
     let fd = d.fd;
     let n: int = ranger::native!(
         rust: {
-            match FILES.lock().unwrap()[fd as usize].metadata() {
+            match FILES.lock().unwrap()[&fd].metadata() {
                 Ok(m) => m.len() as int,
                 Err(_) => -1,
             }
@@ -78,8 +124,8 @@ pub fn read(d: &Disk, offset: int) -> string {
     let s: string = ranger::native!(
         rust: {
             use std::io::{Read, Seek};
-            let mut files = FILES.lock().unwrap();
-            let f = &mut files[fd as usize];
+            let files = FILES.lock().unwrap();
+            let mut f = &files[&fd];
             let mut b: Vec<u8> = Vec::new();
             if f.seek(std::io::SeekFrom::Start(offset as u64)).is_ok() && f.read_to_end(&mut b).is_ok() {
                 String::from_utf8_lossy(&b).into_owned()
@@ -108,7 +154,7 @@ pub fn append(d: &Disk, text: &str) -> bool {
     let ok: bool = ranger::native!(
         rust: {
             use std::io::Write;
-            FILES.lock().unwrap()[fd as usize].write_all(text.as_bytes()).is_ok()
+            (&FILES.lock().unwrap()[&fd]).write_all(text.as_bytes()).is_ok()
         },
         es6: "taulu_append({fd}, {text})",
         es6_polyfill: "function taulu_append(fd, t) { try { const fs = require('fs'); const b = Buffer.from(t, 'utf8'); let put = 0; while (put < b.length) { put += fs.writeSync(fd, b, put, b.length - put); } return true; } catch (e) { return false; } }",
@@ -129,7 +175,7 @@ pub fn append(d: &Disk, text: &str) -> bool {
 pub fn cut(d: &Disk, length: int) -> bool {
     let fd = d.fd;
     let ok: bool = ranger::native!(
-        rust: { FILES.lock().unwrap()[fd as usize].set_len(length as u64).is_ok() },
+        rust: { FILES.lock().unwrap()[&fd].set_len(length as u64).is_ok() },
         es6: "taulu_cut({fd}, {length})",
         es6_polyfill: "function taulu_cut(fd, n) { try { require('fs').ftruncateSync(fd, n); return true; } catch (e) { return false; } }",
         go: "(taulu_files[{fd}].Truncate({length}) == nil)",
@@ -146,7 +192,7 @@ pub fn cut(d: &Disk, length: int) -> bool {
 pub fn flush(d: &Disk) -> bool {
     let fd = d.fd;
     let ok: bool = ranger::native!(
-        rust: { FILES.lock().unwrap()[fd as usize].sync_data().is_ok() },
+        rust: { FILES.lock().unwrap()[&fd].sync_data().is_ok() },
         es6: "taulu_flush({fd})",
         es6_polyfill: "function taulu_flush(fd) { try { require('fs').fsyncSync(fd); return true; } catch (e) { return false; } }",
         go: "(taulu_files[{fd}].Sync() == nil)",
@@ -165,9 +211,10 @@ pub fn lock(d: &Disk, exclusive: bool) -> bool {
     let ok: bool = ranger::native!(
         rust: {
             // a copy of the handle shares the lock, and waiting for the lock
-            // does not keep the table of files
-            let copy = FILES.lock().unwrap()[fd as usize].try_clone();
+            // does not keep the table of files; WebAssembly has no file locks
+            let copy = FILES.lock().unwrap()[&fd].try_clone();
             match copy {
+                _ if cfg!(target_os = "wasi") => true,
                 Ok(f) => {
                     if exclusive {
                         f.lock().is_ok()
@@ -195,7 +242,7 @@ pub fn lock(d: &Disk, exclusive: bool) -> bool {
 pub fn unlock(d: &Disk) -> bool {
     let fd = d.fd;
     let ok: bool = ranger::native!(
-        rust: { FILES.lock().unwrap()[fd as usize].unlock().is_ok() },
+        rust: { cfg!(target_os = "wasi") || FILES.lock().unwrap()[&fd].unlock().is_ok() },
         es6: "({fd} >= 0)",
         go: "taulu_flock({fd}, syscall.LOCK_UN)",
         go_import: "syscall",

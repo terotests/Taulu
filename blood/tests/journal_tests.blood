@@ -25,6 +25,12 @@ priv fn show_change(c: Change) -> str {
         .Define(text) => "Q $text"
         .Add { table, row } => "+ $table ${show_rows([row.clone()])}"
         .Remove { table, row } => "- $table ${show_rows([row.clone()])}"
+        .Copy { copy, user } => "C $copy $user"
+        .Work { copy, seq } => "W $copy $seq"
+        .Refused(reason) => "E $reason"
+        .Snapshot { copy, user, seq } => "B $copy $user $seq"
+        .Rejected { n, reason, sql } => "X $n $reason $sql"
+        .Sql(text) => "L $text"
     }
 }
 
@@ -161,4 +167,33 @@ test "journal: applying rows keeps the indexes of the table" {
     let ids: Vec<u32> = []
     db.tables[0].find(0, vals("10").view_of(), mut ids)
     assert ids.len() == 1 && db.tables[0].rows[ids[0]][0] == .Int(4)
+}
+test "journal: the ops of local copies are written as the format says" {
+    let changes: Vec<Change> = [
+        .Copy { copy: 2, user: "bob" }, .Work { copy: 2, seq: 7 }, .Refused("conflict"), .Snapshot { copy: 2, user: "bob", seq: 7 },
+        .Rejected { n: 1, reason: "permission", sql: "DELETE FROM t" }, .Sql("a; b"),
+    ]
+    assert record_text(changes) == record_of("C I2 T3:bob\nW I2 I7\nE T8:conflict\nB I2 T3:bob I7\nX I1 T10:permission T13:DELETE FROM t\nL T4:a; b\n")
+}
+test "journal: the ops of local copies read back" {
+    let data = record_of("C I2 T3:bob\nW I2 I7\nE T8:conflict\nB I2 T3:bob I7\nX I1 T10:permission T13:DELETE FROM t\nL T4:a; b\n")
+    assert read_text(data)? == "C 2 bob/W 2 7/E conflict/B 2 bob 7/X 1 permission DELETE FROM t/L a; b @${data.len()}"
+}
+test "journal: a torn record of each kind is left out" {
+    for op in ["C I1 T1:a\n", "W I1 I1\nE T1:c\n", "W I1 I1\nL T1:x\n+ t I1\n", "B I1 T1:a I0\nX I1 T1:c T1:s\nQ T1:q\n"] {
+        let whole = record_of(op)
+        let cuts: Vec<u64> = [1, 4, whole.len() - 1]
+        for cut in cuts { assert read_text(whole[0..cut])? == " @0" }
+        assert read_text(whole)? != " @0"
+    }
+}
+test "journal: an op of a local copy with a value of the wrong type is a storage error" {
+    for op in ["C T1:a I1\n", "W I1\n", "W I1 N\n", "E I1\n", "L N\n", "B I1 T1:a\n", "X I1 T1:a\n", "C I1 T1:a I2\n"] {
+        assert (try read_records(record_of(op))) is .Err(e) && e.kind == .Storage
+    }
+}
+test "journal: applying rows stops at an op of a local copy" {
+    let db = journal_db()?
+    let changes: Vec<Change> = [.Add { table: "t", row: vals("4|4|a") }, .Work { copy: 1, seq: 1 }]
+    assert apply_rows(mut db, changes, 0)? == 1
 }

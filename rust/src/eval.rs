@@ -36,6 +36,7 @@ impl<'a> Env<'a> {
 fn borrow<'x>(expr: &'x Expr, env: &'x Env, slot: &'x mut Value) -> Result<&'x Value, Error> {
     match expr {
         Expr::Const(v) => Ok(v),
+        Expr::CurrentUser => Ok(env.catalog.user()),
         Expr::Column(c) => Ok(env.column(c)),
         _ => {
             *slot = eval(expr, env)?;
@@ -65,6 +66,7 @@ pub fn eval_all(exprs: &[Expr], env: &Env) -> Result<Vec<Value>, Error> {
 pub fn eval(expr: &Expr, env: &Env) -> Result<Value, Error> {
     Ok(match expr {
         Expr::Const(v) => v.clone(),
+        Expr::CurrentUser => env.catalog.user().clone(),
         Expr::Column(c) => env.column(c).clone(),
         Expr::Neg(a) => functions::negate(&eval(a, env)?),
         Expr::Binary(op, a, b) => {

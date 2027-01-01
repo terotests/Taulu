@@ -21,8 +21,13 @@ priv fn give_back<T>(move fd: std.os.Fd, move r: Result<T, std.sys.IoError>) -> 
 }
 
 /// Opens the file at `path` to read and write it, creating it empty when it does not exist.
-pub fn DbFile.open(path: str) -> DbFile needs { std.sys.Fs } fails { SqlError } {
-    let fd = std.sys.Fs.open(path, .ReadWriteCreate) catch { std.sys.IoError { .. } => fail storage() }
+pub fn DbFile.open(path: str) -> DbFile needs { std.sys.Fs } fails { SqlError } { open_as(path, .ReadWriteCreate)? }
+
+/// The same for a file that must exist.
+pub fn DbFile.open_existing(path: str) -> DbFile needs { std.sys.Fs } fails { SqlError } { open_as(path, .ReadWrite)? }
+
+priv fn open_as(path: str, how: std.sys.OpenHow) -> DbFile needs { std.sys.Fs } fails { SqlError } {
+    let fd = std.sys.Fs.open(path, how) catch { std.sys.IoError { .. } => fail storage() }
     DbFile { raw: std.os.into_raw(move fd) }
 }
 

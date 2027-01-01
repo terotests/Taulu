@@ -1,0 +1,340 @@
+; Local copies. The server side tries the pending transactions of a copy as its
+; user, remembers what happened to each (copy, seq) and makes a snapshot for a
+; user. The copy side writes and reads pending and snapshot records and fills
+; taulu_pending and taulu_rejected. Everything here works on databases in
+; memory and on records as text; the engine opens, locks and appends to the files.
+;
+;   C <id> <user>                 server: a new copy
+;   W <copy> <seq>                first op of a record that a copy pushed
+;   E <reason>                    server: after W, the transaction was rejected
+;   B <copy> <user> <seq>         copy: a new snapshot
+;   X <n> <reason> <sql>          copy: after B, a row of taulu_rejected
+;   L <sql>                       copy: after W, the sql of a pending transaction
+Import "value.rgr"
+Import "catalog.rgr"
+Import "plan.rgr"
+Import "security.rgr"
+Import "journal.rgr"
+
+; What a database file says about local copies.
+class Copies {
+  ; a server: the user of each copy, by its id from 1, and the outcome of each
+  ; transaction decided, by copy and seq: a reason, or "" when it was accepted
+  def users:[string]
+  def outcomes:[string:string]
+  def lastKey:string ""
+  ; a local copy: its id (0: this is not one), its user, its last seq, the
+  ; offset after its last snapshot and how many transactions are pending
+  def id:int 0
+  def user:string ""
+  def seq:int 0
+  def start:int 0
+  def pending:int 0
+
+  sfn key:string (copy:int seq:int) {
+    return ((to_string copy) + ":" + (to_string seq))
+  }
+}
+
+; A database in memory.
+class Database {
+  def cat:Catalog
+  def sec:Security
+  def copies:Copies
+
+  Constructor () {
+    cat = (new Catalog)
+    sec = (new Security)
+    copies = (new Copies)
+  }
+}
+
+; What the server did with the pending records of a copy.
+class Pushed {
+  def accepted:int 0
+  def rejected:int 0
+  ; records for the server's file
+  def records:[string]
+  ; the X ops for the copy's snapshot
+  def notes:[string]
+}
+
+; What SYNC has to append to the two files; `error` when nothing at all.
+class Exchange {
+  def error:string ""
+  def accepted:int 0
+  def rejected:int 0
+  def serverRecords:string ""
+  def snapshot:string ""
+}
+
+class Sync {
+  ; ---- reading a file ----
+
+  ; Does a record replace everything before it?
+  sfn isSnapshot:boolean (rec:JournalRecord) {
+    if ((array_length rec.ops) == 0) { return false }
+    def first:JournalOp (itemAt rec.ops 0)
+    return (first.letter == "B")
+  }
+
+  ; Takes in an op about local copies; `end` is the offset after its record.
+  sfn read:void (db:Database op:JournalOp end:int) {
+    def c:Copies (unwrap db.copies)
+    def a:Value (itemAt op.vals 0)
+    def b:Value a
+    if ((array_length op.vals) > 1) { b = (itemAt op.vals 1) }
+    switch op.letter {
+      case "C" { push c.users b.s }
+      case "W" {
+        if (c.id > 0) { c.seq = b.i }
+        def key:string (Copies.key(a.i b.i))
+        c.lastKey = key
+        if (c.id == 0) { set c.outcomes key "" }
+      }
+      case "E" {
+        def last:string c.lastKey
+        set c.outcomes last a.s
+      }
+      case "B" {
+        def seq:Value (itemAt op.vals 2)
+        c.id = a.i
+        c.user = b.s
+        c.seq = seq.i
+        c.start = end
+      }
+      case "X" { Sync.addRow(db "taulu_rejected" op.vals) }
+      case "L" { Sync.addPending(db a.s) }
+    }
+  }
+
+  sfn addRow:void (db:Database table:string vals:[Value]) {
+    def cat:Catalog (unwrap db.cat)
+    def e:Entry (cat.find(table))
+    def t:Table (unwrap e.table)
+    def r:Row (new Row)
+    r.v = vals
+    def rows:[Row]
+    push rows r
+    cat.insert(t rows)
+  }
+
+  ; ---- the copy side ----
+
+  ; One more row of taulu_pending.
+  sfn addPending:void (db:Database sql:string) {
+    def c:Copies (unwrap db.copies)
+    c.pending = (c.pending + 1)
+    def vals:[Value]
+    push vals (Val.int(c.pending))
+    push vals (Val.text(sql))
+    Sync.addRow(db "taulu_pending" vals)
+  }
+
+  ; What stands before the ops of the next transaction of a local copy.
+  sfn pendingHead:string (c:Copies sql:string) {
+    return (Sync.mark(c.id (c.seq + 1)) + Journal.note("L" Sync.one(sql)))
+  }
+
+  ; ---- ops ----
+
+  sfn mark:string (copy:int seq:int) {
+    def vals:[Value]
+    push vals (Val.int(copy))
+    push vals (Val.int(seq))
+    return Journal.note("W" vals)
+  }
+  sfn one:[Value] (s:string) {
+    def vals:[Value]
+    push vals (Val.text(s))
+    return vals
+  }
+
+  ; ---- the server side ----
+
+  ; Tries the ops of a transaction on the server as a user, in order. "" when
+  ; all of them were done; otherwise the reason, and then nothing has changed.
+  sfn try:string (db:Database user:string rec:JournalRecord) {
+    def run:Run (new Run(user))
+    def sec:Security (unwrap db.sec)
+    def rules:AccessMap (sec.accessOf(user))
+    def cat:Catalog (unwrap db.cat)
+    cat.begin()
+    def reason:string ""
+    for rec.ops op:JournalOp i {
+      if ((reason == "") && Journal.isRow(op)) { reason = (Sync.tryOp(cat run rules op)) }
+    }
+    if (reason == "") { cat.commit() } { cat.rollback() }
+    return reason
+  }
+
+  sfn tryOp:string (cat:Catalog run:Run rules:AccessMap op:JournalOp) {
+    def e:Entry (cat.find(op.table))
+    if (null? e.table) { return "conflict" }
+    def t:Table (unwrap e.table)
+    if (t.system || (false == Sync.fits(t op.vals))) { return "conflict" }
+    def access@(optional):Access (rules.of(t.name))
+    def rows:[Row]
+    if (op.kind == 1) {
+      def r:Row (new Row)
+      r.v = op.vals
+      if (false == Security.mayChange(run access r)) { return "permission" }
+      push rows r
+      if (cat.insert(t rows)) { return "" }
+      return "constraint"
+    }
+    if (false == t.keyed(op.vals)) { t.indexWhole() }
+    def hit@(optional):Row (t.equal(op.vals))
+    if (null? hit) { return "conflict" }
+    ; rows of equal values are all alike to the policies
+    def old:Row (unwrap hit)
+    if (false == Security.mayChange(run access old)) { return "permission" }
+    push rows old
+    cat.remove(t rows)
+    return ""
+  }
+
+  ; Do the values go with the columns in number and type?
+  sfn fits:boolean (t:Table vals:[Value]) {
+    if ((array_length vals) != (array_length t.cols)) { return false }
+    def ok:boolean true
+    for t.cols c:ColDef i {
+      def v:Value (itemAt vals i)
+      if ((v.kind != 0) && (v.kind != c.ty)) { ok = false }
+    }
+    return ok
+  }
+
+  ; The pending records of a copy, as text, on the server. What was decided
+  ; before is not tried again.
+  sfn push:Pushed (db:Database user:string text:string) {
+    def out:Pushed (new Pushed)
+    def c:Copies (unwrap db.copies)
+    def jr:JournalRead (Journal.read(text 0))
+    for jr.records rec:JournalRecord i {
+      def sql:string ""
+      def key:string ""
+      def mark:string ""
+      for rec.ops op:JournalOp j {
+        if (op.letter == "W") {
+          def id:Value (itemAt op.vals 0)
+          def seq:Value (itemAt op.vals 1)
+          key = (Copies.key(id.i seq.i))
+          mark = (Sync.mark(id.i seq.i))
+        }
+        if (op.letter == "L") {
+          def l:Value (itemAt op.vals 0)
+          sql = l.s
+        }
+      }
+      def reason:string ""
+      if (has c.outcomes key) {
+        reason = (unwrap (get c.outcomes key))
+      } {
+        reason = (Sync.try(db user rec))
+        set c.outcomes key reason
+        push out.records (Journal.record((mark + Sync.decided(rec reason))))
+      }
+      if (reason == "") {
+        out.accepted = (out.accepted + 1)
+      } {
+        out.rejected = (out.rejected + 1)
+        def vals:[Value]
+        push vals (Val.int((i + 1)))
+        push vals (Val.text(reason))
+        push vals (Val.text(sql))
+        push out.notes (Journal.note("X" vals))
+      }
+    }
+    return out
+  }
+
+  ; What the server writes after W: the changes, or why there are none.
+  sfn decided:string (rec:JournalRecord reason:string) {
+    if (reason != "") { return Journal.note("E" Sync.one(reason)) }
+    def ops:[string]
+    for rec.ops op:JournalOp i {
+      if (op.kind == 1) { push ops (Journal.row("+" op.table op.vals)) }
+      if (op.kind == 2) { push ops (Journal.row("-" op.table op.vals)) }
+    }
+    return (join ops "")
+  }
+
+  ; The snapshot of the server for the user of a copy, as the payload of a
+  ; record: B, the rejected transactions, the schema and the rows.
+  sfn snapshot:string (db:Database user:string id:int seq:int notes:[string]) {
+    def ops:[string]
+    def head:[Value]
+    push head (Val.int(id))
+    push head (Val.text(user))
+    push head (Val.int(seq))
+    push ops (Journal.note("B" head))
+    for notes x:string i {
+      push ops x
+    }
+    def cat:Catalog (unwrap db.cat)
+    def sec:Security (unwrap db.sec)
+    def made:[Definition] (cat.definitions())
+    def rights:[Definition] (sec.definitions(user))
+    for rights d:Definition i2 {
+      push made d
+    }
+    def inOrder:[Definition] (sort made (fn:int (a:Definition b:Definition) {
+      return (a.seq - b.seq)
+    }))
+    for inOrder d2:Definition i3 {
+      push ops (Journal.query(d2.text))
+    }
+    def run:Run (new Run(user))
+    def rules:AccessMap (sec.accessOf(user))
+    def tables:[Table] (cat.tables())
+    for tables t:Table i4 {
+      def access@(optional):Access (rules.of(t.name))
+      for t.rows r:Row i5 {
+        if (r.live && Security.mayRead(run access r)) { push ops (Journal.row("+" t.name r.v)) }
+      }
+    }
+    return (join ops "")
+  }
+
+  ; Is there a copy with this id for this user?
+  sfn knows:boolean (c:Copies id:int user:string) {
+    if ((id < 1) || (id > (array_length c.users))) { return false }
+    return ((itemAt c.users (id - 1)) == user)
+  }
+
+  ; ---- SYNC ----
+
+  ; Push and pull for the copy `mine` with the text of its pending records. One
+  ; that is not a copy yet becomes one for the user.
+  sfn exchange:Exchange (server:Database mine:Copies user:string text:string) {
+    def out:Exchange (new Exchange)
+    def known:Copies (unwrap server.copies)
+    def id:int mine.id
+    def who:string mine.user
+    def records:[string]
+    if (id == 0) {
+      who = user
+      push known.users who
+      id = (array_length known.users)
+      def vals:[Value]
+      push vals (Val.int(id))
+      push vals (Val.text(who))
+      push records (Journal.record(Journal.note("C" vals)))
+    } {
+      if (false == Sync.knows(known id who)) {
+        out.error = "storage"
+        return out
+      }
+    }
+    def p:Pushed (Sync.push(server who text))
+    for p.records r:string i {
+      push records r
+    }
+    out.accepted = p.accepted
+    out.rejected = p.rejected
+    out.serverRecords = (join records "")
+    out.snapshot = (Sync.snapshot(server who id mine.seq p.notes))
+    return out
+  }
+}

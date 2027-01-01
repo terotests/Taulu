@@ -27,6 +27,7 @@ fn tree(e: &Expr) -> string {
                 format!("{}.{}", c.table, c.name)
             }
         }
+        Expr::User => "CURRENT_USER".to_string(),
         Expr::Call(c) => format!("({:?}{})", c.op, list(&c.args)),
         Expr::Chain(c) => {
             let mut out = tree(&c.first);
@@ -126,6 +127,12 @@ fn statement_tree(s: &Statement) -> string {
         Statement::DropView(t) => format!("drop view {}", t),
         Statement::CreateIndex(c) => format!("{}index {} on {}[{}]", if c.unique { "unique " } else { "" }, c.name, c.table, c.cols.join(",")),
         Statement::DropIndex(i) => format!("drop index {}", i),
+        Statement::CreateRole(r) => format!("role {}", r),
+        Statement::CreateUser(u) => format!("user {}[{}]", u.name, u.roles.join(",")),
+        Statement::CreatePolicy(p) => format!("policy {} on {} all:{} [{}] {}", p.name, p.table, p.all, p.roles.join(","), tree(&p.cond)),
+        Statement::DropPolicy(p) => format!("drop policy {} on {}", p.name, p.table),
+        Statement::SetUser(u) => format!("set user {}", u),
+        Statement::Sync(path) => format!("sync {}", path),
         Statement::Insert(i) => {
             let mut out = format!("insert {}[{}]", i.table, i.cols.join(","));
             for r in i.rows.iter() {
@@ -670,4 +677,59 @@ fn drop_index_needs_a_name() {
 #[test]
 fn index_is_a_keyword_and_no_name() {
     assert_eq!((st("CREATE TABLE index (a INT);"), st("SELECT a index FROM t;"), st("SELECT index FROM t;")), ("syntax".to_string(), "syntax".to_string(), "syntax".to_string()));
+}
+
+// ---- users, policies and SYNC
+
+#[test]
+fn create_role_parses() {
+    assert_eq!(st("CREATE ROLE Sales;"), "role sales");
+}
+
+#[test]
+fn create_user_parses_with_and_without_roles() {
+    assert_eq!((st("CREATE USER Bob;"), st("CREATE USER bob ROLE a, B;")), ("user bob[]".to_string(), "user bob[a,b]".to_string()));
+}
+
+#[test]
+fn create_user_needs_a_role_after_role() {
+    assert_eq!(st("CREATE USER bob ROLE;"), "syntax");
+}
+
+#[test]
+fn create_policy_is_for_all_by_default() {
+    assert_eq!(st("CREATE POLICY p ON t TO a, b USING (x = CURRENT_USER);"), "policy p on t all:true [a,b] (Eq x CURRENT_USER)");
+}
+
+#[test]
+fn create_policy_for_select_and_for_all_parse() {
+    assert_eq!((st("CREATE POLICY p ON t FOR SELECT TO a USING (1);"), st("CREATE POLICY p ON t FOR ALL TO a USING (1);")), ("policy p on t all:false [a] 1".to_string(), "policy p on t all:true [a] 1".to_string()));
+}
+
+#[test]
+fn create_policy_needs_roles_and_a_condition_in_parentheses() {
+    assert_eq!((st("CREATE POLICY p ON t USING (1);"), st("CREATE POLICY p ON t TO a USING 1;"), st("CREATE POLICY p ON t TO a;"), st("CREATE POLICY p ON t FOR UPDATE TO a USING (1);")), ("syntax".to_string(), "syntax".to_string(), "syntax".to_string(), "syntax".to_string()));
+}
+
+#[test]
+fn drop_policy_names_its_table() {
+    assert_eq!((st("DROP POLICY p ON t;"), st("DROP POLICY p;")), ("drop policy p on t".to_string(), "syntax".to_string()));
+}
+
+#[test]
+fn set_user_parses() {
+    assert_eq!((st("SET USER Ann;"), st("SET ann;")), ("set user ann".to_string(), "syntax".to_string()));
+}
+
+#[test]
+fn sync_takes_a_text() {
+    assert_eq!((st("SYNC 'a b.taulu';"), st("SYNC x;"), st("SYNC 5;")), ("sync a b.taulu".to_string(), "syntax".to_string(), "syntax".to_string()));
+}
+
+#[test]
+fn written_keeps_everything_up_to_the_semicolon() {
+    let mut p = Parser::new("SELECT 'ä'; DELETE  FROM t -- é\n ; SELECT 2;");
+    let both = p.statement().is_ok() && p.statement().is_ok();
+    assert!(both);
+    assert_eq!(p.written(), "DELETE  FROM t -- é\n ");
 }

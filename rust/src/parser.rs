@@ -33,6 +33,15 @@ impl Parser {
         }
     }
 
+    /// The text of the last statement from its first token up to its `;`, or to its
+    /// last token when the script ends without one.
+    pub fn statement_source(&self) -> &str {
+        match (self.spans.get(self.start), self.spans.get(self.end)) {
+            (Some(first), Some(end)) if self.start < self.end => &self.script[first.0..end.0],
+            _ => self.statement_text(),
+        }
+    }
+
     /// The next statement that is not empty; None at the end of the script.
     /// After an error the parser stands behind the next `;`.
     pub fn next_statement(&mut self) -> Option<Parsed<Statement>> {
@@ -165,6 +174,13 @@ impl Parser {
                 self.need_sym(")")?;
                 Ok(Statement::CreateIndex { name, table, columns, unique })
             }
+            "CREATE" if self.key("ROLE") => Ok(Statement::CreateRole(self.name()?)),
+            "CREATE" if self.key("USER") => {
+                let name = self.name()?;
+                let roles = if self.key("ROLE") { self.list(Parser::name)? } else { Vec::new() };
+                Ok(Statement::CreateUser { name, roles })
+            }
+            "CREATE" if self.key("POLICY") => self.policy(),
             "CREATE" => {
                 self.need_key("TABLE")?;
                 let name = self.name()?;
@@ -178,6 +194,11 @@ impl Parser {
             }
             "DROP" if self.key("VIEW") => Ok(Statement::DropView(self.name()?)),
             "DROP" if self.key("INDEX") => Ok(Statement::DropIndex(self.name()?)),
+            "DROP" if self.key("POLICY") => {
+                let name = self.name()?;
+                self.need_key("ON")?;
+                Ok(Statement::DropPolicy { name, table: self.name()? })
+            }
             "DROP" => {
                 self.need_key("TABLE")?;
                 Ok(Statement::DropTable(self.name()?))
@@ -198,11 +219,41 @@ impl Parser {
                 let table = self.name()?;
                 Ok(Statement::Delete { table, filter: self.condition("WHERE")? })
             }
+            "SET" => {
+                self.need_key("USER")?;
+                Ok(Statement::SetUser(self.name()?))
+            }
+            "SYNC" => match self.literal() {
+                Some(Value::Text(path)) => Ok(Statement::Sync(path.to_string())),
+                _ => Err(Error::Syntax),
+            },
             "BEGIN" => Ok(Statement::Begin),
             "COMMIT" => Ok(Statement::Commit),
             "ROLLBACK" => Ok(Statement::Rollback),
             _ => Err(Error::Syntax),
         }
+    }
+
+    /// A CREATE POLICY, after that. A subquery in the condition is an error that
+    /// the binder gives.
+    fn policy(&mut self) -> Parsed<Statement> {
+        let name = self.name()?;
+        self.need_key("ON")?;
+        let table = self.name()?;
+        let mut all = true;
+        if self.key("FOR") {
+            all = !self.key("SELECT");
+            if all {
+                self.need_key("ALL")?;
+            }
+        }
+        self.need_key("TO")?;
+        let roles = self.list(Parser::name)?;
+        self.need_key("USING")?;
+        self.need_sym("(")?;
+        let cond = self.expr()?;
+        self.need_sym(")")?;
+        Ok(Statement::CreatePolicy { name, table, all, roles, cond })
     }
 
     fn column_def(&mut self) -> Parsed<ColumnDef> {
@@ -521,6 +572,9 @@ impl Parser {
             let query = Box::new(self.query()?);
             self.need_sym(")")?;
             return Ok(Expr::Exists(query));
+        }
+        if self.key("CURRENT_USER") {
+            return Ok(Expr::CurrentUser);
         }
         if self.key("CASE") {
             return self.case();

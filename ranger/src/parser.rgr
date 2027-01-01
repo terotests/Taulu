@@ -9,6 +9,8 @@ class Parser {
   def failed:boolean false
   def endToken:Token
   def src:string ""
+  ; the subqueries read so far
+  def subqueries:int 0
 
   Constructor (script:string) {
     src = script
@@ -78,14 +80,19 @@ class Parser {
     p = (p + 1)
     return t.num
   }
-  ; ( name, ... )
-  fn nameList:[string] () {
+  ; name, ...
+  fn names:[string] () {
     def out:[string]
-    this.needSym("(")
     push out (this.name())
     while (this.takeSym(",")) {
       push out (this.name())
     }
+    return out
+  }
+  ; ( name, ... )
+  fn nameList:[string] () {
+    this.needSym("(")
+    def out:[string] (this.names())
     this.needSym(")")
     return out
   }
@@ -110,6 +117,9 @@ class Parser {
       def a:Token (itemAt toks from)
       def b:Token (itemAt toks (p - 1))
       st.text = (substring src a.start b.stop)
+      st.source = st.text
+      def c:Token (this.peekAt(0))
+      if (c.kind != TK.End) { st.source = (substring src a.start c.start) }
     }
     def stop:Token (this.peekAt(0))
     if ((stop.kind != TK.End) && (false == this.isSym(";"))) { this.fail() }
@@ -141,11 +151,33 @@ class Parser {
         this.createIndex(st)
         return st
       }
+      if (this.takeKw("role")) {
+        st.kind = SK.CreateRole
+        st.name = (this.name())
+        return st
+      }
+      if (this.takeKw("user")) {
+        st.kind = SK.CreateUser
+        st.name = (this.name())
+        if (this.takeKw("role")) { st.roles = (this.names()) }
+        return st
+      }
+      if (this.takeKw("policy")) {
+        this.createPolicy(st)
+        return st
+      }
       this.needKw("table")
       this.createTable(st)
       return st
     }
     if (this.takeKw("drop")) {
+      if (this.takeKw("policy")) {
+        st.kind = SK.DropPolicy
+        st.name = (this.name())
+        this.needKw("on")
+        st.table = (this.name())
+        return st
+      }
       st.kind = SK.DropTable
       if (this.takeKw("view")) {
         st.kind = SK.DropView
@@ -182,6 +214,20 @@ class Parser {
       st.kind = SK.Rollback
       return st
     }
+    if (this.takeKw("set")) {
+      st.kind = SK.SetUser
+      this.needKw("user")
+      st.name = (this.name())
+      return st
+    }
+    if (this.takeKw("sync")) {
+      st.kind = SK.Sync
+      def t:Token (this.peekAt(0))
+      if (t.kind != TK.Text) { this.fail() }
+      st.path = t.text
+      p = (p + 1)
+      return st
+    }
     this.fail()
     return st
   }
@@ -203,6 +249,25 @@ class Parser {
     this.needKw("on")
     st.table = (this.name())
     st.cols = (this.nameList())
+  }
+
+  ; CREATE POLICY name ON table [FOR SELECT | FOR ALL] TO role, ... USING (cond)
+  fn createPolicy:void (st:Stmt) {
+    st.kind = SK.CreatePolicy
+    st.name = (this.name())
+    this.needKw("on")
+    st.table = (this.name())
+    if (this.takeKw("for")) {
+      if (this.takeKw("select")) { st.forAll = false } { this.needKw("all") }
+    }
+    this.needKw("to")
+    st.roles = (this.names())
+    this.needKw("using")
+    this.needSym("(")
+    def before:int subqueries
+    st.cond = (this.expr(1))
+    st.hasQuery = (subqueries > before)
+    this.needSym(")")
   }
 
   fn createTable:void (st:Stmt) {
@@ -367,6 +432,7 @@ class Parser {
 
   ; ( query )
   fn subquery:Query () {
+    subqueries = (subqueries + 1)
     this.needSym("(")
     def q:Query (this.query())
     this.needSym(")")
@@ -658,6 +724,7 @@ class Parser {
       return x
     }
     if (this.takeKw("case")) { return this.caseExpr() }
+    if (this.takeKw("current_user")) { return Parser.node(EK.User Op.None) }
     return this.literal()
   }
 

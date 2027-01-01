@@ -1,0 +1,225 @@
+/// Local copies of a server database. The server side tries a copy's pending records as its user
+/// and makes the snapshot of what the user may read; the copy side keeps the transactions that are
+/// not yet on the server. SYNC joins the two: push, then pull.
+namespace taulu
+
+/// The system tables, which the engine makes before any other table.
+pub const PENDING: u32 = 0
+pub const REJECTED: u32 = 1
+
+/// A transaction of a copy, as the server remembers it.
+@derive(Copy, Eq, Hash)
+pub struct Pushed { copy: i64, seq: i64 }
+
+/// What a database file says about copies.
+pub struct Links {
+    /// Server: the users of its copies, in the order of their ids, which start at 1.
+    copies: Vec<str>
+    /// Server: why each transaction was rejected, the empty text for one that was accepted.
+    outcomes: Map<Pushed, str>
+    /// Server: the transaction whose record is being read.
+    latest: Pushed
+    /// Local copy: its id, 0 for an ordinary database.
+    copy: i64
+    /// Local copy: its last transaction, and the last one before its snapshot.
+    seq: i64
+    base: i64
+    /// Local copy: where the pending records start in the file.
+    from: u64
+}
+
+pub fn Links.new() -> Links {
+    Links { copies: [], outcomes: Map.new(), latest: Pushed { copy: 0, seq: 0 }, copy: 0, seq: 0, base: 0, from: 0 }
+}
+
+priv fn storage_failure() -> SqlError { SqlError { kind: .Storage } }
+
+/// Makes the two empty system tables in a catalog without tables.
+pub fn add_system_tables(mut db: Catalog) {
+    let _ = try db.create_table("taulu_pending", [plain_column("n", .Int), plain_column("sql", .Text)])
+    let _ = try db.create_table("taulu_rejected", [plain_column("n", .Int), plain_column("reason", .Text), plain_column("sql", .Text)])
+}
+
+priv fn plain_column(name: str, ty: Ty) -> ColumnDef {
+    ColumnDef { name: name.clone(), ty, primary: false, not_null: false, unique: false, default: .Null }
+}
+
+/// Applies an op that is not a change of the tables or the schema; its record ends at `end` in the file.
+pub fn note(mut links: Links, mut db: Catalog, c: Change, end: u64) {
+    match c {
+        .Copy { user, .. } => links.copies.push(user.clone())
+        .Work { copy, seq } => if links.copy != 0 { links.seq = seq } else {
+            links.latest = Pushed { copy, seq }
+            links.outcomes.insert(links.latest, "")
+        }
+        .Refused(reason) => links.outcomes.insert(links.latest, reason.clone())
+        .Snapshot { copy, user, seq } => {
+            links.copy = copy
+            links.seq = seq
+            links.base = seq
+            links.from = end
+            let recording = db.recording
+            db = Catalog.new()
+            db.recording = recording
+            db.user = user.clone()
+            db.copied = true
+            add_system_tables(mut db)
+        }
+        .Rejected { n, reason, sql } => db.load_rows(REJECTED, [], [[.Int(n), .Text(reason.clone()), .Text(sql.clone())]])
+        .Sql(text) => db.load_rows(PENDING, [], [[.Int(links.seq - links.base), .Text(text.clone())]])
+        .Define(_) | .Add { .. } | .Remove { .. } => {}
+    }
+}
+
+/// The ops that a local copy writes before those of its next transaction.
+pub fn pending_head(links: Links, sql: str) -> Vec<Change> {
+    [.Work { copy: links.copy, seq: links.seq + 1 }, .Sql(sql.clone())]
+}
+
+/// What the server makes of a copy's pending records: the records it appends, how many
+/// transactions are accepted, and an op for each that is rejected.
+pub struct Answer { records: std.bytes.Bytes, accepted: u64, rejected: Vec<Change> }
+
+/// Tries the pending records `data` of the copy `links` knows, in order, as the session's user of
+/// the server's catalog `db`. One decided before is not tried again and counts as it did then.
+pub fn push_pending(mut db: Catalog, mut links: Links, data: [u8]) -> Answer fails { SqlError } {
+    let out = Answer { records: std.bytes.Bytes.new(), accepted: 0, rejected: [] }
+    let guards: Map<u32, Vec<Expr>> = Map.new()
+    let run = guard_run()
+    let n: i64 = 0
+    for changes in read_records(data)?.records {
+        n += 1
+        if changes.len() < 2 { fail storage_failure() }
+        let .Work { copy, seq } = changes[0] else { fail storage_failure() }
+        let .Sql(sql) = changes[1] else { fail storage_failure() }
+        let id = Pushed { copy, seq }
+        let reason = ""
+        if links.outcomes.lookup(id) is .Some(before) { reason = before } else {
+            reason = try_changes(mut db, mut guards, mut run, changes.view_of()[2..changes.len()])?
+            links.outcomes.insert(id, reason.clone())
+            let payload = std.bytes.Bytes.new()
+            put_change(changes[0], mut payload)
+            if reason.is_empty() {
+                for c in changes.view_of()[2..changes.len()] { put_change(c, mut payload) }
+            } else {
+                put_change(.Refused(reason.clone()), mut payload)
+            }
+            out.records.push_bytes(seal(payload.view_of()).view_of())
+        }
+        if reason.is_empty() { out.accepted += 1 } else { out.rejected.push(.Rejected { n, reason, sql: sql.clone() }) }
+    }
+    db.forget_places()
+    out
+}
+
+/// Applies the changes of one transaction, or none of them: the reason why the first that fails
+/// does, or the empty text.
+priv fn try_changes(mut db: Catalog, mut guards: Map<u32, Vec<Expr>>, mut run: Run, changes: [Change]) -> str fails { SqlError } {
+    db.begin()?
+    for c in changes {
+        if try_change(mut db, mut guards, mut run, c)? is .Some(kind) {
+            db.rollback()?
+            return if kind == .Table { "conflict" } else { kind.word() }
+        }
+    }
+    db.commit()?
+    ""
+}
+
+/// Applies one change as the session's user, or tells why not: `Table` stands for a conflict.
+priv fn try_change(mut db: Catalog, mut guards: Map<u32, Vec<Expr>>, mut run: Run, c: Change) -> Option<Kind> fails { SqlError } {
+    let (name, row, adds) = match c {
+        .Add { table, row } => (table.clone(), row.clone(), true)
+        .Remove { table, row } => (table.clone(), row.clone(), false)
+        _ => fail storage_failure()
+    }
+    let id = db.table_id(name) catch { SqlError { .. } => return .Some(.Table) }
+    if !fits(db.tables[id].cols, row) { return .Some(.Table) }
+    if !guards.contains(id) { guards.insert(id, guard(db, id, .Change)?) }
+    let allowed = if guards.get_view(id) is .Some(g) { passes_all(g, row, db, mut run)? } else { true }
+    if adds {
+        if !allowed { return .Some(.Permission) }
+        if (try db.insert_rows(id, [row])).is_err() { return .Some(.Constraint) }
+        return .None
+    }
+    // Rows that are equal are allowed or not together, so any of them will do.
+    let .Some(place) = find_row(mut db.tables[id], row) else { return .Some(.Table) }
+    if !allowed { return .Some(.Permission) }
+    db.delete_rows(id, [place])
+    .None
+}
+
+/// Whether the values are as many as the columns and of their types.
+priv fn fits(cols: Vec<ColumnDef>, row: Vec<Value>) -> bool {
+    if cols.len() != row.len() { return false }
+    for i in 0..cols.len() {
+        let ok = match row[i] {
+            .Null => true
+            .Int(_) => cols[i].ty == .Int
+            .Text(_) => cols[i].ty == .Text
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+/// The record that makes a copy what the server's catalog `db` is for its session's user: the
+/// schema and the rows the user may read. `rejected` are the ops for `taulu_rejected`.
+pub fn snapshot(db: Catalog, copy: i64, seq: i64, rejected: Vec<Change>) -> std.bytes.Bytes fails { SqlError } {
+    let payload = std.bytes.Bytes.new()
+    put_change(.Snapshot { copy, user: db.user.clone(), seq }, mut payload)
+    for c in rejected { put_change(c, mut payload) }
+    for text in db.definitions(db.user) { put_change(.Define(text.clone()), mut payload) }
+    let run = guard_run()
+    for id in db.live_tables() {
+        let read = guard(db, id, .Read)?
+        let t = db.tables[id]
+        for row in t.rows {
+            if passes_all(read, row, db, mut run)? { put_row('+', t.name, row, mut payload) }
+        }
+    }
+    seal(payload.view_of())
+}
+
+/// How many transactions SYNC put on the server, and how many it could not.
+@derive(Copy)
+pub struct Synced { accepted: u64, rejected: u64 }
+
+/// SYNC with the server database at `path`. The session's own file is locked and has been read.
+pub fn sync_with(mut store: Store, mut db: Catalog, path: str) -> Synced needs { std.sys.Fs } fails { SqlError } {
+    let fresh = store.end == HEADER.len()
+    if path == store.path || store.links.copy == 0 && !fresh { fail storage_failure() }
+    let server = Store.new(DbFile.open_existing(path)?, path)
+    let done = try push_and_pull(mut store, mut db, mut server)
+    if server.locked { let _ = try unlock(mut server) }
+    server.file.close()
+    done?
+}
+
+/// Everything is checked before the first byte is written. The server's file is written first: when
+/// the copy's is not, the next SYNC pushes the same again and the server knows it.
+priv fn push_and_pull(mut store: Store, mut db: Catalog, mut server: Store) -> Synced needs { std.sys.Fs } fails { SqlError } {
+    let there = Catalog.new()
+    add_system_tables(mut there)
+    server.file.lock(.Exclusive)?
+    server.locked = true
+    load_store(mut server, mut there)?
+    if server.links.copy != 0 { fail storage_failure() }
+    there.user = db.user.clone()
+    let copy = store.links.copy
+    let answer = Answer { records: std.bytes.Bytes.new(), accepted: 0, rejected: [] }
+    if copy == 0 {
+        copy = server.links.copies.len().to_i64() + 1
+        answer.records = encode([.Copy { copy, user: db.user.clone() }])
+    } else {
+        if copy > server.links.copies.len().to_i64() || server.links.copies[copy.to_u64() - 1] != db.user { fail storage_failure() }
+        let pending = store.file.read_from(store.links.from)?
+        answer = push_pending(mut there, mut server.links, pending.view_of())?
+    }
+    let pulled = snapshot(there, copy, store.links.seq, answer.rejected)?
+    if answer.records.len() > 0 { append_records(mut server, answer.records.view_of())? }
+    append_records(mut store, pulled.view_of())?
+    store.end -= pulled.len()
+    catch_up(mut store, mut db, pulled.view_of())?
+    Synced { accepted: answer.accepted, rejected: answer.rejected.len() }
+}

@@ -184,7 +184,7 @@ test "engine: a process reads what another appended since it last read the file"
         let path = dir.join("db.taulu")?
         let _ = run_file("CREATE TABLE t (a INT);", path)?
         let db = Catalog.new()
-        let store = Store { file: DbFile.open(path)?, end: 0, locked: false }
+        let store = Store.new(DbFile.open(path)?, path)
         open_store(mut store, mut db)?
         store.file.unlock()?
         let _ = run_file("INSERT INTO t VALUES (4), (5);", path)?
@@ -193,4 +193,38 @@ test "engine: a process reads what another appended since it last read the file"
         store.file.close()
         assert db.tables[0].rows.len() == 2
     }
+}
+
+priv const POLICIES: str = "CREATE ROLE r; CREATE USER bob ROLE r; CREATE POLICY p ON t TO r USING (b = CURRENT_USER); CREATE POLICY q ON t FOR SELECT TO r USING (id < 3); INSERT INTO t VALUES (5, 5, 'bob'), (6, 6, 'eve');"
+
+/// What the statements print that `bob` runs after the policies are made.
+priv fn as_bob(script: str) -> str { after_setup("$POLICIES SET USER bob; $script").replace("ok/ok/ok/ok/", "") }
+
+test "engine: a session is admin's unless it says otherwise" { assert printed("SELECT CURRENT_USER u;") == "u/admin/(1 rows)" && run("SELECT CURRENT_USER u;", "BOB") == "u\nbob\n(1 rows)\n" }
+test "engine: SET USER changes the user of the next statements" { assert printed("SET USER Bob; SELECT CURRENT_USER u; SET USER admin;") == "ok/u/bob/(1 rows)/error: permission" }
+test "engine: SET USER inside a transaction" { assert printed("BEGIN; SET USER bob;") == "ok/error: transaction" }
+test "engine: a query, a view and a subquery show what the user reads" {
+    assert as_bob("SELECT id FROM t ORDER BY id; SELECT (SELECT COUNT(*) FROM t) n;") == "id/1/2/5/(3 rows)/n/3/(1 rows)"
+    assert after_setup("CREATE VIEW v AS SELECT COUNT(*) n, CURRENT_USER u FROM t; $POLICIES SELECT * FROM v; SET USER bob; SELECT * FROM v;").ends_with("n|u/4|admin/(1 rows)/ok/n|u/3|bob/(1 rows)")
+}
+test "engine: UPDATE and DELETE leave alone and do not count what the user may not change" { assert as_bob("UPDATE t SET a = 0; DELETE FROM t; SELECT id, a FROM t ORDER BY id;") == "updated 1/deleted 1/id|a/1|10/2|NULL/(2 rows)" }
+test "engine: a new row that breaks a policy changes nothing" { assert as_bob("INSERT INTO t VALUES (7, 1, 'eva'); UPDATE t SET b = 'x'; SELECT COUNT(*) n FROM t;") == "error: permission/error: permission/n/3/(1 rows)" }
+test "engine: a policy is judged before a constraint" { assert as_bob("INSERT INTO t VALUES (6, 1, 'eve'); UPDATE t SET id = 6, b = 'eve';") == "error: permission/error: permission" }
+test "engine: a key of a hidden row is taken" { assert as_bob("INSERT INTO t (id) VALUES (6); UPDATE t SET id = 6;") == "error: permission/error: constraint" }
+test "engine: permission comes before every other error" { assert as_bob("DROP TABLE nope; CREATE TABLE t (a INT, a INT); CREATE POLICY p ON nope TO x USING ((SELECT 1)); BEGIN; SET USER x;") == "error: permission/error: permission/error: permission/ok/error: permission" }
+test "engine: the system tables are empty and read-only" {
+    let s = "SELECT * FROM taulu_pending; INSERT INTO taulu_pending VALUES (1, 'x'); UPDATE taulu_rejected SET n = 1; DELETE FROM taulu_pending; DROP TABLE taulu_pending; CREATE TABLE taulu_rejected (a INT); CREATE INDEX i ON taulu_pending (n); CREATE ROLE r; CREATE POLICY p ON taulu_pending TO r USING (1); CREATE VIEW taulu_pending AS SELECT 1;"
+    assert printed(s) == "n|sql/(0 rows)/error: table/error: table/error: table/error: table/error: table/error: table/ok/error: table/error: table"
+}
+test "engine: SYNC without a database file" { assert printed("SYNC 'x'; BEGIN; SYNC 'x';") == "error: storage/ok/error: storage" }
+test "engine: roles, users and policies are kept in the file as written" {
+    let parts: Vec<str> = [SETUP, "$POLICIES BEGIN; DROP POLICY q ON t; ROLLBACK; BEGIN; CREATE ROLE x; ROLLBACK;", "CREATE ROLE x; DROP POLICY p ON t;", "SET USER bob; SELECT id FROM t ORDER BY id; UPDATE t SET a = 1;"]
+    let whole = printed(std.text.join(parts, " "))
+    provide { std.sys.Host } {
+        assert stored(parts).replace(" | ", "/") == whole
+        assert file_after(["CREATE ROLE  r ; SET USER bob;"]) == "taulu 1\n${record_of("Q T14:CREATE ROLE  r\n")}"
+    }
+}
+test "engine: a view whose table is gone is read from the file" {
+    provide { std.sys.Host } { assert stored(["CREATE TABLE t (a INT); CREATE VIEW v AS SELECT * FROM t; DROP TABLE t;", "CREATE VIEW v AS SELECT 1; CREATE TABLE t (a INT); SELECT * FROM v;"]) == "ok/ok/ok | error: table/ok/a/(0 rows)" }
 }

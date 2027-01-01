@@ -26,6 +26,7 @@ priv fn show_exs(list: Vec<Ex>) -> str { std.text.join(list.map { e => show_ex(e
 priv fn show_ex(e: Ex) -> str {
     match e {
         .Lit(v) => if v is .Text(t) { "'$t'" } else { show_value(v) }
+        .CurrentUser => "user"
         .Col { table, name } => if table.is_empty() { name.clone() } else { "$table.$name" }
         .Neg(a) => "(neg ${show_ex(a)})"
         .Not(a) => "(not ${show_ex(a)})"
@@ -263,3 +264,43 @@ test "parser: DROP INDEX with ON" { assert parse_word("DROP INDEX i ON t") == "s
 test "parser: INDEX is not a table name" { assert parse_word("CREATE TABLE index (a INT)") == "syntax" }
 test "parser: INDEX is not a column name" { assert parse_word("SELECT index FROM t") == "syntax" }
 test "parser: INDEX is not an alias" { assert parse_word("SELECT 1 AS index") == "syntax" }
+test "parser: CREATE ROLE" { assert parse_one("CREATE ROLE Sales")? is .CreateRole(name) && name == "sales" }
+test "parser: CREATE USER without roles" { assert parse_one("CREATE USER bob")? is .CreateUser { name, roles } && name == "bob" && roles.is_empty() }
+test "parser: CREATE USER with roles" { assert parse_one("CREATE USER bob ROLE a, B")? is .CreateUser { roles, .. } && roles == ["a", "b"] }
+test "parser: ROLE needs a name" { assert parse_word("CREATE USER bob ROLE") == "syntax" }
+test "parser: a policy is for changes unless it says FOR SELECT" {
+    assert parse_one("CREATE POLICY p ON t TO r USING (a = 1)")? is .CreatePolicy { name, table, reads_only, roles, .. } && name == "p" && table == "t" && !reads_only && roles == ["r"]
+}
+test "parser: FOR ALL" { assert parse_one("CREATE POLICY p ON t FOR ALL TO r USING (1)")? is .CreatePolicy { reads_only, .. } && !reads_only }
+test "parser: FOR SELECT TO several roles" {
+    assert parse_one("CREATE POLICY p ON t FOR SELECT TO r, s USING (1)")? is .CreatePolicy { reads_only, roles, .. } && reads_only && roles == ["r", "s"]
+}
+test "parser: FOR of another kind" { assert parse_word("CREATE POLICY p ON t FOR INSERT TO r USING (1)") == "syntax" }
+test "parser: USING needs parentheses" { assert parse_word("CREATE POLICY p ON t TO r USING 1") == "syntax" }
+test "parser: TO is not left out" { assert parse_word("CREATE POLICY p ON t USING (1)") == "syntax" }
+test "parser: DROP POLICY" { assert parse_one("DROP POLICY p ON t")? is .DropPolicy { name, table } && name == "p" && table == "t" }
+test "parser: DROP POLICY needs its table" { assert parse_word("DROP POLICY p") == "syntax" }
+test "parser: there is no DROP ROLE" { assert parse_word("DROP ROLE r") == "syntax" }
+test "parser: SET USER" { assert parse_one("SET USER Bob")? is .SetUser(name) && name == "bob" }
+test "parser: SYNC takes a text" { assert parse_one("SYNC 'a b.taulu'")? is .Sync(path) && path == "a b.taulu" }
+test "parser: SYNC of a name" { assert parse_word("SYNC server") == "syntax" }
+test "parser: CURRENT_USER is an operand" { assert ex_text("a = Current_User || 'x'") == "(a = (user || 'x'))" }
+test "parser: a query is found anywhere in an expression" {
+    for s in ["(SELECT 1)", "1 + EXISTS (SELECT 1)", "CASE WHEN a THEN 1 ELSE (SELECT 1) END", "a IN (SELECT 1)", "SUM((SELECT 1))", "a BETWEEN 1 AND (SELECT 1)", "ABS((SELECT 1))", "a IN (1, (SELECT 1))"] {
+        let p = Parser.new(s)
+        assert has_subquery(expr(mut p, 0)?)
+    }
+}
+test "parser: an expression without a query" {
+    let p = Parser.new("CASE a WHEN 1 THEN COALESCE(b, CURRENT_USER) ELSE 'x' END")
+    assert !has_subquery(expr(mut p, 0)?)
+}
+test "parser: the whole text goes up to the semicolon, the statement text to the last token" {
+    let p = Parser.new("SELECT 1; -- a\nDELETE  FROM t -- b;\n ; SELECT 2")
+    let _ = next_statement(mut p)?
+    let _ = next_statement(mut p)?
+    assert p.whole_text() == "DELETE  FROM t -- b;\n "
+    assert p.statement_text() == "DELETE  FROM t"
+    let _ = next_statement(mut p)?
+    assert p.whole_text() == "SELECT 2"
+}

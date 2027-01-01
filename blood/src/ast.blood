@@ -25,6 +25,7 @@ pub const FAR: i64 = 1_000_000_000_000_000
 
 pub enum Ex {
     Lit(Value)
+    CurrentUser
     Col { table: str, name: str }
     Neg(Ex)
     Not(Ex)
@@ -97,6 +98,14 @@ pub enum Statement {
     /// `CREATE [UNIQUE] INDEX name ON table (cols)`.
     CreateIndex { name: str, table: str, cols: Vec<str>, unique: bool }
     DropIndex(str)
+    CreateRole(str)
+    CreateUser { name: str, roles: Vec<str> }
+    /// `reads_only` is FOR SELECT; without it the policy is for changes too.
+    CreatePolicy { name: str, table: str, reads_only: bool, roles: Vec<str>, cond: Ex }
+    DropPolicy { name: str, table: str }
+    SetUser(str)
+    /// The path of the server's database file.
+    Sync(str)
     Insert { table: str, cols: Vec<str>, rows: Vec<Vec<Ex>>, q: Vec<Query> }
     Update { table: str, sets: Vec<SetClause>, filter: Vec<Ex> }
     Delete { table: str, filter: Vec<Ex> }

@@ -16,6 +16,8 @@ mod exec;
 mod window;
 mod vfs;
 mod journal;
+mod security;
+mod sync;
 mod engine;
 
 #[cfg(test)]
@@ -51,6 +53,12 @@ mod vfs_test;
 #[cfg(test)]
 #[path = "../tests/journal_test.rs"]
 mod journal_test;
+#[cfg(test)]
+#[path = "../tests/security_test.rs"]
+mod security_test;
+#[cfg(test)]
+#[path = "../tests/sync_test.rs"]
+mod sync_test;
 #[cfg(test)]
 #[path = "../tests/engine_test.rs"]
 mod engine_test;
@@ -99,33 +107,65 @@ fn utf8_output() -> int {
     n
 }
 
-/// The path of the database file, the program's only argument, or "".
-fn database_path() -> String {
+/// Argument number `i` of the program, counted from 1, or "" behind the last.
+fn argument(i: int) -> String {
     let s: string = ranger::native!(
-        rust: std::env::args().nth(1).unwrap_or_default(),
-        es6: "(process.argv[2] || \"\")",
-        go: "func() string {{ if len(os.Args) > 1 {{ return os.Args[1] }}; return \"\" }}()",
+        rust: std::env::args().nth(i as usize).unwrap_or_default(),
+        es6: "(process.argv[{i} + 1] || \"\")",
+        go: "func() string {{ if len(os.Args) > int({i}) {{ return os.Args[{i}] }}; return \"\" }}()",
         go_import: "os",
-        cpp: "(__g_argc > 1 ? std::string(__g_argv[1]) : std::string(\"\"))",
-        python: "(__import__('sys').argv[1] if len(__import__('sys').argv) > 1 else \"\")",
-        php: "($GLOBALS['argv'][1] ?? \"\")",
-        java7: "(RgArgs.args.length > 0 ? RgArgs.args[0] : \"\")",
+        cpp: "(__g_argc > {i} ? std::string(__g_argv[{i}]) : std::string(\"\"))",
+        python: "(__import__('sys').argv[{i}] if len(__import__('sys').argv) > {i} else \"\")",
+        php: "($GLOBALS['argv'][{i}] ?? \"\")",
+        java7: "(RgArgs.args.length >= {i} ? RgArgs.args[{i} - 1] : \"\")",
     );
     s
 }
 
+/// The command line: an optional path of the database file and an optional
+/// `--user name`, in any order. The name is in lower case.
+struct Options {
+    path: string,
+    user: string,
+    /// `--user` without a name
+    broken: bool,
+}
+
+fn options() -> Options {
+    let mut out = Options { path: String::new(), user: String::new(), broken: false };
+    let mut i: int = 1;
+    loop {
+        let a = argument(i);
+        i += 1;
+        if a == "--user" {
+            out.user = value::show(&functions::lower(&value::text(&argument(i))));
+            out.broken = out.user == "";
+            i += 1;
+        } else if a == "" {
+            break;
+        } else if out.path == "" {
+            out.path = a;
+        }
+    }
+    out
+}
+
+fn stop(kind: &str) {
+    print!("error: {}\n", kind);
+    std::process::exit(1);
+}
+
 fn main() {
     if allow_deep_calls() == 0 && utf8_output() == 0 {
-        let path = database_path();
-        if path == "" {
-            print!("{}", engine::run(&read_input()));
+        let o = options();
+        if o.broken {
+            stop("permission");
+        } else if o.path == "" {
+            print!("{}", engine::run(&read_input(), &o.user));
         } else {
-            match engine::run_file(&read_input(), &path) {
+            match engine::run_file(&read_input(), &o.path, &o.user) {
                 Ok(out) => print!("{}", out),
-                Err(kind) => {
-                    print!("error: {}\n", kind);
-                    std::process::exit(1);
-                }
+                Err(kind) => stop(&kind),
             }
         }
     }

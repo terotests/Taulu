@@ -46,7 +46,7 @@ fn sorted(c: &Catalog, name: &str) -> Vec<Row> {
     rows
 }
 
-fn no_sql(_: &mut Catalog, _: &str) {}
+fn no_sql(_: &mut Catalog, _: &Op) {}
 
 fn apply_all(c: &mut Catalog, list: Vec<Op>) {
     apply(c, list, &mut no_sql);
@@ -100,9 +100,9 @@ case!(q_ops_run_in_their_place, {
     let mut c = catalog(&[]);
     let mut seen = Vec::new();
     let list = vec![add(&[int(1), Value::Null]), Op::Sql("DROP TABLE t".to_string())];
-    apply(&mut c, list, &mut |c: &mut Catalog, sql: &str| { seen.push((sql.to_string(), sorted(c, "t").len())); });
+    apply(&mut c, list, &mut |c: &mut Catalog, op: &Op| { seen.push((op.clone(), sorted(c, "t").len())); });
     seen
-}, vec![("DROP TABLE t".to_string(), 1)]);
+}, vec![(Op::Sql("DROP TABLE t".to_string()), 1)]);
 
 #[test]
 fn applying_what_a_transaction_wrote_gives_the_same_tables() {
@@ -165,7 +165,8 @@ case!(taking_the_lock_applies_what_others_committed, {
 // Indexes in the file
 /// Runs the CREATE INDEX and DROP INDEX of a `Q` op, without checking UNIQUE, as
 /// the engine does.
-fn index_sql(c: &mut Catalog, sql: &str) {
+fn index_sql(c: &mut Catalog, op: &Op) {
+    let Op::Sql(sql) = op else { panic!("not a Q op: {:?}", op) };
     match crate::parser::Parser::new(sql).next_statement() {
         Some(Ok(crate::ast::Statement::CreateIndex { name, table, columns, unique })) => {
             let places = crate::binder::bind_index(c, &name, &table, &columns).unwrap();
@@ -216,3 +217,35 @@ case!(an_index_is_made_from_the_rows_before_its_q_op, {
     let t = c.table("t").unwrap();
     t.find(0, &[text("a")]).into_iter().map(|(_, r)| r.clone()).collect::<Vec<_>>()
 }, vec![row(&[int(2), text("a")])]);
+
+// The marks of local copies
+case!(marks_as_they_are_in_the_file, payload_text(&[Op::Register(2, "ann".into()), Op::Push(2, 7), Op::Reject("conflict".into()), Op::Snapshot(2, "ann".into(), 7), Op::Returned(1, "conflict".into(), "DELETE FROM t".into()), Op::Statements("a; b".into())]),
+    "C I2 T3:ann\nW I2 I7\nE T8:conflict\nB I2 T3:ann I7\nX I1 T8:conflict T13:DELETE FROM t\nL T4:a; b\n");
+case!(marks_read_back, round_trip(vec![Op::Register(2, "ann".into()), Op::Push(2, 7), Op::Reject("x\ny".into()), Op::Snapshot(2, "ann".into(), 0), Op::Returned(1, "a".into(), "b;c".into()), Op::Statements("ä".into())]), true);
+case!(marks_with_other_values_are_storage, (ops(b"W I1\n"), ops(b"C T1:a I1\n"), ops(b"L\n"), ops(b"E N\n"), ops(b"Z I1\n")), (Err(Error::Storage), Err(Error::Storage), Err(Error::Storage), Err(Error::Storage), Err(Error::Storage)));
+case!(torn_marks_are_ignored, [Op::Register(1, "a".into()), Op::Push(1, 1), Op::Snapshot(1, "a".into(), 0)].map(|op| { let mut b = two_records(); let whole = b.len(); let r = record(&[op]); b.extend_from_slice(&r[..r.len() - 1]); records(&b).1 == whole }), [true; 3]);
+
+/// The ops other than rows that reading the file gives, and the records after its
+/// last snapshot.
+fn read_file(p: &str) -> (Vec<Op>, usize) {
+    let mut seen = Vec::new();
+    let mut j = Journal::open(p).unwrap();
+    j.take(Lock::Shared, &mut catalog(&[]), &mut |_: &mut Catalog, op: &Op| seen.push(op.clone())).unwrap();
+    let after = j.after_snapshot().unwrap();
+    (seen, records(&after).0.len())
+}
+
+case!(records_before_the_last_snapshot_are_not_applied, {
+    let p = path("snapshot");
+    let mut j = Journal::open(&p).unwrap();
+    for op in [Op::Snapshot(1, "a".into(), 0), Op::Push(1, 1), Op::Snapshot(1, "a".into(), 1), Op::Push(1, 2), Op::Push(1, 3)] {
+        j.commit(&[op]).unwrap();
+    }
+    (records(&j.after_snapshot().unwrap()).0.len(), read_file(&p))
+}, (2, (vec![Op::Snapshot(1, "a".into(), 1), Op::Push(1, 2), Op::Push(1, 3)], 2)));
+case!(open_existing_needs_a_database, {
+    let (none, other) = (path("none"), path("other"));
+    std::fs::write(&other, "").unwrap();
+    (Journal::open_existing(&none).err(), Journal::open_existing(&other).err(), std::fs::read(&other).unwrap().len())
+}, (Some(Error::Storage), Some(Error::Storage), 0));
+case!(a_file_with_only_the_header_is_empty, { let mut j = Journal::open(&path("empty")).unwrap(); let before = j.is_empty(); j.commit(&[Op::Push(1, 1)]).unwrap(); (before, j.is_empty()) }, (true, false));

@@ -60,3 +60,4 @@ fn key_table_of_width_zero_has_one_key() {
 }
 case!(texts_compare_by_code_point, compare(&Value::text("😀"), &Value::text("！")), Some(Ordering::Greater));
 case!(equal_texts_are_equal_bytes, Value::text("ä") == Value::text("ä") && Value::text("ä") != Value::text("a\u{308}"), true);
+case!(permission_prints_its_name, Error::Permission.to_string(), "permission");

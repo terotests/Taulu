@@ -10,6 +10,8 @@ Import "exec_test.rgr"
 Import "window_test.rgr"
 Import "vfs_test.rgr"
 Import "journal_test.rgr"
+Import "security_test.rgr"
+Import "sync_test.rgr"
 Import "engine_test.rgr"
 
 class Check {
@@ -149,7 +151,7 @@ class Fixture {
   ; The rows of a query run by Exec, or its error.
   fn query:string (sql:string) {
     def none@(optional):Env
-    def rn:Run (new Run)
+    def rn:Run (new Run("admin"))
     def rows:[Row] (Exec.query(rn this.plan(sql) none -1))
     if (rn.error != "") { return rn.error }
     return Fixture.show(rows)
@@ -181,6 +183,10 @@ class TestMain {
     VfsTest.all(c)
     c.module = "journal"
     JournalTest.all(c)
+    c.module = "security"
+    SecurityTest.all(c)
+    c.module = "sync"
+    SyncTest.all(c)
     c.module = "engine"
     EngineTest.all(c)
     if (c.failed > 0) {

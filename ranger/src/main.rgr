@@ -1,5 +1,5 @@
 ; Runs input.sql of the current directory, against the database file given as
-; the argument, or in memory without one.
+; an argument, or in memory without one; as the user after `--user`.
 Import "engine.rgr"
 
 operators {
@@ -21,12 +21,25 @@ class Main {
       return
     }
     def en:Engine (new Engine)
-    if ((shell_arg_cnt) > 0) {
-      if (false == en.attach((shell_arg 0))) {
-        print "error: storage"
-        exit 1
-        return
+    def path:string ""
+    def user:string ""
+    def n:int (shell_arg_cnt)
+    def i:int 0
+    while (i < n) {
+      def a:string (shell_arg i)
+      if ((a == "--user") && ((i + 1) < n)) {
+        i = (i + 1)
+        user = (shell_arg i)
+      } {
+        path = a
       }
+      i = (i + 1)
+    }
+    def problem:string (en.start(path user))
+    if (problem != "") {
+      print ("error: " + problem)
+      exit 1
+      return
     }
     def out:string (en.script((unwrap script)))
     if (out != "") { print out }

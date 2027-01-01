@@ -6,12 +6,13 @@
 //! transaction: `R <length> <check>`, a line break and `length` bytes of ops,
 //! each ending with a line break. An op is `Q <text>` (a CREATE or DROP as
 //! written), `+ <table> <value> ...` (a row added) or `- <table> <value> ...`
-//! (a row with these values removed). A value is `N`, `I<decimal>` or
+//! (a row with these values removed). The other ops are about local copies,
+//! whose meaning is in `sync`: a letter and values. A value is `N`, `I<decimal>` or
 //! `T<bytes>:<text>`.
 use ranger::prelude::*;
 
 use crate::catalog;
-use crate::catalog::{Catalog, Changes};
+use crate::catalog::{Catalog, Changes, Table};
 use crate::value;
 use crate::value::{KeyTable, Row, Value};
 use crate::vfs;
@@ -23,6 +24,34 @@ pub const HEADER: &str = "taulu 1\n";
 pub const SCHEMA: int = 81;
 pub const ADD: int = 43;
 pub const REMOVE: int = 45;
+/// Of a server: a new local copy (id, user); a rejected transaction (reason).
+pub const COPY: int = 67;
+pub const REJECTED: int = 69;
+/// First in a record that a copy made: the transaction (copy, seq).
+pub const TRANSACTION: int = 87;
+/// Of a local copy: a new snapshot (copy, user, seq), a row of taulu_rejected
+/// (n, reason, sql), the sql of a pending transaction.
+pub const SNAPSHOT: int = 66;
+pub const RETURNED: int = 88;
+pub const SQL: int = 76;
+
+/// The values of an op that has no table: `I` and `T` for each; empty for other kinds.
+fn shape(kind: int) -> string {
+    let s = if kind == COPY {
+        "IT"
+    } else if kind == REJECTED || kind == SQL {
+        "T"
+    } else if kind == TRANSACTION {
+        "II"
+    } else if kind == SNAPSHOT {
+        "ITI"
+    } else if kind == RETURNED {
+        "ITT"
+    } else {
+        ""
+    };
+    s.to_string()
+}
 
 /// The checksum of bytes: `check * 31 + b` for each byte, modulo 65521.
 pub fn checksum(b: &[u8], from: usize, to: usize) -> int {
@@ -51,6 +80,18 @@ pub fn schema_op(text: &str) -> string {
     let mut out = String::new();
     out.push_str("Q ");
     put_value(&mut out, &value::text(text));
+    out.push('\n');
+    out
+}
+
+/// An op without a table: its letter and values.
+pub fn value_op(kind: int, values: &Row) -> string {
+    let mut out = String::new();
+    out.push(kind as u8 as char);
+    for v in values.v.iter() {
+        out.push(' ');
+        put_value(&mut out, v);
+    }
     out.push('\n');
     out
 }
@@ -89,15 +130,19 @@ pub fn record(payload: &str) -> string {
     out
 }
 
-/// Appends the record of `payload` to a file whose records end at `end`,
-/// after cutting away a torn record behind them, and flushes it to the disk.
-/// The new end, or -1 when it failed (and then nothing is left of it).
+/// Appends the record of `payload`, see `append_records`.
 pub fn append_record(d: &Disk, end: int, payload: &str) -> int {
-    let rec = record(payload);
+    append_records(d, end, &record(payload))
+}
+
+/// Appends whole records to a file whose records end at `end`, after cutting
+/// away a torn record behind them, and flushes them to the disk together.
+/// The new end, or -1 when it failed (and then nothing is left of them).
+pub fn append_records(d: &Disk, end: int, rec: &str) -> int {
     if vfs::size(d) != end && !vfs::cut(d, end) {
         return -1;
     }
-    if !vfs::append(d, &rec) || !vfs::flush(d) {
+    if !vfs::append(d, rec) || !vfs::flush(d) {
         vfs::cut(d, end);
         return -1;
     }
@@ -121,7 +166,7 @@ pub fn read_after(d: &Disk, offset: int) -> Reader {
     Reader::new(&vfs::read(d, offset), offset)
 }
 
-/// An op read from a record: `row` for `+` and `-`, `text` for `Q`.
+/// An op read from a record: `text` for `Q`, else `row` has the values.
 pub struct Op {
     pub kind: int,
     pub table: string,
@@ -229,7 +274,30 @@ impl Reader {
             }
             op.row = value::row(v);
         } else {
-            return None;
+            let shape = shape(kind);
+            let mut v: Vec<Value> = Vec::new();
+            for c in shape.bytes() {
+                let x = self.field(to);
+                let fits = match &x {
+                    Value::Int(_) => c == 73,
+                    Value::Text(_) => c == 84,
+                    Value::Null => false,
+                };
+                if !fits {
+                    return None;
+                }
+                v.push(x);
+                if v.len() < shape.as_bytes().len() {
+                    if self.pos >= to || self.b[self.pos] != 32 {
+                        return None;
+                    }
+                    self.pos += 1;
+                }
+            }
+            if v.len() == 0 {
+                return None;
+            }
+            op.row = value::row(v);
         }
         if self.pos >= to || self.b[self.pos] != 10 {
             return None;
@@ -316,6 +384,16 @@ impl RowIndex {
     }
 }
 
+/// The key index that finds the row itself: a UNIQUE one of its table in which
+/// the row has no NULL. -1 when there is none.
+fn own_key(t: &Table, row: &Row) -> int {
+    let key = t.unique_key();
+    if key < 0 || row.v.len() != t.cols.len() || catalog::values_hash(&t.key_values(key, row)) < 0 {
+        return -1;
+    }
+    key
+}
+
 /// Applies the `+` and `-` ops of the records read in one go. A `-` finds
 /// its row by the table's key index, or else by an index of whole rows that
 /// costs one pass over the table the first time; so applying costs the size
@@ -337,19 +415,13 @@ impl Applier {
         if table < 0 {
             return false;
         }
-        let t = table as usize;
-        while self.indexes.len() <= t {
-            self.indexes.push(RowIndex::new());
-        }
         if op.kind == ADD {
-            let slot = cat.tables[t].rows.len();
+            let slot = cat.tables[table as usize].rows.len();
             cat.load(table, &op.row);
-            if self.indexes[t].built {
-                self.indexes[t].add(slot, &op.row);
-            }
+            self.give(cat, table, slot as int, &op.row);
             return true;
         }
-        let slot = self.find(cat, table, &op.row);
+        let slot = self.take(cat, table, &op.row);
         if slot >= 0 {
             cat.unload(table, slot);
             self.touched.push(table);
@@ -357,19 +429,20 @@ impl Applier {
         true
     }
 
-    /// The live slot of a row with these values, or -1.
-    fn find(&mut self, cat: &Catalog, table: int, row: &Row) -> int {
+    /// The live slot of a row with these values, or -1. The row is no longer
+    /// in the index of whole rows; `give` puts it back.
+    pub fn take(&mut self, cat: &Catalog, table: int, row: &Row) -> int {
         let t = &cat.tables[table as usize];
-        let key = t.unique_key();
-        if key >= 0 && row.v.len() == t.cols.len() {
-            let vals = t.key_values(key, row);
-            if catalog::values_hash(&vals) >= 0 {
-                let slot = t.find_key(key, &vals);
-                if slot >= 0 && value::same_row(&t.rows[slot as usize], row) {
-                    return slot;
-                }
-                return -1;
+        let key = own_key(t, row);
+        if key >= 0 {
+            let slot = t.find_key(key, &t.key_values(key, row));
+            if slot >= 0 && value::same_row(&t.rows[slot as usize], row) {
+                return slot;
             }
+            return -1;
+        }
+        while self.indexes.len() <= table as usize {
+            self.indexes.push(RowIndex::new());
         }
         let index = &mut self.indexes[table as usize];
         if !index.built {
@@ -386,6 +459,22 @@ impl Applier {
             slot = index.take(row);
         }
         slot
+    }
+
+    /// The row of a slot has come to the table: a new one, or one taken before.
+    pub fn give(&mut self, cat: &Catalog, table: int, slot: int, row: &Row) {
+        let t = table as usize;
+        if t < self.indexes.len() && self.indexes[t].built && own_key(&cat.tables[t], row) < 0 {
+            self.indexes[t].add(slot as usize, row);
+        }
+    }
+
+    /// The row that came last is gone again, its slot too.
+    pub fn take_last(&mut self, cat: &Catalog, table: int, row: &Row) {
+        let t = table as usize;
+        if t < self.indexes.len() && self.indexes[t].built && own_key(&cat.tables[t], row) < 0 {
+            self.indexes[t].take(row);
+        }
     }
 
     /// Drops the empty slots of the tables that lost rows.

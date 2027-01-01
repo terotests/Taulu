@@ -32,6 +32,7 @@ class ParserTest {
       case EK.CaseOf { return ("(caseof " + list + ")") }
       case EK.Scalar { return "(query)" }
       case EK.Exists { return "(exists)" }
+      case EK.User { return "user" }
       case EK.Call { return ("(call " + list + ")") }
       case EK.Agg { return ("(agg " + list + ")") }
     }
@@ -95,6 +96,12 @@ class ParserTest {
         case SK.Commit { push out "commit" }
         case SK.Rollback { push out "rollback" }
         case SK.Select { push out "select" }
+        case SK.CreateRole { push out "role" }
+        case SK.CreateUser { push out "user" }
+        case SK.CreatePolicy { push out "policy" }
+        case SK.DropPolicy { push out "droppolicy" }
+        case SK.SetUser { push out "setuser" }
+        case SK.Sync { push out "sync" }
       }
       def following:Stmt (p.nextStmt())
       st = following
@@ -111,12 +118,48 @@ class ParserTest {
   sfn all:void (t:Check) {
     ParserTest.round4(t)
     ParserTest.round5(t)
+    ParserTest.round6(t)
     ParserTest.precedence(t)
     ParserTest.expressions(t)
     ParserTest.statements(t)
     ParserTest.queries(t)
     ParserTest.windows(t)
     ParserTest.errors(t)
+  }
+
+  sfn round6:void (t:Check) {
+    t.equal("the statements of users and copies" ParserTest.kinds("CREATE ROLE r; CREATE USER u; CREATE POLICY p ON t TO r USING (1); DROP POLICY p ON t; SET USER u; SYNC 'x';") "role user policy droppolicy setuser sync")
+    def u:Stmt (ParserTest.parse("CREATE USER Bob ROLE r1, R2;"))
+    t.equal("CREATE USER has its name and roles in lower case" (u.name + ":" + (join u.roles ",")) "bob:r1,r2")
+    def p:Stmt (ParserTest.parse("CREATE POLICY p ON t FOR SELECT TO a, b USING (c = 1 OR d);"))
+    t.equal("CREATE POLICY has its name, table and roles" (p.name + ":" + p.table + ":" + (join p.roles ",")) "p:t:a,b")
+    def cond:Expr (unwrap p.cond)
+    t.equal("CREATE POLICY has its condition" ParserTest.show(cond) "((c=1) or d)")
+    t.no("FOR SELECT is not FOR ALL" p.forAll)
+    t.no("a condition without a subquery has none" p.hasQuery)
+    def all:Stmt (ParserTest.parse("CREATE POLICY p ON t TO a USING (1);"))
+    t.yes("FOR ALL is the default" all.forAll)
+    def all2:Stmt (ParserTest.parse("CREATE POLICY p ON t FOR ALL TO a USING (EXISTS (SELECT 1));"))
+    t.yes("FOR ALL can be written" all2.forAll)
+    t.yes("a subquery in a condition is noticed" all2.hasQuery)
+    def s:Stmt (ParserTest.parse("SYNC 'a b.taulu';"))
+    t.equal("SYNC has its path as written" s.path "a b.taulu")
+    t.equal("CURRENT_USER is an expression" ParserTest.expr("CURRENT_USER || 'x' = a") "((user||x)=a)")
+    def w:Stmt (ParserTest.parse(" DELETE  FROM t -- all\n ; BEGIN;"))
+    t.equal("the text of a statement ends at its last word" w.text "DELETE  FROM t")
+    t.equal("its source goes up to the ;" w.source "DELETE  FROM t -- all\n ")
+    def e:Stmt (ParserTest.parse("DELETE FROM t "))
+    t.equal("without a ; the source ends at the last word" e.source "DELETE FROM t")
+    ParserTest.bad(t "CREATE ROLE without a name" "CREATE ROLE;")
+    ParserTest.bad(t "CREATE USER with an empty ROLE list" "CREATE USER u ROLE;")
+    ParserTest.bad(t "DROP USER" "DROP USER u;")
+    ParserTest.bad(t "DROP POLICY without a table" "DROP POLICY p;")
+    ParserTest.bad(t "CREATE POLICY without TO" "CREATE POLICY p ON t USING (1);")
+    ParserTest.bad(t "CREATE POLICY without parentheses" "CREATE POLICY p ON t TO r USING 1;")
+    ParserTest.bad(t "CREATE POLICY FOR UPDATE" "CREATE POLICY p ON t FOR UPDATE TO r USING (1);")
+    ParserTest.bad(t "SET without USER" "SET u;")
+    ParserTest.bad(t "SYNC without a text" "SYNC x;")
+    ParserTest.bad(t "DEFAULT CURRENT_USER" "CREATE TABLE t (a TEXT DEFAULT CURRENT_USER);")
   }
 
   sfn precedence:void (t:Check) {

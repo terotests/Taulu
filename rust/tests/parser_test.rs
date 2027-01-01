@@ -7,6 +7,7 @@ fn show(e: &Expr) -> String {
     match e {
         Expr::Literal(Value::Text(t)) => format!("'{}'", t),
         Expr::Literal(v) => v.to_string(),
+        Expr::CurrentUser => "user".to_string(),
         Expr::Column(None, c) => c.clone(),
         Expr::Column(Some(t), c) => format!("{}.{}", t, c),
         Expr::Neg(a) => format!("(-{})", show(a)),
@@ -302,3 +303,37 @@ case!(
         "CREATE INDEX i ON t (a + 1)", "CREATE INDEX i ON t (t.a)", "DROP INDEX", "DROP INDEX i j", "DROP INDEX 1"]),
     none()
 );
+
+// Users, roles, policies and SYNC
+fn names(list: &[&str]) -> Vec<String> {
+    list.iter().map(|n| n.to_string()).collect()
+}
+
+fn policy(all: bool, roles: &[&str]) -> Result<Statement, Error> {
+    Ok(Statement::CreatePolicy { name: "p".into(), table: "t".into(), all, roles: names(roles), cond: Expr::Column(None, "a".into()) })
+}
+
+case!(create_role, parse("CREATE ROLE Sales"), Ok(Statement::CreateRole("sales".into())));
+case!(create_user_without_roles, parse("CREATE USER Ann"), Ok(Statement::CreateUser { name: "ann".into(), roles: vec![] }));
+case!(create_user_with_roles, parse("CREATE USER ann ROLE r, S"), Ok(Statement::CreateUser { name: "ann".into(), roles: names(&["r", "s"]) }));
+case!(set_user, parse("SET USER Ann"), Ok(Statement::SetUser("ann".into())));
+case!(a_policy_is_for_all_by_default, parse("CREATE POLICY p ON t TO r, s USING (a)"), policy(true, &["r", "s"]));
+case!(a_policy_for_all, parse("CREATE POLICY p ON t FOR ALL TO r USING (a)"), policy(true, &["r"]));
+case!(a_policy_for_select, parse("CREATE POLICY p ON t FOR SELECT TO r USING (a)"), policy(false, &["r"]));
+case!(drop_policy, parse("DROP POLICY P ON T"), Ok(Statement::DropPolicy { name: "p".into(), table: "t".into() }));
+case!(sync_has_a_path, parse("SYNC 'a b.taulu'"), Ok(Statement::Sync("a b.taulu".into())));
+case!(current_user_is_an_expression, expr("CURRENT_USER || 'x' = a"), "((user Concat 'x') Eq a)");
+case!(broken_security_statements, accepted(&["CREATE ROLE", "CREATE ROLE a, b", "CREATE USER a ROLE", "CREATE USER a r", "SET USER", "SET ann",
+    "SET USER 'ann'", "CREATE POLICY p ON t USING (a)", "CREATE POLICY p ON t TO r", "CREATE POLICY p ON t TO r USING a",
+    "CREATE POLICY p ON t FOR UPDATE TO r USING (a)", "CREATE POLICY p TO r USING (a)", "CREATE POLICY p ON t TO r USING (a) x",
+    "DROP POLICY p", "DROP ROLE r", "DROP USER u", "SYNC", "SYNC path", "SYNC 1", "SYNC 'a' 'b'", "SELECT 1 AS role", "CREATE TABLE user (a INT)"]), none());
+
+#[test]
+fn the_source_of_a_statement_ends_at_its_semicolon() {
+    let mut parser = Parser::new("-- c\n INSERT INTO t\n VALUES (';') -- d\n ; DELETE FROM t \n");
+    let mut found = Vec::new();
+    while let Some(_) = parser.next_statement() {
+        found.push(parser.statement_source().to_string());
+    }
+    assert_eq!(found, ["INSERT INTO t\n VALUES (';') -- d\n ", "DELETE FROM t"]);
+}

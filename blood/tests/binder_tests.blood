@@ -283,3 +283,17 @@ test "binder: an index takes no rows" {
     db.create_index("ix", 0, [1], false, true)?
     assert (try bind_statement(parse_one("INSERT INTO ix VALUES (1)")?, db)) is .Err(e) && e.kind == .Table
 }
+test "binder: CURRENT_USER is a TEXT without a name" { assert header("SELECT CURRENT_USER, CURRENT_USER || 'x' AS n")? == header("SELECT 'a', 'a' || 'x' AS n")? }
+test "binder: CURRENT_USER is not an INT" { assert bind_word("SELECT 1 + CURRENT_USER")? == "type" }
+test "binder: a source has a guard only when its table has policies and the user is not admin" {
+    let db = sample_db()?
+    db.create_role("r")?
+    db.create_policy(0, "p", false, ["r"], parse_condition("a = 1")?)
+    db.user = "bob"
+    let b = Binder.new()
+    let plan = bind_query(mut b, db, parse_query("SELECT 1 FROM u, t")?)?
+    assert plan.first.steps[0].guard.len() == 0 && plan.first.steps[1].guard.len() == 1
+    db.user = ADMIN
+    let c = Binder.new()
+    assert bind_query(mut c, db, parse_query("SELECT 1 FROM t")?)?.first.steps[0].guard.is_empty()
+}

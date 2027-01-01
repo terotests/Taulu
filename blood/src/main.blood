@@ -1,17 +1,41 @@
 /// The program: runs `input.sql` of the current directory and prints the results, against the
-/// database file named by the optional argument, or in memory without one.
+/// database file named by the optional argument, or in memory without one. `--user name`, before or
+/// after it, says who runs the script.
 namespace taulu
+
+priv struct Arguments { path: Option<str>, user: Option<str>, ok: bool }
+
+priv fn read_arguments(args: Vec<str>) -> Arguments {
+    let out = Arguments { path: .None, user: .None, ok: true }
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--user" && i + 1 < args.len() {
+            i += 1
+            out.user = .Some(args[i].clone())
+        } else if out.path.is_none() && args[i] != "--user" {
+            out.path = .Some(args[i].clone())
+        } else {
+            out.ok = false
+        }
+        i += 1
+    }
+    out
+}
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         try {
             let script = std.sys.Fs.read_text("input.sql")?
-            let args = std.os.args()
-            if args.is_empty() {
-                std.sys.Stdio.write_out(run(script))?
+            let args = read_arguments(std.os.args())
+            if !args.ok {
+                std.sys.Stdio.eprintln("usage: taulu [database file] [--user name]")
+                return 1
+            }
+            let .Some(path) = args.path else {
+                std.sys.Stdio.write_out(run(script, args.user ?? ADMIN))?
                 return 0
             }
-            match try run_file(script, args[0]) {
+            match try run_file(script, path, args.user) {
                 .Ok(out) => {
                     std.sys.Stdio.write_out(out)?
                     0

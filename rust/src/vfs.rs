@@ -6,6 +6,9 @@ use crate::value::Error;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 
+/// WebAssembly has no file locks: who runs the module there takes them (wasm/opfs.mjs).
+const NO_LOCKS: bool = cfg!(target_os = "wasi");
+
 /// The lock a process holds on the file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lock {
@@ -24,10 +27,22 @@ fn storage<T>(result: std::io::Result<T>) -> Result<T, Error> {
     result.map_err(|_| Error::Storage)
 }
 
+/// Whether the paths are written the same, or lead to one file.
+pub fn same_file(a: &str, b: &str) -> bool {
+    let real = |path: &str| std::fs::canonicalize(path).ok();
+    a == b || real(a).is_some_and(|file| real(b) == Some(file))
+}
+
 impl Vfs {
     /// Opens the file, or creates it empty when it does not exist.
     pub fn open(path: &str) -> Result<Vfs, Error> {
         let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path);
+        Ok(Vfs { file: storage(file)?, lock: Lock::None })
+    }
+
+    /// Opens the file, which must exist.
+    pub fn open_existing(path: &str) -> Result<Vfs, Error> {
+        let file = OpenOptions::new().read(true).write(true).open(path);
         Ok(Vfs { file: storage(file)?, lock: Lock::None })
     }
 
@@ -42,6 +57,10 @@ impl Vfs {
             return Ok(());
         }
         self.release()?;
+        if NO_LOCKS {
+            self.lock = lock;
+            return Ok(());
+        }
         match lock {
             Lock::None => {}
             Lock::Shared => storage(self.file.lock_shared())?,
@@ -55,7 +74,9 @@ impl Vfs {
     pub fn release(&mut self) -> Result<(), Error> {
         if self.lock != Lock::None {
             self.lock = Lock::None;
-            storage(self.file.unlock())?;
+            if !NO_LOCKS {
+                storage(self.file.unlock())?;
+            }
         }
         Ok(())
     }

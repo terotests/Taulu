@@ -11,7 +11,7 @@ class EvalTest {
     def q:QueryPlan (f.plan(("SELECT " + sql + " FROM r")))
     def s:SelectPlan (itemAt q.selects 0)
     def none@(optional):Env
-    def rn:Run (new Run)
+    def rn:Run (new Run("admin"))
     def v:Value (Evaluator.value(rn (itemAt s.items 0) Exec.envFor((itemAt r.rows 0) none)))
     if (rn.error != "") { return rn.error }
     return Val.show(v)
@@ -22,6 +22,7 @@ class EvalTest {
 
   sfn all:void (t:Check) {
     EvalTest.is(t "x" "5")
+    EvalTest.is(t "CURRENT_USER || x" "admin5")
     EvalTest.is(t "x * 2 - 1" "9")
     EvalTest.is(t "-x" "-5")
     EvalTest.is(t "s || x" "b5")

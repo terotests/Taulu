@@ -1,5 +1,6 @@
 ; Tables with their rows, constraints, key indexes and CREATE INDEX indexes,
-; views, and the log of changes that ROLLBACK undoes.
+; views, the order in which all of them were made, and the log of changes that
+; ROLLBACK undoes. Every catalog has the two read-only system tables.
 Import "value.rgr"
 Import "ast.rgr"
 
@@ -24,11 +25,15 @@ class RowSet {
 ; CREATE INDEX: columns of a table, in order, and the live rows by their values
 ; in them. A row with NULL in one of them is not in it, as it equals nothing.
 ; It always holds exactly the live rows: Table.addKeys and Table.dropKeys keep it.
+; A `whole` index is over all columns, and NULL equals NULL in it.
 class Index {
   def name:string ""
+  ; CREATE INDEX as written
+  def text:string ""
   def table:string ""
   def cols:[int]
   def unique:boolean false
+  def whole:boolean false
   def sets:[string:RowSet]
 
   ; "" when one of the values is NULL.
@@ -42,7 +47,12 @@ class Index {
     }
     return Val.rowKey(vals)
   }
+  fn key:string (vals:[Value]) {
+    if whole { return Val.rowKey(vals) }
+    return Index.keyOf(vals)
+  }
   fn rowKey:string (r:Row) {
+    if whole { return Val.rowKey(r.v) }
     def vals:[Value]
     for cols c:int i {
       push vals (itemAt r.v c)
@@ -78,7 +88,7 @@ class Index {
   ; The rows whose values in the columns are these, one per column.
   fn find:[Row] (vals:[Value]) {
     def out:[Row]
-    def k:string (Index.keyOf(vals))
+    def k:string (this.key(vals))
     if ((k == "") || (false == (has sets k))) { return out }
     def s:RowSet (unwrap (get sets k))
     for s.rows r:Row i {
@@ -97,8 +107,13 @@ class Index {
     return ((n == 1) && (s.place((to_string r.id)) < 0))
   }
 }
+
 class Table {
   def name:string ""
+  ; CREATE TABLE as written
+  def text:string ""
+  ; filled by the engine alone
+  def system:boolean false
   def cols:[ColDef]
   def rows:[Row]
   ; one per column; used only for UNIQUE columns
@@ -106,6 +121,10 @@ class Table {
   ; CREATE INDEX; the list is replaced, never changed, so that ROLLBACK can keep
   ; the one before
   def indexes:[Index]
+  ; rows by all their values, only while records are applied (see indexWhole),
+  ; and how many times applying one has read the whole table without it
+  def whole@(optional):Index
+  def passes:int 0
   def liveRows:int 0
   ; rows read from the table by queries, UPDATE and DELETE, for the tests
   def reads:int 0
@@ -125,6 +144,60 @@ class Table {
       if (c.name == cname) { at = i }
     }
     return at
+  }
+
+  ; Can `equal` find a row with these values by a UNIQUE column?
+  fn keyed:boolean (vals:[Value]) {
+    def found:boolean false
+    if ((array_length vals) != (array_length cols)) { return false }
+    for cols c:ColDef i {
+      def v:Value (itemAt vals i)
+      if (c.unique && (v.kind != 0)) { found = true }
+    }
+    return found
+  }
+
+  ; A live row with exactly these values (NULL equals NULL), found by a UNIQUE
+  ; column or by `whole`; nothing when there is neither.
+  fn equal@(optional):Row (vals:[Value]) {
+    def none@(optional):Row
+    def n:int (array_length cols)
+    if ((array_length vals) != n) { return none }
+    def i:int 0
+    while (i < n) {
+      def c:ColDef (itemAt cols i)
+      def v:Value (itemAt vals i)
+      if (c.unique && (v.kind != 0)) {
+        def hit@(optional):Row (this.lookup(i v))
+        if (null? hit) { return none }
+        def h:Row (unwrap hit)
+        if (Val.rowKey(h.v) != Val.rowKey(vals)) { return none }
+        return hit
+      }
+      i = (i + 1)
+    }
+    if (null? whole) { return none }
+    def ix:Index (unwrap whole)
+    def found:[Row] (ix.find(vals))
+    if ((array_length found) == 0) { return none }
+    def first@(optional):Row (itemAt found 0)
+    return first
+  }
+
+  ; Makes `whole` in one pass over the table; then it is kept up to date.
+  fn indexWhole:void () {
+    if (!null? whole) { return }
+    def ix:Index (new Index)
+    ix.whole = true
+    for rows r:Row i {
+      if r.live { ix.add(r) }
+    }
+    whole = ix
+  }
+  fn forgetWhole:void () {
+    def none@(optional):Index
+    whole = none
+    passes = 0
   }
 
   ; The live row whose UNIQUE column `c` has the value.
@@ -152,11 +225,19 @@ class Table {
     for indexes x:Index j {
       x.add(r)
     }
+    if (!null? whole) {
+      def w:Index (unwrap whole)
+      w.add(r)
+    }
   }
   ; Takes the row out of the indexes, before it dies or its values change.
   fn dropKeys:void (r:Row) {
     for indexes x:Index j {
       x.drop(r)
+    }
+    if (!null? whole) {
+      def w:Index (unwrap whole)
+      w.drop(r)
     }
   }
 
@@ -186,6 +267,7 @@ class Table {
 
 class View {
   def name:string ""
+  def text:string ""
   def cols:[string]
   def query:Query
 }
@@ -195,6 +277,14 @@ class Entry {
   def table@(optional):Table
   def view@(optional):View
   def index@(optional):Index
+  ; its place in the order in which everything was made
+  def seq:int 0
+}
+
+; A CREATE statement as written, of something that exists now.
+class Definition {
+  def seq:int 0
+  def text:string ""
 }
 
 ; One step to undo. Entry changes: the name and what it was. Row changes: the
@@ -216,6 +306,94 @@ class Catalog {
   def entries:[string:Entry]
   def log:[Change]
   def inTransaction:boolean false
+  ; how many things have been made
+  def made:int 0
+
+  Constructor () {
+    this.addSystem("taulu_pending" (strsplit "n,sql" ","))
+    this.addSystem("taulu_rejected" (strsplit "n,reason,sql" ","))
+  }
+
+  ; The first column is INT, the others TEXT.
+  fn addSystem:void (name:string columns:[string]) {
+    def t:Table (new Table)
+    def defs:[ColDef]
+    for columns c:string i {
+      def d:ColDef (new ColDef)
+      d.name = c
+      d.dflt = (Val.nul())
+      if (i > 0) { d.ty = 2 }
+      push defs d
+    }
+    t.name = name
+    t.system = true
+    t.setup(defs)
+    this.addTable(t)
+  }
+
+  ; The place of something made now in the order.
+  fn nextSeq:int () {
+    made = (made + 1)
+    return made
+  }
+
+  ; The tables in the order they were made, without the system tables.
+  fn tables:[Table] () {
+    def found:[Entry]
+    def names:[string] (keys entries)
+    for names k:string i {
+      def e:Entry (unwrap (get entries k))
+      if (!null? e.table) {
+        def t:Table (unwrap e.table)
+        if (false == t.system) { push found e }
+      }
+    }
+    def sorted:[Entry] (sort found (fn:int (a:Entry b:Entry) {
+      return (a.seq - b.seq)
+    }))
+    def out:[Table]
+    for sorted s:Entry j {
+      push out (unwrap s.table)
+    }
+    return out
+  }
+
+  ; After applying records: the tables keep no index of whole rows.
+  fn settle:void () {
+    def names:[string] (keys entries)
+    for names k:string i {
+      def e:Entry (unwrap (get entries k))
+      if (!null? e.table) {
+        def t:Table (unwrap e.table)
+        t.forgetWhole()
+      }
+    }
+  }
+
+  ; The CREATE statements of the tables, views and indexes, in no order.
+  fn definitions:[Definition] () {
+    def out:[Definition]
+    def names:[string] (keys entries)
+    for names k:string i {
+      def e:Entry (unwrap (get entries k))
+      def d:Definition (new Definition)
+      d.seq = e.seq
+      if (!null? e.table) {
+        def t:Table (unwrap e.table)
+        d.text = t.text
+      }
+      if (!null? e.view) {
+        def v:View (unwrap e.view)
+        d.text = v.text
+      }
+      if (!null? e.index) {
+        def x:Index (unwrap e.index)
+        d.text = x.text
+      }
+      if (d.text != "") { push out d }
+    }
+    return out
+  }
 
   fn find:Entry (name:string) {
     def k:string ("t:" + name)
@@ -231,6 +409,7 @@ class Catalog {
     def ch:Change (new Change)
     ch.name = name
     ch.before = (this.find(name))
+    e.seq = (this.nextSeq())
     set entries ("t:" + name) e
     this.record(ch)
   }

@@ -25,6 +25,8 @@ pub enum Fun {
 pub enum Expr {
     Lit(Literal),
     Column(ColumnRef),
+    /// CURRENT_USER
+    User,
     Call(Call),
     Chain(Chain),
     Scalar(Box<Query>),
@@ -169,6 +171,12 @@ pub enum Statement {
     DropView(string),
     CreateIndex(CreateIndex),
     DropIndex(string),
+    CreateRole(string),
+    CreateUser(CreateUser),
+    CreatePolicy(CreatePolicy),
+    DropPolicy(DropPolicy),
+    SetUser(string),
+    Sync(string),
     Insert(Insert),
     Update(Update),
     Delete(Delete),
@@ -205,6 +213,27 @@ pub struct CreateIndex {
     pub table: string,
     pub cols: Vec<string>,
     pub unique: bool,
+}
+
+/// `CREATE USER name [ROLE role, ...]`.
+pub struct CreateUser {
+    pub name: string,
+    pub roles: Vec<string>,
+}
+
+/// `CREATE POLICY name ON table [FOR SELECT | FOR ALL] TO roles USING (cond)`;
+/// `all` is false for FOR SELECT.
+pub struct CreatePolicy {
+    pub name: string,
+    pub table: string,
+    pub all: bool,
+    pub roles: Vec<string>,
+    pub cond: Rc<Expr>,
+}
+
+pub struct DropPolicy {
+    pub name: string,
+    pub table: string,
 }
 
 pub struct ValueList {
@@ -377,6 +406,47 @@ pub fn has_aggregate(e: &Expr, windows: bool) -> bool {
             }
             for k in w.order.iter() {
                 if has_aggregate(&k.e, windows) {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn any_query(list: &Vec<Expr>) -> bool {
+    for e in list.iter() {
+        if has_query(e) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Does the expression contain a subquery?
+pub fn has_query(e: &Expr) -> bool {
+    match e {
+        Expr::Scalar(_) | Expr::Exists(_) | Expr::InQuery(_) => true,
+        Expr::Call(c) => any_query(&c.args),
+        Expr::Chain(c) => {
+            if has_query(&c.first) {
+                return true;
+            }
+            for s in c.steps.iter() {
+                if has_query(&s.e) {
+                    return true;
+                }
+            }
+            false
+        }
+        Expr::Agg(a) => any_query(&a.args),
+        Expr::Window(w) => {
+            if any_query(&w.args) || any_query(&w.partition) {
+                return true;
+            }
+            for k in w.order.iter() {
+                if has_query(&k.e) {
                     return true;
                 }
             }

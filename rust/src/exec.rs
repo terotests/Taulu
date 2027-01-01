@@ -5,6 +5,7 @@ use crate::ast::{Agg, SetOp};
 use crate::catalog::{Catalog, Table};
 use crate::eval::{all_pass, eval, eval_all, passes, Env};
 use crate::plan::*;
+use crate::security::allows;
 use crate::value::{Error, FastBuild, KeyTable, Row, Value};
 use crate::window;
 use std::cmp::Ordering;
@@ -158,7 +159,8 @@ fn filtered(
 fn source_rows(source: &Source, outer: Option<&Env>, catalog: &Catalog) -> Result<Rows, Error> {
     match &source.kind {
         SourceKind::Table(name) => {
-            Ok(Rc::new(catalog.table(name)?.rows().map(|(_, r)| r.clone()).collect()))
+            let rows = catalog.table(name)?.rows().map(|(_, r)| r);
+            Ok(Rc::new(rows.filter(|r| allows(&source.guard, r, catalog)).cloned().collect()))
         }
         SourceKind::Working(rows) => Ok(rows.borrow().clone()),
         SourceKind::Common(common) => common_rows(common, catalog),
@@ -341,15 +343,18 @@ impl<'a> Joiner<'a> {
                     access
                 }
             };
+            let (guard, catalog) = (&select.sources[step.source].guard, self.catalog);
             let go_on = match access {
                 Access::Lookup(table) => {
                     let found = looked_up(table, step, &self.env())?;
-                    let rows: Vec<Row> = found.into_iter().map(|(_, r)| r.clone()).collect();
+                    let rows = found.into_iter().map(|(_, r)| r);
+                    let rows: Vec<Row> = rows.filter(|r| allows(guard, r, catalog)).cloned().collect();
                     self.scan(n, step, rows.iter(), true, &mut matched, sink)?
                 }
                 Access::Index(index) => self.indexed(n, step, &index, &mut matched, sink)?,
                 Access::Table(table) => {
-                    self.scan(n, step, table.rows().map(|(_, r)| r), true, &mut matched, sink)?
+                    let rows = table.rows().map(|(_, r)| r).filter(|r| allows(guard, r, catalog));
+                    self.scan(n, step, rows, true, &mut matched, sink)?
                 }
                 Access::Rows(rows) => self.scan(n, step, rows.iter(), false, &mut matched, sink)?,
             };
@@ -384,7 +389,9 @@ impl<'a> Joiner<'a> {
         // The first step looks its keys up once per run, so an index pays only
         // for a subquery that runs again.
         let index = !step.keys.is_empty() && (n > 0 || (stable && step.runs.get() > 1));
-        if let (Some(table), false, true) = (table, index, n == 0 || step.filter.is_empty()) {
+        // A table that is read again for each row before it is filtered once.
+        let plain = n == 0 || (step.filter.is_empty() && source.guard.is_none());
+        if let (Some(table), false, true) = (table, index, plain) {
             return Ok(Access::Table(table));
         }
         let rows = source_rows(source, self.outer, self.catalog)?;
@@ -557,8 +564,8 @@ fn own_conditions(step: &Step, env: &Env) -> Result<bool, Error> {
 }
 
 /// The rows of a table that an UPDATE or DELETE is about, with their places.
-pub fn matching(name: &str, joins: &Joins, catalog: &Catalog) -> Result<Vec<(u32, Row)>, Error> {
-    let table = catalog.table(name)?;
+pub fn matching(name: &str, plan: &Update, catalog: &Catalog) -> Result<Vec<(u32, Row)>, Error> {
+    let (table, joins) = (catalog.table(name)?, &plan.joins);
     let step = &joins.steps[0];
     let mut found = Vec::new();
     let nothing = Env { rows: &[], outer: None, catalog };
@@ -567,7 +574,8 @@ pub fn matching(name: &str, joins: &Joins, catalog: &Catalog) -> Result<Vec<(u32
     }
     let mut check = |place: u32, row: &Row| {
         let env = Env { rows: std::slice::from_ref(row), outer: None, catalog };
-        if own_conditions(step, &env)?
+        if allows(&plan.guard, row, catalog)
+            && own_conditions(step, &env)?
             && all_pass(&step.after, &env)?
             && all_pass(&joins.last, &env)?
         {

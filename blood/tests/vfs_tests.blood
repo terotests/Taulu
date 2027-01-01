@@ -93,3 +93,24 @@ test "vfs: the exclusive lock keeps others out until it is let go" {
         assert busy && free
     }
 }
+test "vfs: open_existing does not create the file" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vfs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("none.taulu")?
+        assert (try DbFile.open_existing(path)) is .Err(e) && e.kind == .Storage
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+test "vfs: open_existing opens a file to write it" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vfs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("a.taulu")?
+        std.sys.write_text(path, "ab")?
+        let file = DbFile.open_existing(path)?
+        file.append(2, "c")?
+        assert file.read_from(0)?.into_str_lossy() == "abc"
+        file.close()
+    }
+}

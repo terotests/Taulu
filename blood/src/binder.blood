@@ -140,6 +140,7 @@ pub fn bind_expr(mut b: Binder, db: Catalog, e: Ex) -> (Expr, Ty) fails { SqlErr
             }
             (Expr.Lit(v.clone()), ty)
         }
+        .CurrentUser => (Expr.Lit(.Text(db.user.clone())), Ty.Text)
         .Col { table, name } => resolve(mut b, table, name)?
         .Neg(a) => (Expr.Neg(bind_typed(mut b, db, a, .Int)?), Ty.Int)
         .Not(a) => (Expr.Not(bind_typed(mut b, db, a, .Int)?), Ty.Int)
@@ -479,11 +480,12 @@ priv fn bind_cte(mut b: Binder, db: Catalog, c: Cte, recursive: bool) fails { Sq
     b.ctes.push(CteInfo { name: c.name.clone(), kind: .Temp(id), cols })
 }
 
-pub struct BoundSource { kind: SourceKind, cols: Vec<ColInfo>, derived: Vec<QueryPlan> }
+/// `guard` is what a row must pass to exist for the session's user.
+pub struct BoundSource { kind: SourceKind, cols: Vec<ColInfo>, derived: Vec<QueryPlan>, guard: Vec<Expr> }
 
 priv fn add_temp(mut b: Binder, move q: QueryPlan, move cols: Vec<ColInfo>) -> BoundSource {
     b.common.temps.push(TempPlan { q, step: [], all: true, limit: .None, offset: 0, reads: 1 })
-    BoundSource { kind: .Temp((b.common.temps.len() - 1).to_u32()), cols, derived: [] }
+    BoundSource { kind: .Temp((b.common.temps.len() - 1).to_u32()), cols, derived: [], guard: [] }
 }
 
 priv fn bind_source(mut b: Binder, db: Catalog, s: Source) -> BoundSource fails { SqlError } {
@@ -491,7 +493,7 @@ priv fn bind_source(mut b: Binder, db: Catalog, s: Source) -> BoundSource fails 
         .Derived(q) => {
             let (plan, correlated) = bind_nested(mut b, db, q)?
             let cols = plan.cols.clone()
-            if correlated { return BoundSource { kind: .Derived, cols, derived: [plan] } }
+            if correlated { return BoundSource { kind: .Derived, cols, derived: [plan], guard: [] } }
             add_temp(mut b, move plan, move cols)
         }
         .Table(name) => {
@@ -500,12 +502,12 @@ priv fn bind_source(mut b: Binder, db: Catalog, s: Source) -> BoundSource fails 
                 i -= 1
                 if b.ctes[i].name == name {
                     if b.ctes[i].kind is .Temp(id) { b.common.temps[id].reads += 1 }
-                    return BoundSource { kind: b.ctes[i].kind, cols: b.ctes[i].cols.clone(), derived: [] }
+                    return BoundSource { kind: b.ctes[i].kind, cols: b.ctes[i].cols.clone(), derived: [], guard: [] }
                 }
             }
             let .Some(entry) = db.entry(name) else { fail bad(.Table) }
             match entry {
-                .Table(id) => BoundSource { kind: .Table(id), cols: db.tables[id].cols.map { c => ColInfo { name: c.name.clone(), ty: c.ty } }, derived: [] }
+                .Table(id) => table_source(db, id, .Read)?
                 .View(id) => {
                     let (plan, cols) = bind_view(mut b, db, db.views[id].q, db.views[id].cols)?
                     add_temp(mut b, move plan, move cols)
@@ -515,6 +517,13 @@ priv fn bind_source(mut b: Binder, db: Catalog, s: Source) -> BoundSource fails 
         }
     }
 }
+
+/// The table `id` as a source of the rows that the session's user may read or change.
+priv fn table_source(db: Catalog, id: u32, access: Access) -> BoundSource fails { SqlError } {
+    BoundSource { kind: .Table(id), cols: table_cols(db, id), derived: [], guard: guard(db, id, access)? }
+}
+
+pub fn table_cols(db: Catalog, id: u32) -> Vec<ColInfo> { db.tables[id].cols.map { c => ColInfo { name: c.name.clone(), ty: c.ty } } }
 
 /// Binds the query of a view, which sees nothing of the query around it.
 pub fn bind_view(mut b: Binder, db: Catalog, q: Query, names: Vec<str>) -> (QueryPlan, Vec<ColInfo>) fails { SqlError } {
@@ -537,7 +546,7 @@ priv fn add_source(mut b: Binder, mut scope: Scope, mut steps: Vec<Step>, name: 
     b.common.scans += 1
     steps.push(Step {
         kind: s.kind, derived: s.derived, offset, width, used: [], left, scan: b.common.scans - 1,
-        keys: [], unique: .None, named: .None, on: [], filter: [],
+        guard: s.guard, keys: [], unique: .None, named: .None, on: [], filter: [],
     })
     scope.sources.push(ScopeSource { name: name.clone(), offset, cols: s.cols })
 }
@@ -559,7 +568,7 @@ priv fn bind_select(mut b: Binder, db: Catalog, sel: Select, order: Vec<OrderKey
         ons.push(on)
     }
     if sel.from.is_empty() {
-        add_source(mut b, mut scope, mut steps, "", BoundSource { kind: .Unit, cols: [], derived: [] }, false)
+        add_source(mut b, mut scope, mut steps, "", BoundSource { kind: .Unit, cols: [], derived: [], guard: [] }, false)
         ons.push([])
     }
     b.scopes.push(move scope)
@@ -640,7 +649,7 @@ priv fn expand(mut b: Binder, source: u64, mut items: Vec<Expr>, mut cols: Vec<C
 
 pub fn bind_insert(mut b: Binder, db: Catalog, table: str, names: Vec<str>, rows: Vec<Vec<Ex>>, q: Vec<Query>) -> InsertPlan fails { SqlError } {
     let id = db.table_id(table)?
-    let cols = db.tables[id].cols.map { c => ColInfo { name: c.name.clone(), ty: c.ty } }
+    let cols = table_cols(db, id)
     let places: Vec<Option<u32>> = []
     let targets: Vec<Ty> = []
     if names.is_empty() {
@@ -681,8 +690,7 @@ pub fn bind_change(mut b: Binder, db: Catalog, table: str, sets: Vec<SetClause>,
     let id = db.table_id(table)?
     let scope = Scope.new()
     let steps: Vec<Step> = []
-    let source = BoundSource { kind: .Table(id), cols: db.tables[id].cols.map { c => ColInfo { name: c.name.clone(), ty: c.ty } }, derived: [] }
-    add_source(mut b, mut scope, mut steps, table, move source, false)
+    add_source(mut b, mut scope, mut steps, table, table_source(db, id, .Change)?, false)
     b.scopes.push(scope)
     let pool: Vec<Conjunct> = []
     for e in filter { bind_conjuncts(mut b, db, e, mut pool)? }

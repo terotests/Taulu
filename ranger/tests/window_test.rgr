@@ -12,7 +12,7 @@ class WindowTest {
     def q:QueryPlan (f.plan(("SELECT " + call + " FROM n")))
     def s:SelectPlan (itemAt q.selects 0)
     def none@(optional):Env
-    def rn:Run (new Run)
+    def rn:Run (new Run("admin"))
     def col:Column (Window.column(rn (itemAt s.wins 0) n.rows none))
     def out:[string]
     for col.vals v:Value i {

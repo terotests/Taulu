@@ -42,3 +42,6 @@ test "lexer: spans say where each token is" {
     assert std.text.join(spans.map { x => "$x" }, " ") == "0 2 4 8 9 10 10 10"
 }
 test "lexer: INDEX is a keyword" { assert show_toks("Index") == "W:index end" }
+test "lexer: the words of users, policies and SYNC are reserved" {
+    for w in ["role", "user", "policy", "for", "to", "using", "sync", "current_user"] { assert is_reserved(w) }
+}

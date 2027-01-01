@@ -1,9 +1,13 @@
 use ranger::prelude::*;
 
-use crate::engine::run;
 use crate::journal;
 
 const TABLE: &str = "CREATE TABLE t (id INT PRIMARY KEY, a INT DEFAULT 7, s TEXT NOT NULL DEFAULT 'd');";
+
+/// What the script prints for the owner.
+fn run(script: &str) -> string {
+    crate::engine::run(script, "")
+}
 
 /// What the last statement of the script prints, its lines joined by a space.
 /// The script runs on `t` with the rows (1, 10, 'x') and (2, NULL, 'y').
@@ -219,7 +223,11 @@ fn contents(path: &str) -> string {
 }
 
 fn on_file(script: &str, path: &str) -> string {
-    match crate::engine::run_file(script, path) {
+    as_user(script, path, "")
+}
+
+fn as_user(script: &str, path: &str, user: &str) -> string {
+    match crate::engine::run_file(script, path, user) {
         Ok(out) => out,
         Err(kind) => format!("error: {}\n", kind),
     }
@@ -268,7 +276,7 @@ fn a_new_file_gets_the_first_line() {
 fn a_file_that_is_not_a_database_runs_nothing() {
     let path = scratch("engine-bad");
     let _ = std::fs::write(&path, "hello\n");
-    let got = crate::engine::run_file("CREATE TABLE t (a INT);", &path);
+    let got = crate::engine::run_file("CREATE TABLE t (a INT);", &path, "");
     assert_eq!((got.is_err(), contents(&path)), (true, "hello\n".to_string()));
 }
 
@@ -401,4 +409,166 @@ fn index_statements_are_written_as_written() {
     let path = scratch("engine-index-record");
     on_file("CREATE TABLE k (a INT); create unique INDEX  i ON k (a); DROP INDEX i;", &path);
     assert!(contents(&path).ends_with(&format!("{}{}", journal::record(&journal::schema_op("create unique INDEX  i ON k (a)")), journal::record(&journal::schema_op("DROP INDEX i")))));
+}
+
+// ---- users and policies
+
+/// t2 (id, o, v) is seen by role r where o is the user, and by s, only to read, where v > 50.
+const SECURED: &str = "CREATE ROLE r; CREATE ROLE s; CREATE USER ann ROLE r; CREATE USER bob ROLE r, s; CREATE TABLE p (id INT PRIMARY KEY, o TEXT, v INT NOT NULL); CREATE POLICY own ON p TO r USING (o = CURRENT_USER); CREATE POLICY big ON p FOR SELECT TO s USING (v > 50); CREATE VIEW w AS SELECT CURRENT_USER AS u, COUNT(*) AS n FROM p; INSERT INTO p VALUES (1, 'ann', 1), (2, 'bob', 2), (3, 'joe', 99), (4, NULL, 4);";
+
+/// What the script prints for a user on the tables of `SECURED`.
+fn secured(script: &str, user: &str) -> string {
+    let setup = format!("{}SET USER {};", SECURED, user);
+    run(&format!("{}{}", setup, script))[run(&setup).len()..].trim_end().replace("\n", " ")
+}
+
+#[test]
+fn a_session_runs_as_the_given_user_in_lower_case_names() {
+    assert_eq!((run("SELECT CURRENT_USER AS u;"), crate::engine::run("SELECT CURRENT_USER AS u;", "ann"), run("SET USER Bob; SELECT CURRENT_USER AS u;")), ("u\nadmin\n(1 rows)\n".to_string(), "u\nann\n(1 rows)\n".to_string(), "ok\nu\nbob\n(1 rows)\n".to_string()));
+}
+
+#[test]
+fn a_user_sees_the_rows_of_the_policies_of_the_roles() {
+    assert_eq!((secured("SELECT id FROM p ORDER BY id;", "ann"), secured("SELECT id FROM p ORDER BY id;", "bob"), secured("SELECT id FROM p;", "nobody")), ("id 1 (1 rows)".to_string(), "id 2 3 (2 rows)".to_string(), "id (0 rows)".to_string()));
+}
+
+#[test]
+fn a_view_runs_as_the_user_who_uses_it() {
+    assert_eq!((secured("SELECT * FROM w;", "bob"), secured("SELECT * FROM w;", "admin")), ("u|n bob|2 (1 rows)".to_string(), "u|n admin|4 (1 rows)".to_string()));
+}
+
+#[test]
+fn update_and_delete_leave_rows_that_may_only_be_read() {
+    assert_eq!((secured("UPDATE p SET v = 7;", "bob"), secured("DELETE FROM p WHERE id = 3;", "bob"), secured("DELETE FROM p;", "bob")), ("updated 1".to_string(), "deleted 0".to_string(), "deleted 1".to_string()));
+}
+
+#[test]
+fn a_new_row_outside_the_policies_is_a_permission_error_and_changes_nothing() {
+    assert_eq!((secured("INSERT INTO p VALUES (9, 'bob', 1), (8, 'ann', 99); SELECT COUNT(*) AS n FROM p;", "bob"), secured("UPDATE p SET o = 'ann';", "bob")), ("error: permission n 2 (1 rows)".to_string(), "error: permission".to_string()));
+}
+
+#[test]
+fn permission_goes_before_constraint_and_constraints_see_hidden_rows() {
+    assert_eq!((secured("INSERT INTO p VALUES (1, 'joe', NULL);", "bob"), secured("INSERT INTO p VALUES (1, 'bob', 1);", "bob")), ("error: permission".to_string(), "error: constraint".to_string()));
+}
+
+#[test]
+fn only_the_owner_creates_drops_and_sets_the_user() {
+    let got = secured("CREATE TABLE q (a INT); CREATE ROLE ann; DROP VIEW nope; CREATE POLICY x ON p TO r USING ((SELECT 1)); DROP POLICY own ON p; SET USER admin;", "ann");
+    assert_eq!(got, ["error: permission"; 6].join(" "));
+}
+
+#[test]
+fn rollback_brings_back_the_policies_of_a_dropped_table() {
+    assert_eq!(secured("BEGIN; DROP TABLE p; ROLLBACK; SET USER ann; SELECT id FROM p;", "admin"), "ok ok ok ok id 1 (1 rows)");
+}
+
+#[test]
+fn a_table_is_open_again_when_its_last_policy_is_dropped() {
+    assert_eq!(secured("DROP POLICY own ON p; DROP POLICY big ON p; SET USER nobody; SELECT COUNT(*) AS n FROM p;", "admin"), "ok ok ok n 4 (1 rows)");
+}
+
+#[test]
+fn set_user_inside_a_transaction_is_a_transaction_error() {
+    assert_eq!(run("BEGIN; SET USER ann;"), "ok\nerror: transaction\n");
+}
+
+#[test]
+fn users_and_policies_are_in_the_file_and_set_user_is_not() {
+    let path = scratch("engine-users");
+    on_file(SECURED, &path);
+    let before = contents(&path);
+    assert_eq!((on_file("SET USER bob; SELECT COUNT(*) AS n FROM p;", &path), as_user("SELECT COUNT(*) AS n FROM p;", &path, "ann"), contents(&path) == before), ("ok\nn\n2\n(1 rows)\n".to_string(), "n\n1\n(1 rows)\n".to_string(), true));
+}
+
+#[test]
+fn the_system_tables_are_empty_and_their_names_are_taken() {
+    assert_eq!(run("SELECT * FROM taulu_pending; SELECT * FROM taulu_rejected; CREATE TABLE taulu_pending (a INT); DROP TABLE taulu_rejected; DELETE FROM taulu_pending;"), "n|sql\n(0 rows)\nn|reason|sql\n(0 rows)\nerror: table\nerror: table\nerror: table\n");
+}
+
+// ---- local copies
+
+/// A server with the tables of `SECURED`, and the path of a copy for ann.
+fn with_copy(name: &str) -> (string, string) {
+    let server = scratch(&format!("{}-server", name));
+    let copy = scratch(&format!("{}-copy", name));
+    on_file(SECURED, &server);
+    as_user(&format!("SYNC '{}';", server), &copy, "ann");
+    (server, copy)
+}
+
+#[test]
+fn a_copy_runs_as_its_user_and_has_the_rows_of_the_user() {
+    let (_, copy) = with_copy("engine-own");
+    assert_eq!(on_file("SELECT CURRENT_USER AS u, id FROM p;", &copy), "u|id\nann|1\n(1 rows)\n");
+}
+
+#[test]
+fn a_copy_of_another_user_is_a_permission_error() {
+    let (_, copy) = with_copy("engine-other");
+    assert_eq!(crate::engine::run_file("SELECT 1;", &copy, "bob"), Err("permission".to_string()));
+}
+
+#[test]
+fn a_copy_lists_its_pending_transactions_as_written() {
+    let (_, copy) = with_copy("engine-pending");
+    on_file("UPDATE p  SET v = 2 ; UPDATE p SET v = 3 WHERE 0; BEGIN; INSERT INTO p VALUES (7, 'ann', 1); DELETE FROM p WHERE 0; DELETE FROM p WHERE id = 7; COMMIT; BEGIN; DELETE FROM p; ROLLBACK;", &copy);
+    assert_eq!(on_file("SELECT * FROM taulu_pending ORDER BY n;", &copy), "n|sql\n1|UPDATE p  SET v = 2 \n2|INSERT INTO p VALUES (7, 'ann', 1); DELETE FROM p WHERE id = 7\n(2 rows)\n");
+}
+
+#[test]
+fn a_copy_does_not_change_its_schema_or_user() {
+    let (_, copy) = with_copy("engine-schema");
+    assert_eq!(on_file("CREATE TABLE q (a INT); DROP TABLE p; SET USER ann;", &copy), "error: permission\nerror: permission\nerror: permission\n");
+}
+
+#[test]
+fn sync_pushes_what_fits_and_returns_the_rest() {
+    let (server, copy) = with_copy("engine-sync");
+    on_file("UPDATE p SET v = v + 1; INSERT INTO p VALUES (3, 'ann', 1); INSERT INTO p VALUES (5, 'ann', 5);", &copy);
+    let got = on_file(&format!("SYNC '{}'; SELECT * FROM taulu_rejected; SELECT COUNT(*) AS n FROM taulu_pending; SELECT id, v FROM p ORDER BY id;", server), &copy);
+    assert_eq!(got, "pushed 2 rejected 1\nn|reason|sql\n2|constraint|INSERT INTO p VALUES (3, 'ann', 1)\n(1 rows)\nn\n0\n(1 rows)\nid|v\n1|2\n5|5\n(2 rows)\n");
+}
+
+#[test]
+fn sync_with_the_old_copy_prints_the_same_and_leaves_the_server() {
+    let (server, copy) = with_copy("engine-again");
+    on_file("UPDATE p SET v = v + 1; INSERT INTO p VALUES (3, 'ann', 1);", &copy);
+    let old = contents(&copy);
+    let sync = format!("SYNC '{}'; SELECT * FROM taulu_rejected;", server);
+    let first = on_file(&sync, &copy);
+    let after = contents(&server);
+    let _ = std::fs::write(&copy, old);
+    assert_eq!((on_file(&sync, &copy), contents(&server)), (first, after));
+}
+
+#[test]
+fn sync_needs_a_file_and_no_transaction() {
+    assert_eq!((run("SYNC 'x';"), on_file("BEGIN; SYNC 'x';", &scratch("engine-sync-open"))), ("error: storage\n".to_string(), "ok\nerror: transaction\n".to_string()));
+}
+
+#[test]
+fn sync_refuses_what_is_no_server_and_changes_nothing() {
+    let (_, copy) = with_copy("engine-refuse");
+    let path = scratch("engine-refuse-new");
+    let none = scratch("engine-refuse-none");
+    let text = scratch("engine-refuse-text");
+    let _ = std::fs::write(&text, "");
+    let got = on_file(&format!("SYNC '{}'; SYNC '{}'; SYNC '{}'; SYNC '{}';", none, text, copy, path), &path);
+    assert_eq!((got, contents(&path), contents(&text), std::path::Path::new(&none).exists()), (["error: storage\n"; 4].concat(), "taulu 1\n".to_string(), "".to_string(), false));
+}
+
+#[test]
+fn sync_refuses_an_ordinary_database_and_a_server_that_does_not_know_the_copy() {
+    let (server, copy) = with_copy("engine-unknown");
+    let other = scratch("engine-unknown-other");
+    on_file(SECURED, &other);
+    assert_eq!((on_file(&format!("SYNC '{}';", server), &other), on_file(&format!("SYNC '{}';", other), &copy)), ("error: storage\n".to_string(), "error: storage\n".to_string()));
+}
+
+#[test]
+fn a_view_whose_table_was_dropped_is_still_in_the_copy() {
+    let (server, copy) = with_copy("engine-view");
+    on_file("CREATE TABLE gone (a INT); CREATE VIEW g AS SELECT a FROM gone; DROP TABLE gone;", &server);
+    assert_eq!(on_file(&format!("SYNC '{}'; SELECT * FROM g; SELECT n FROM w;", server), &copy), "pushed 0 rejected 0\nerror: table\nn\n1\n(1 rows)\n");
 }

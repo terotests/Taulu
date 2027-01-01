@@ -9,7 +9,7 @@ import argparse, glob, os, subprocess, sys, tempfile, time
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
 import gen, run as R
 OUT = os.path.join(HERE, '..', 'out')
-NOLOCK = {'ranger-js', 'rangerrs-js', 'ranger-java', 'rangerrs-java', 'blood-wasm', 'rust-wasm', 'rangerrs-wasm', 'ranger-wasm'}
+NOLOCK = {'ranger-js', 'rangerrs-js', 'ranger-java', 'rangerrs-java', 'blood-wasm', 'rust-wasm', 'rangerrs-wasm', 'ranger-wasm', 'rust-wasi', 'rangerrs-wasi', 'ranger-wasi'}
 
 def go(cmd, db, sql, timeout=120):
     """Runs a script against the file db; (lines, exit code)."""

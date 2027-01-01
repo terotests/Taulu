@@ -27,11 +27,14 @@ class BinderTest {
       case SK.Update { b.change(st) }
       case SK.Delete { b.change(st) }
       case SK.CreateTable { b.createTable(st) }
-      case SK.CreateView { b.createView(st) }
+      case SK.CreateView { b.createView(st true) }
       case SK.DropTable { b.drop(st) }
       case SK.DropView { b.drop(st) }
       case SK.CreateIndex { b.createIndex(st) }
       case SK.DropIndex { b.drop(st) }
+      case SK.CreatePolicy {
+        def cond:PExpr (b.createPolicy(st))
+      }
     }
     if (b.error == "") { return "ok" }
     return b.error
@@ -65,6 +68,37 @@ class BinderTest {
     BinderTest.windows(t)
     BinderTest.plans(t)
     BinderTest.indexes(t)
+    BinderTest.policies(t)
+  }
+
+  sfn policies:void (t:Check) {
+    BinderTest.is(t "CREATE POLICY p ON t TO r USING (g = 1 AND t.s = CURRENT_USER)" "ok")
+    BinderTest.is(t "CREATE POLICY p ON t TO r USING (NULL)" "ok")
+    BinderTest.is(t "CREATE POLICY p ON nope TO r USING (1)" "table")
+    BinderTest.is(t "CREATE POLICY p ON w TO r USING (1)" "table")
+    BinderTest.is(t "CREATE POLICY p ON taulu_pending TO r USING (1)" "table")
+    BinderTest.is(t "CREATE POLICY p ON t TO r USING (x = 1)" "column")
+    BinderTest.is(t "CREATE POLICY p ON t TO r USING (u.k = 1)" "table")
+    BinderTest.is(t "CREATE POLICY p ON t TO r USING (s)" "type")
+    BinderTest.is(t "CREATE POLICY p ON t TO r USING (g = s)" "type")
+    BinderTest.is(t "CREATE POLICY p ON t TO r USING (SUM(g) = 1)" "aggregate")
+    BinderTest.is(t "CREATE POLICY p ON t TO r USING (RANK() OVER () = 1)" "aggregate")
+    BinderTest.is(t "CREATE POLICY p ON t TO r USING (g IN (SELECT 1))" "syntax")
+    BinderTest.is(t "SELECT CURRENT_USER + 1" "type")
+    t.equal("CURRENT_USER is TEXT and has no name" (BinderTest.names("SELECT CURRENT_USER") + BinderTest.types("SELECT CURRENT_USER")) "?2")
+    BinderTest.is(t "SELECT n, reason, sql FROM taulu_rejected" "ok")
+    BinderTest.is(t "INSERT INTO taulu_pending VALUES (1, 'a')" "table")
+    BinderTest.is(t "UPDATE taulu_pending SET n = 1" "table")
+    BinderTest.is(t "DELETE FROM taulu_rejected" "table")
+    BinderTest.is(t "DROP TABLE taulu_pending" "table")
+    BinderTest.is(t "CREATE TABLE taulu_pending (a INT)" "table")
+    BinderTest.is(t "CREATE VIEW taulu_rejected AS SELECT 1" "table")
+    BinderTest.is(t "CREATE INDEX i ON taulu_pending (n)" "table")
+    def f:Fixture (BinderTest.fixture())
+    def c:Catalog (unwrap f.cat)
+    def b:Binder (new Binder(c))
+    def v:View (b.createView(Fixture.parse("CREATE VIEW x AS SELECT 1 FROM nope") false))
+    t.equal("a view from the file is not checked" b.error "")
   }
 
   sfn outputs:void (t:Check) {

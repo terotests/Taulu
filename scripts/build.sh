@@ -10,7 +10,7 @@ RANGER="js go cpp rust python php java"
 ALL="blood rust rangerrs-cargo"
 for t in $RANGER; do ALL="$ALL ranger-$t"; done
 for t in js go cpp python php java; do ALL="$ALL rangerrs-$t"; done
-ALL="$ALL blood-wasm rust-wasm rangerrs-wasm ranger-wasm"
+ALL="$ALL blood-wasm rust-wasm rangerrs-wasm ranger-wasm rust-wasi rangerrs-wasi ranger-wasi"
 
 # ranger <source> <target> <dir>: source -> target language -> program
 ranger() {
@@ -56,6 +56,20 @@ wasm() {
   done
   echo "node $ROOT/wasm/run.mjs $d/taulu.wasm" > "$d/run"
 }
+# the whole program for WebAssembly with files (WASI), see wasm/wasi.mjs
+wasi() {
+  local b=$1 d=$2 p=$1; [ $b = rangerrs ] && p=ranger-rs
+  local flags="-A warnings -C link-arg=-zstack-size=16777216"
+  if [ $b = ranger ]; then
+    $RGRC -l=rust ranger/src/main.rgr -d="$d" -o=main.rs -nodecli > "$d/rgrc.log" 2>&1
+    # no threads there: main runs on the stack set by the flag above
+    sed -i '/let __rg_main_thread = std::thread::Builder/,/__rg_main_thread.join()/c\  __rg_main_body();' "$d/main.rs"
+    rustc -O --edition 2021 $flags --target wasm32-wasip1 "$d/main.rs" -o "$d/taulu.wasm" || return 1
+  else
+    (cd "$p" && CARGO_TARGET_DIR=$d/target RUSTFLAGS="$flags" cargo build --release -q --target wasm32-wasip1) && cp "$d/target/wasm32-wasip1/release/taulu.wasm" "$d/taulu.wasm" || return 1
+  fi
+  echo "node $ROOT/wasm/wasi-run.mjs $d/taulu.wasm" > "$d/run"
+}
 need() { case $1 in blood|blood-wasm) echo blood;; *-js) echo node;; *-go) echo go;; *-cpp) echo "${CXX:-g++}";; *-python) echo python3;; *-php) echo php;; *-java) echo javac;; *) echo cargo;; esac; }
 one() {
   local b=$1 d=$ROOT/out/$1
@@ -63,6 +77,7 @@ one() {
   mkdir -p "$d"; find "$d" -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +
   case $b in
     *-wasm) wasm "${b%-wasm}" "$d";;
+    *-wasi) wasi "${b%-wasi}" "$d";;
     blood) (cd blood && blood build --release -o "$d/taulu") && echo "$d/taulu" > "$d/run";;
     rust) cargo_ rust "$d";;
     rangerrs-cargo) cargo_ ranger-rs "$d";;
@@ -72,6 +87,6 @@ one() {
   esac > "$d/build.log" 2>&1
   if [ -f "$d/run" ]; then echo "ok   $b"; else echo "FAIL $b"; tail -15 "$d/build.log"; return 1; fi
 }
-export -f one ranger wasm cargo_ need; export ROOT RGRC
+export -f one ranger wasm wasi cargo_ need; export ROOT RGRC
 # shellcheck disable=SC2086
 printf '%s\n' ${@:-$ALL} | xargs -P "${JOBS:-4}" -I{} bash -c 'one {}'

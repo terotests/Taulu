@@ -12,10 +12,22 @@ pub fn Parser.new(script: str) -> Parser {
 
 /// The latest statement as written, from its first token to the last one before its `;`.
 pub fn Parser.statement_text(p: Parser) -> str {
-    let last = if p.at > p.first && is_sym_at(p, p.at - 1, ";") { p.at - 1 } else { p.at }
+    let last = if ends_in_semicolon(p) { p.at - 1 } else { p.at }
     if last <= p.first { return "" }
+    text_between(p, p.spans[2 * p.first], p.spans[2 * (last - 1) + 1])
+}
+
+/// The latest statement as written up to its `;`, with the white space and comments before that.
+pub fn Parser.whole_text(p: Parser) -> str {
+    if !ends_in_semicolon(p) { return p.statement_text() }
+    text_between(p, p.spans[2 * p.first], p.spans[2 * (p.at - 1)])
+}
+
+priv fn ends_in_semicolon(p: Parser) -> bool { p.at > p.first && is_sym_at(p, p.at - 1, ";") }
+
+priv fn text_between(p: Parser, from: u64, to: u64) -> str {
     let b: [u8] = p.script
-    std.text.from_utf8_lossy(b[p.spans[2 * p.first]..p.spans[2 * (last - 1) + 1]])
+    std.text.from_utf8_lossy(b[from..to])
 }
 
 priv fn is_sym_at(p: Parser, i: u64, s: str) -> bool { p.toks[i] is .Sym(x) && x == s }
@@ -66,10 +78,15 @@ priv fn need_count(mut p: Parser) -> u64 fails { SqlError } {
     n.to_u64()
 }
 
-priv fn names_in_parens(mut p: Parser) -> Vec<str> fails { SqlError } {
-    need_sym(mut p, "(")?
+priv fn names(mut p: Parser) -> Vec<str> fails { SqlError } {
     let out: Vec<str> = [need_name(mut p)?]
     while eat_sym(mut p, ",") { out.push(need_name(mut p)?) }
+    out
+}
+
+priv fn names_in_parens(mut p: Parser) -> Vec<str> fails { SqlError } {
+    need_sym(mut p, "(")?
+    let out = names(mut p)?
     need_sym(mut p, ")")?
     out
 }
@@ -97,6 +114,12 @@ priv fn statement(mut p: Parser) -> Statement fails { SqlError } {
     if starts_query(p) { return .Select(query(mut p)?) }
     if eat_word(mut p, "create") {
         if eat_word(mut p, "table") { return create_table(mut p)? }
+        if eat_word(mut p, "role") { return .CreateRole(need_name(mut p)?) }
+        if eat_word(mut p, "user") {
+            let name = need_name(mut p)?
+            return .CreateUser { name, roles: if eat_word(mut p, "role") { names(mut p)? } else { [] } }
+        }
+        if eat_word(mut p, "policy") { return create_policy(mut p)? }
         let unique = eat_word(mut p, "unique")
         if unique || eat_word(mut p, "index") { return index_def(mut p, unique)? }
         need_word(mut p, "view")?
@@ -108,6 +131,11 @@ priv fn statement(mut p: Parser) -> Statement fails { SqlError } {
     if eat_word(mut p, "drop") {
         if eat_word(mut p, "table") { return .DropTable(need_name(mut p)?) }
         if eat_word(mut p, "index") { return .DropIndex(need_name(mut p)?) }
+        if eat_word(mut p, "policy") {
+            let name = need_name(mut p)?
+            need_word(mut p, "on")?
+            return .DropPolicy { name, table: need_name(mut p)? }
+        }
         need_word(mut p, "view")?
         return .DropView(need_name(mut p)?)
     }
@@ -128,6 +156,15 @@ priv fn statement(mut p: Parser) -> Statement fails { SqlError } {
         need_word(mut p, "from")?
         let table = need_name(mut p)?
         return .Delete { table, filter: clause(mut p, "where")? }
+    }
+    if eat_word(mut p, "set") {
+        need_word(mut p, "user")?
+        return .SetUser(need_name(mut p)?)
+    }
+    if eat_word(mut p, "sync") {
+        let path = if p.toks[p.at] is .Text(t) { t.clone() } else { fail syntax() }
+        p.at += 1
+        return .Sync(path)
     }
     if eat_word(mut p, "begin") { return .Begin }
     if eat_word(mut p, "commit") { return .Commit }
@@ -155,6 +192,26 @@ priv fn index_def(mut p: Parser, unique: bool) -> Statement fails { SqlError } {
     need_word(mut p, "on")?
     let table = need_name(mut p)?
     .CreateIndex { name, table, cols: names_in_parens(mut p)?, unique }
+}
+
+/// `POLICY name ON table [FOR SELECT | FOR ALL] TO role, ... USING (cond)` after CREATE POLICY. A
+/// subquery in `cond` is found later, after the permission to create the policy.
+priv fn create_policy(mut p: Parser) -> Statement fails { SqlError } {
+    let name = need_name(mut p)?
+    need_word(mut p, "on")?
+    let table = need_name(mut p)?
+    let reads_only = false
+    if eat_word(mut p, "for") {
+        reads_only = eat_word(mut p, "select")
+        if !reads_only { need_word(mut p, "all")? }
+    }
+    need_word(mut p, "to")?
+    let roles = names(mut p)?
+    need_word(mut p, "using")?
+    need_sym(mut p, "(")?
+    let cond = expr(mut p, 0)?
+    need_sym(mut p, ")")?
+    .CreatePolicy { name, table, reads_only, roles, cond }
 }
 
 priv fn column_def(mut p: Parser) -> ColumnDef fails { SqlError } {
@@ -482,6 +539,7 @@ priv fn primary(mut p: Parser) -> Ex fails { SqlError } {
         if eat_sym(mut p, ".") { return .Col { table: n, name: need_name(mut p)? } }
         return .Col { table: "", name: n }
     }
+    if eat_word(mut p, "current_user") { return .CurrentUser }
     if eat_word(mut p, "case") { return case_expr(mut p)? }
     if eat_word(mut p, "exists") {
         need_sym(mut p, "(")?
@@ -614,7 +672,7 @@ priv fn count_in(list: Vec<Ex>, windows: bool) -> u64 {
 /// How many aggregates `e` has outside its subqueries; `windows` counts the window functions too.
 pub fn count_aggregates(e: Ex, windows: bool) -> u64 {
     match e {
-        .Lit(_) | .Col { .. } | .Scalar(_) | .Exists(_) => 0
+        .Lit(_) | .CurrentUser | .Col { .. } | .Scalar(_) | .Exists(_) => 0
         .Neg(a) | .Not(a) | .IsNull(a) => count_aggregates(a, windows)
         .Bin { a, b, .. } => count_aggregates(a, windows) + count_aggregates(b, windows)
         .InList { e: a, list } => count_aggregates(a, windows) + count_in(list, windows)
@@ -632,5 +690,23 @@ pub fn count_aggregates(e: Ex, windows: bool) -> u64 {
             for k in over.order { n += count_aggregates(k.e, windows) }
             if windows { n + 1 } else { n }
         }
+    }
+}
+
+priv fn any_subquery(list: Vec<Ex>) -> bool { list.any { e => has_subquery(e) } }
+
+/// Whether a query stands anywhere in `e`.
+pub fn has_subquery(e: Ex) -> bool {
+    match e {
+        .Lit(_) | .CurrentUser | .Col { .. } => false
+        .Scalar(_) | .Exists(_) | .InQuery { .. } => true
+        .Neg(a) | .Not(a) | .IsNull(a) => has_subquery(a)
+        .Bin { a, b, .. } => has_subquery(a) || has_subquery(b)
+        .InList { e: a, list } => has_subquery(a) || any_subquery(list)
+        .Between { e: a, lo, hi } => has_subquery(a) || has_subquery(lo) || has_subquery(hi)
+        .Case { subject, whens, other } => any_subquery(subject) || any_subquery(other) || whens.any({ w => has_subquery(w.cond) || has_subquery(w.result) })
+        .Call { args, .. } => any_subquery(args)
+        .Aggregate(call) => any_subquery(call.args)
+        .Window { call, over } => any_subquery(call.args) || any_subquery(over.partition) || over.order.any({ k => has_subquery(k.e) })
     }
 }

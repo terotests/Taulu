@@ -16,14 +16,15 @@ pub enum Token {
 }
 
 /// Sorted, for binary search.
-const KEYWORDS: [&str; 67] = [
+const KEYWORDS: [&str; 75] = [
     "ALL", "AND", "AS", "ASC", "BEGIN", "BETWEEN", "BY", "CASE", "COMMIT", "CREATE", "CROSS",
-    "CURRENT", "DEFAULT", "DELETE", "DESC", "DISTINCT", "DROP", "ELSE", "END", "EXCEPT",
-    "EXISTS", "FOLLOWING", "FROM", "GROUP", "HAVING", "IN", "INDEX", "INNER", "INSERT", "INT",
-    "INTERSECT", "INTO", "IS", "JOIN", "KEY", "LEFT", "LIKE", "LIMIT", "NOT", "NULL", "OFFSET",
-    "ON", "OR", "ORDER", "OUTER", "OVER", "PARTITION", "PRECEDING", "PRIMARY", "RECURSIVE",
-    "ROLLBACK", "ROW", "ROWS", "SELECT", "SET", "TABLE", "TEXT", "THEN", "UNBOUNDED", "UNION",
-    "UNIQUE", "UPDATE", "VALUES", "VIEW", "WHEN", "WHERE", "WITH",
+    "CURRENT", "CURRENT_USER", "DEFAULT", "DELETE", "DESC", "DISTINCT", "DROP", "ELSE", "END",
+    "EXCEPT", "EXISTS", "FOLLOWING", "FOR", "FROM", "GROUP", "HAVING", "IN", "INDEX", "INNER",
+    "INSERT", "INT", "INTERSECT", "INTO", "IS", "JOIN", "KEY", "LEFT", "LIKE", "LIMIT", "NOT",
+    "NULL", "OFFSET", "ON", "OR", "ORDER", "OUTER", "OVER", "PARTITION", "POLICY", "PRECEDING",
+    "PRIMARY", "RECURSIVE", "ROLE", "ROLLBACK", "ROW", "ROWS", "SELECT", "SET", "SYNC", "TABLE",
+    "TEXT", "THEN", "TO", "UNBOUNDED", "UNION", "UNIQUE", "UPDATE", "USER", "USING", "VALUES",
+    "VIEW", "WHEN", "WHERE", "WITH",
 ];
 
 fn keyword(word: &str) -> Option<&'static str> {

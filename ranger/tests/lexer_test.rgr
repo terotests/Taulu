@@ -25,6 +25,7 @@ class LexerTest {
     LexerTest.texts(t)
     t.equal("an empty script is only the end" LexerTest.show("") "end")
     t.equal("keywords are known in any case" LexerTest.show("SeLeCT") "k:select end")
+    t.equal("the words of users, policies and copies are keywords" LexerTest.show("ROLE user POLICY for TO using SYNC Current_User") "k:role k:user k:policy k:for k:to k:using k:sync k:current_user end")
     t.equal("names become lower case" LexerTest.show("User_1 _x") "n:user_1 n:_x end")
     t.equal("function names are their own kind" LexerTest.show("Row_Number") "f:row_number end")
     t.equal("integers are read" LexerTest.show("0 2147483647") "i:0 i:2147483647 end")

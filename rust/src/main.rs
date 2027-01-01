@@ -23,6 +23,8 @@ mod journal;
 mod lexer;
 mod parser;
 mod plan;
+mod security;
+mod sync;
 mod value;
 mod vfs;
 mod window;
@@ -40,12 +42,20 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let path = std::env::args().nth(1);
-    let run = std::thread::Builder::new().stack_size(STACK).spawn(move || {
+    let (mut path, mut user) = (None, None);
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--user" {
+            user = args.next();
+        } else if path.is_none() {
+            path = Some(arg);
+        }
+    }
+    let run = move || {
         let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
         // With a file each result is out as soon as it is committed.
         let live = path.is_some();
-        let opened = engine::run_with(&script, path.as_deref(), &mut |text| {
+        let opened = engine::run_with(&script, path.as_deref(), user.as_deref(), &mut |text| {
             let _ = stdout.write_all(text.as_bytes());
             if live {
                 let _ = stdout.flush();
@@ -57,8 +67,12 @@ fn main() {
             let _ = stdout.flush();
             std::process::exit(1);
         }
-    });
-    match run.map(|thread| thread.join()) {
+    };
+    if cfg!(target_os = "wasi") {
+        // No threads there; the stack is set when the module is linked.
+        return run();
+    }
+    match std::thread::Builder::new().stack_size(STACK).spawn(run).map(|thread| thread.join()) {
         Ok(Ok(())) => {}
         _ => std::process::exit(1),
     }

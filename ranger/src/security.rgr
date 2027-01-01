@@ -1,0 +1,275 @@
+; Users, roles and policies: the rows of a table that a user may read, whether a
+; user may change a row or add one, and who may run which statement. `admin`
+; always exists and nothing limits it.
+Import "value.rgr"
+Import "ast.rgr"
+Import "catalog.rgr"
+Import "plan.rgr"
+Import "eval.rgr"
+
+class Role {
+  def name:string ""
+  def made:Definition
+}
+
+class User {
+  def name:string ""
+  def roles:[string]
+  def made:Definition
+}
+
+; The condition is over the row of the table. `all`: also for changing rows.
+class Policy {
+  def name:string ""
+  def table:string ""
+  def roles:[string]
+  def all:boolean true
+  def cond:PExpr
+  def made:Definition
+}
+
+; Everything that CREATE ROLE, USER and POLICY made. A change makes new lists, so
+; that ROLLBACK can keep the ones before.
+class Rights {
+  def roles:[Role]
+  def users:[User]
+  def policies:[Policy]
+
+  fn copy:Rights () {
+    def r:Rights (new Rights)
+    for roles a:Role i {
+      push r.roles a
+    }
+    for users b:User i2 {
+      push r.users b
+    }
+    for policies c:Policy i3 {
+      push r.policies c
+    }
+    return r
+  }
+}
+
+class Security {
+  def rights:Rights
+  ; what they were at BEGIN
+  def before@(optional):Rights
+  ; the rules of the user who asked last, "" when they have to be made again
+  def rulesOf:string ""
+  def rules:AccessMap
+
+  Constructor () {
+    rights = (new Rights)
+    rules = (new AccessMap)
+  }
+
+  ; May the user run a statement of this kind? In a local copy nobody changes
+  ; the schema or the user.
+  sfn mayRun:boolean (user:string inCopy:boolean kind:SK) {
+    if ((user == "admin") && (false == inCopy)) { return true }
+    switch kind {
+      case SK.CreateTable { return false }
+      case SK.CreateView { return false }
+      case SK.CreateIndex { return false }
+      case SK.CreateRole { return false }
+      case SK.CreateUser { return false }
+      case SK.CreatePolicy { return false }
+      case SK.DropTable { return false }
+      case SK.DropView { return false }
+      case SK.DropIndex { return false }
+      case SK.DropPolicy { return false }
+      case SK.SetUser { return false }
+    }
+    return true
+  }
+
+  ; ---- CREATE and DROP; "" or the error, and then nothing has changed ----
+
+  fn hasRole:boolean (name:string) {
+    def found:boolean false
+    for rights.roles r:Role i {
+      if (r.name == name) { found = true }
+    }
+    return found
+  }
+  fn knowsRoles:boolean (names:[string]) {
+    def all:boolean true
+    for names n:string i {
+      if (false == this.hasRole(n)) { all = false }
+    }
+    return all
+  }
+  ; The roles of a user; none when the user has not been made.
+  fn rolesOf:[string] (user:string) {
+    def none:[string]
+    for rights.users u:User i {
+      if (u.name == user) { return u.roles }
+    }
+    return none
+  }
+  fn hasUser:boolean (name:string) {
+    def found:boolean (name == "admin")
+    for rights.users u:User i {
+      if (u.name == name) { found = true }
+    }
+    return found
+  }
+  fn hasPolicy:boolean (name:string table:string) {
+    def found:boolean false
+    for rights.policies p:Policy i {
+      if ((p.name == name) && (p.table == table)) { found = true }
+    }
+    return found
+  }
+
+  sfn definition:Definition (st:Stmt seq:int) {
+    def d:Definition (new Definition)
+    d.seq = seq
+    d.text = st.text
+    return d
+  }
+  fn change:void (next:Rights) {
+    rights = next
+    rulesOf = ""
+  }
+
+  fn createRole:string (st:Stmt seq:int) {
+    if ((st.name == "admin") || (this.hasRole(st.name))) { return "table" }
+    def r:Role (new Role)
+    r.name = st.name
+    r.made = (Security.definition(st seq))
+    def next:Rights (rights.copy())
+    push next.roles r
+    this.change(next)
+    return ""
+  }
+  fn createUser:string (st:Stmt seq:int) {
+    if (this.hasUser(st.name) || (false == this.knowsRoles(st.roles))) { return "table" }
+    def u:User (new User)
+    u.name = st.name
+    u.roles = st.roles
+    u.made = (Security.definition(st seq))
+    def next:Rights (rights.copy())
+    push next.users u
+    this.change(next)
+    return ""
+  }
+  ; `cond` is the condition as Binder.createPolicy gave it.
+  fn createPolicy:string (st:Stmt cond:PExpr seq:int) {
+    if (this.hasPolicy(st.name st.table) || (false == this.knowsRoles(st.roles))) { return "table" }
+    def p:Policy (new Policy)
+    p.name = st.name
+    p.table = st.table
+    p.roles = st.roles
+    p.all = st.forAll
+    p.cond = cond
+    p.made = (Security.definition(st seq))
+    def next:Rights (rights.copy())
+    push next.policies p
+    this.change(next)
+    return ""
+  }
+  fn dropPolicy:string (name:string table:string) {
+    if (false == this.hasPolicy(name table)) { return "table" }
+    this.keepPolicies(name table)
+    return ""
+  }
+  ; DROP TABLE drops the policies of the table.
+  fn dropTable:void (table:string) {
+    this.keepPolicies("" table)
+  }
+  ; All policies but the one of a table with the name, or all of the table for "".
+  fn keepPolicies:void (name:string table:string) {
+    def next:Rights (rights.copy())
+    def kept:[Policy]
+    for rights.policies p:Policy i {
+      if ((p.table != table) || ((name != "") && (p.name != name))) { push kept p }
+    }
+    next.policies = kept
+    this.change(next)
+  }
+
+  ; The CREATE statements of the roles, the policies and one user, in no order.
+  fn definitions:[Definition] (user:string) {
+    def out:[Definition]
+    for rights.roles r:Role i {
+      push out (unwrap r.made)
+    }
+    for rights.users u:User i2 {
+      if (u.name == user) { push out (unwrap u.made) }
+    }
+    for rights.policies p:Policy i3 {
+      push out (unwrap p.made)
+    }
+    return out
+  }
+
+  ; ---- transactions ----
+
+  fn begin:void () {
+    before = rights
+  }
+  fn rollback:void () {
+    if (null? before) { return }
+    def old:Rights (unwrap before)
+    this.change(old)
+  }
+
+  ; ---- rows ----
+
+  ; What the policies let a user do, for each table that has any.
+  fn accessOf:AccessMap (user:string) {
+    if (rulesOf == user) { return (unwrap rules) }
+    def map:AccessMap (new AccessMap)
+    rules = map
+    rulesOf = user
+    if (user == "admin") { return map }
+    def roles:[string] (this.rolesOf(user))
+    for rights.policies p:Policy i {
+      def k:string ("t:" + p.table)
+      if (false == (has map.tables k)) { set map.tables k (new Access) }
+      if (Security.share(p.roles roles)) {
+        def a:Access (unwrap (get map.tables k))
+        def cond:PExpr (unwrap p.cond)
+        push a.reads cond
+        if p.all { push a.changes cond }
+      }
+    }
+    return map
+  }
+  sfn share:boolean (a:[string] b:[string]) {
+    def found:boolean false
+    for a x:string i {
+      for b y:string j {
+        if (x == y) { found = true }
+      }
+    }
+    return found
+  }
+
+  ; The access is nothing when no policy limits the user on the table.
+  sfn mayRead:boolean (run:Run a@(optional):Access r:Row) {
+    if (null? a) { return true }
+    def ac:Access (unwrap a)
+    return Security.holds(run ac.reads r)
+  }
+  ; May the user change or remove the row, or add it?
+  sfn mayChange:boolean (run:Run a@(optional):Access r:Row) {
+    if (null? a) { return true }
+    def ac:Access (unwrap a)
+    return Security.holds(run ac.changes r)
+  }
+  sfn mayAdd:boolean (run:Run a@(optional):Access rows:[Row]) {
+    if (null? a) { return true }
+    def all:boolean true
+    for rows r:Row i {
+      if (all && (false == Security.mayChange(run a r))) { all = false }
+    }
+    return all
+  }
+  sfn holds:boolean (run:Run conds:[PExpr] r:Row) {
+    def env:Env (new Env)
+    env.row = r
+    return Evaluator.passesAny(run conds env)
+  }
+}

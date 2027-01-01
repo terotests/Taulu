@@ -183,6 +183,7 @@ priv fn show_changes(db: Catalog) -> str {
             .Define(text) => "Q:$text"
             .Add { table, row } => "+$table:${show_rows([row.clone()])}"
             .Remove { table, row } => "-$table:${show_rows([row.clone()])}"
+            _ => "?"
         })
     }
     std.text.join(out, " ")
@@ -428,4 +429,118 @@ test "catalog: COMMIT of DROP INDEX lets the index go" {
     db.drop_index("ia")?
     db.commit()?
     assert db.tables[0].indexes[0].map.len() == 0 && db.entry("ia").is_none()
+}
+
+/// `keyed_db` with the role `r`, the user `bob` and the policies `p` and `q` on `t`.
+priv fn guarded_db() -> Catalog fails { SqlError } {
+    let db = keyed_db()?
+    db.create_role("r")?
+    db.create_user("bob", ["r"])?
+    db.create_policy(0, "p", false, ["r"], .Lit(.Int(1)))
+    db.create_policy(0, "q", true, ["r"], .Lit(.Int(1)))
+    db
+}
+
+priv fn policy_names(db: Catalog) -> str { std.text.join(db.tables[0].policies.map { p => p.name.clone() }, " ") }
+
+test "catalog: a role is made once" {
+    let db = guarded_db()?
+    assert (try db.create_role("r")) is .Err(e) && e.kind == .Table
+}
+test "catalog: a user is made once" {
+    let db = guarded_db()?
+    assert (try db.create_user("bob", [])) is .Err(e) && e.kind == .Table
+}
+test "catalog: admin exists" {
+    let db = Catalog.new()
+    assert (try db.create_user("admin", [])).is_err() && (try db.create_role("admin")).is_err()
+}
+test "catalog: a user of an unknown role" {
+    let db = guarded_db()?
+    assert (try db.create_user("eve", ["r", "x"])) is .Err(e) && e.kind == .Table
+}
+test "catalog: roles, users and tables have their own names" {
+    let db = guarded_db()?
+    db.create_role("t")?
+    db.create_role("bob")?
+    db.create_user("r", [])?
+    assert db.roles.len() == 3 && db.users.len() == 2
+}
+test "catalog: DROP POLICY of an unknown policy or table" {
+    let db = guarded_db()?
+    assert (try db.drop_policy("x", "t")) is .Err(e) && e.kind == .Table
+    assert (try db.drop_policy("p", "x")) is .Err(f) && f.kind == .Table
+}
+test "catalog: ROLLBACK undoes roles, users and policies" {
+    let db = keyed_db()?
+    db.begin()?
+    db.create_role("r")?
+    db.create_user("bob", ["r"])?
+    db.create_policy(0, "p", false, ["r"], .Lit(.Int(1)))
+    db.rollback()?
+    assert db.roles.len() == 0 && db.users.len() == 0 && policy_names(db) == ""
+}
+test "catalog: ROLLBACK brings a dropped policy back to its place" {
+    let db = guarded_db()?
+    db.begin()?
+    db.drop_policy("p", "t")?
+    assert policy_names(db) == "q"
+    db.rollback()?
+    assert policy_names(db) == "p q"
+}
+test "catalog: DROP TABLE drops the policies of the table and ROLLBACK brings them back" {
+    let db = guarded_db()?
+    db.begin()?
+    db.drop_entry("t", false)?
+    db.rollback()?
+    assert policy_names(db) == "p q"
+    db.drop_entry("t", false)?
+    assert policy_names(db) == ""
+}
+test "catalog: a system table cannot be changed, dropped or made" {
+    let db = Catalog.new()
+    add_system_tables(mut db)
+    assert (try db.table_id("taulu_pending")) is .Err(e) && e.kind == .Table
+    assert (try db.drop_entry("taulu_rejected", false)).is_err() && (try db.create_table("taulu_pending", [])).is_err()
+    assert db.entry("taulu_pending").is_some() && db.live_tables().is_empty()
+}
+test "catalog: the definitions are the CREATE statements of what exists, in their order" {
+    let db = Catalog.new()
+    for s in ["CREATE ROLE r", "CREATE TABLE b (x INT)", "CREATE USER eve", "CREATE TABLE a (x INT)", "CREATE VIEW v AS SELECT 1", "CREATE INDEX i ON b (x)", "CREATE INDEX j ON a (x)", "CREATE USER bob ROLE r", "CREATE POLICY p ON b TO r USING (1)", "DROP TABLE a"] {
+        load_definition(s, mut db)
+    }
+    assert std.text.join(db.definitions("bob"), ";") == "CREATE ROLE r;CREATE TABLE b (x INT);CREATE VIEW v AS SELECT 1;CREATE INDEX i ON b (x);CREATE USER bob ROLE r;CREATE POLICY p ON b TO r USING (1)"
+    assert std.text.join(db.definitions("nobody"), ";") == "CREATE ROLE r;CREATE TABLE b (x INT);CREATE VIEW v AS SELECT 1;CREATE INDEX i ON b (x);CREATE POLICY p ON b TO r USING (1)"
+}
+test "catalog: a row is found by its values with and without a key" {
+    let db = keyed_db()?
+    make_table(mut db, "CREATE TABLE d (a INT, b TEXT)", "1|x;NULL|x;1|x;2|NULL")?
+    assert find_row(mut db.tables[0], vals("3|30|c")) == .Some(2) && find_row(mut db.tables[0], vals("3|30|x")) == .None
+    assert find_row(mut db.tables[1], vals("NULL|x")) == .Some(1) && find_row(mut db.tables[1], vals("2|x")) == .None
+}
+test "catalog: the places of rows follow what is changed and undone" {
+    let db = Catalog.new()
+    make_table(mut db, "CREATE TABLE d (a INT, b TEXT)", "1|x;2|y;3|z;1|x")?
+    let _ = find_row(mut db.tables[0], vals("1|x"))
+    db.begin()?
+    db.delete_rows(0, [0])
+    db.insert_rows(0, rows_from("5|v"))?
+    db.update_rows(0, [1], rows_from("7|w"))?
+    assert find_row(mut db.tables[0], vals("2|y")) == .None && find_row(mut db.tables[0], vals("7|w")) == .Some(1)
+    db.rollback()?
+    for r in ["1|x", "2|y", "3|z"] {
+        let .Some(at) = find_row(mut db.tables[0], vals(r)) else { fail violated() }
+        assert same_row(vals(r), db.tables[0].rows[at])
+    }
+    assert find_row(mut db.tables[0], vals("5|v")) == .None
+}
+test "catalog: rows are loaded alike with and without the places" {
+    let db = Catalog.new()
+    make_table(mut db, "CREATE TABLE d (a INT, b TEXT)", "1|x;2|NULL;1|x;3|z")?
+    db.load_rows(0, rows_from("1|x"), rows_from("4|u"))
+    db.load_rows(0, rows_from("2|NULL;1|x"), rows_from("5|v"))
+    assert sorted_rows(db) == "3|z;4|u;5|v"
+    db.forget_places()
+    db.load_rows(0, rows_from("4|u"), [])
+    assert sorted_rows(db) == "3|z;5|v"
 }

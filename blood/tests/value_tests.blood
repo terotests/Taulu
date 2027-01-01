@@ -91,3 +91,4 @@ test "value: a row set keeps one of equal rows" {
     for r in rows_from("1|NULL;1|NULL;2|NULL") { let _ = s.insert(r.clone()) }
     assert show_rows(s.rows) == "1|NULL;2|NULL"
 }
+test "value: the permission error has its word" { assert Kind.Permission.word() == "permission" }

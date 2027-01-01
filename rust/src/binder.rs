@@ -3,6 +3,7 @@
 use crate::ast::{self, Agg, BinOp, Func, SetOp, Type, WinFunc};
 use crate::catalog::{Catalog, Column, Relation, View};
 use crate::plan::*;
+use crate::security;
 use crate::value::{Error, Value};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -76,6 +77,28 @@ pub fn bind_view(catalog: &Catalog, view: &View) -> Bound<Common> {
     Binder::new(catalog).view(view)
 }
 
+/// Binds the condition of a policy on the table, checking all that a CREATE POLICY
+/// says before it.
+pub fn bind_policy(
+    catalog: &Catalog,
+    name: &str,
+    table: &str,
+    roles: &[String],
+    cond: &ast::Expr,
+) -> Bound<Expr> {
+    if cond.has_query() {
+        return Err(Error::Syntax);
+    }
+    let known = roles.iter().all(|role| catalog.has_role(role));
+    if !known || catalog.writable(table)?.policies().iter().any(|p| p.name == name) {
+        return Err(Error::Table);
+    }
+    let mut binder = Binder::new(catalog);
+    let (_, visible) = binder.table(table)?;
+    binder.scopes.push(Scope { sources: vec![visible], ..Scope::default() });
+    binder.typed(cond, Type::Int)
+}
+
 pub fn bind_columns(columns: &[ast::ColumnDef]) -> Bound<Vec<Column>> {
     let mut seen = HashSet::new();
     columns
@@ -108,7 +131,8 @@ pub fn bind_insert(
     columns: &Option<Vec<String>>,
     source: &ast::InsertSource,
 ) -> Bound<Insert> {
-    let table = catalog.table(table)?;
+    let guard = security::changing(catalog, table);
+    let table = catalog.writable(table)?;
     let places = match columns {
         None => (0..table.columns.len()).collect(),
         Some(names) => places(&table.columns, names.iter())?,
@@ -136,7 +160,7 @@ pub fn bind_insert(
     let columns = columns
         .map(|(c, column)| places.iter().position(|p| *p == c).ok_or_else(|| column.default.clone()))
         .collect();
-    Ok(Insert { source, columns })
+    Ok(Insert { source, columns, guard })
 }
 
 /// The places of different columns of a table.
@@ -159,7 +183,7 @@ pub fn bind_index(catalog: &Catalog, name: &str, table: &str, columns: &[String]
     if catalog.is_taken(name) {
         return Err(Error::Table);
     }
-    places(&catalog.table(table)?.columns, columns.iter())
+    places(&catalog.writable(table)?.columns, columns.iter())
 }
 
 /// Binds an UPDATE; a DELETE is one that sets nothing.
@@ -169,11 +193,10 @@ pub fn bind_update(
     set: &[(String, ast::Expr)],
     filter: &Option<ast::Expr>,
 ) -> Bound<Update> {
-    let table = catalog.table(name)?;
+    let table = catalog.writable(name)?;
     let places = places(&table.columns, set.iter().map(|(name, _)| name))?;
     let mut binder = Binder::new(catalog);
-    let (source, visible) =
-        binder.source(&ast::Source::Named { name: name.to_string(), alias: None })?;
+    let (source, visible) = binder.table(name)?;
     binder.scopes.push(Scope { sources: vec![visible], ..Scope::default() });
     let set = places
         .iter()
@@ -182,7 +205,7 @@ pub fn bind_update(
         .collect::<Bound<_>>()?;
     let filter = filter.as_ref().map(|f| binder.typed(f, Type::Int)).transpose()?;
     let joins = plan_joins(&[source], vec![(false, Vec::new())], filter, catalog);
-    Ok(Update { set, joins })
+    Ok(Update { set, joins, guard: security::changing(catalog, name) })
 }
 
 impl<'a> Binder<'a> {
@@ -311,6 +334,11 @@ impl<'a> Binder<'a> {
         if sub.query.types.len() != 1 { Err(Error::Arity) } else { Ok((sub, ty)) }
     }
 
+    /// A table as a source under its own name.
+    fn table(&mut self, name: &str) -> Bound<(Source, Visible)> {
+        self.source(&ast::Source::Named { name: name.to_string(), alias: None })
+    }
+
     fn source(&mut self, source: &ast::Source) -> Bound<(Source, Visible)> {
         let (kind, name, names, types) = match source {
             ast::Source::Query { query, alias } => {
@@ -330,7 +358,11 @@ impl<'a> Binder<'a> {
         };
         let width = types.len();
         let columns = names.into_iter().zip(types).collect();
-        Ok((Source { kind, width }, Visible { name: name.clone(), columns }))
+        let guard = match &kind {
+            SourceKind::Table(table) => security::reading(self.catalog, table),
+            _ => None,
+        };
+        Ok((Source { kind, guard, width }, Visible { name: name.clone(), columns }))
     }
 
     fn named_source(&mut self, name: &str) -> Bound<(SourceKind, Vec<String>, Vec<Type>)> {
@@ -561,6 +593,7 @@ impl<'a> Binder<'a> {
                 };
                 return Ok((Expr::Const(value.clone()), ty));
             }
+            E::CurrentUser => return Ok((Expr::CurrentUser, Type::Text)),
             E::Column(table, name) => return self.column(table, name),
             E::Neg(a) => Expr::Neg(self.boxed(a, Type::Int)?),
             E::Not(a) => Expr::Not(self.boxed(a, Type::Int)?),

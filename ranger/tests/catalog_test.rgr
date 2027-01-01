@@ -38,6 +38,62 @@ class CatalogTest {
     CatalogTest.indexes(t)
     CatalogTest.uniqueIndexes(t)
     CatalogTest.indexNames(t)
+    CatalogTest.wholeRows(t)
+    CatalogTest.order(t)
+  }
+
+  sfn wholeRows:void (t:Check) {
+    def c:Catalog (new Catalog)
+    def p:Table (Fixture.table("CREATE TABLE p (a INT, b TEXT)"))
+    c.addTable(p)
+    Fixture.fill(c p "1,;1,;2,x")
+    def one:Row (Fixture.row(p "1,"))
+    def none@(optional):Row (p.equal(one.v))
+    t.yes("without a key or an index of whole rows nothing is found" (null? none))
+    p.indexWhole()
+    def hit@(optional):Row (p.equal(one.v))
+    t.yes("a row is found by all its values, NULL too" (!null? hit))
+    CatalogTest.take(c p 0)
+    CatalogTest.take(c p 1)
+    def gone@(optional):Row (p.equal(one.v))
+    t.yes("removed rows are not found" (null? gone))
+    Fixture.fill(c p "1,")
+    def back@(optional):Row (p.equal(one.v))
+    t.yes("added rows are found" (!null? back))
+    c.settle()
+    t.yes("after applying records there is no such index" (null? p.whole))
+    def k:Catalog (new Catalog)
+    def q:Table (CatalogTest.make(k))
+    Fixture.fill(k q "1,5,a")
+    def same:Row (Fixture.row(q "1,5,a"))
+    def other:Row (Fixture.row(q "1,6,a"))
+    def found@(optional):Row (q.equal(same.v))
+    def miss@(optional):Row (q.equal(other.v))
+    t.yes("a key finds the row with equal values alone" ((!null? found) && (null? miss)))
+  }
+
+  ; The CREATE statements in their order, and the system tables.
+  sfn order:void (t:Check) {
+    def c:Catalog (new Catalog)
+    t.yes("the system tables are there" (c.exists("taulu_pending") && c.exists("taulu_rejected")))
+    def b:Table (Fixture.table("CREATE TABLE b (x INT)"))
+    b.text = "b"
+    c.addTable(b)
+    def a:Table (Fixture.table("CREATE TABLE a (x INT)"))
+    a.text = "a"
+    c.addTable(a)
+    c.begin()
+    c.drop("b")
+    c.rollback()
+    def names:[string]
+    def made:[Table] (c.tables())
+    for made x:Table i {
+      push names x.name
+    }
+    t.equal("tables come in the order they were made, also after ROLLBACK" (join names ",") "b,a")
+    c.drop("b")
+    def defs:[Definition] (c.definitions())
+    t.int("dropped and system tables have no definition" (array_length defs) 1)
   }
 
   sfn constraints:void (t:Check) {

@@ -1,0 +1,130 @@
+Import "../src/security.rgr"
+
+class SecurityTest {
+  ; A database made by a script: table t (id, o, n) with rows of alice, bob and
+  ; nobody, the roles reader and writer, and the users alice (both), bob (reader)
+  ; and carol (none).
+  sfn engine:Engine () {
+    def en:Engine (new Engine)
+    def out:string (en.script("CREATE ROLE reader; CREATE ROLE writer; CREATE USER alice ROLE reader, writer; CREATE USER bob ROLE reader; CREATE USER carol; CREATE TABLE t (id INT PRIMARY KEY, o TEXT, n INT); CREATE TABLE open (a INT); CREATE VIEW v AS SELECT id FROM t; INSERT INTO t VALUES (1, 'alice', 1), (2, 'bob', 2), (3, NULL, 3); INSERT INTO open VALUES (7); CREATE POLICY own ON t TO writer USING (o = CURRENT_USER); CREATE POLICY low ON t FOR SELECT TO reader USING (n < 3)"))
+    return en
+  }
+  sfn sec:Security () {
+    def en:Engine (SecurityTest.engine())
+    def db:Database (unwrap en.db)
+    return (unwrap db.sec)
+  }
+
+  ; The ids of the rows of t that a user may read or change.
+  sfn ids:string (user:string changing:boolean) {
+    def en:Engine (SecurityTest.engine())
+    def db:Database (unwrap en.db)
+    def sec:Security (unwrap db.sec)
+    def c:Catalog (unwrap en.cat)
+    def e:Entry (c.find("t"))
+    def tb:Table (unwrap e.table)
+    def map:AccessMap (sec.accessOf(user))
+    def a@(optional):Access (map.of("t"))
+    def rn:Run (new Run(user))
+    def out:[string]
+    for tb.rows r:Row i {
+      def ok:boolean false
+      if changing { ok = (Security.mayChange(rn a r)) } { ok = (Security.mayRead(rn a r)) }
+      if ok { push out (Val.show((itemAt r.v 0))) }
+    }
+    return (join out ",")
+  }
+  ; May a user add these rows to t?
+  sfn adds:boolean (user:string text:string) {
+    def en:Engine (SecurityTest.engine())
+    def db:Database (unwrap en.db)
+    def sec:Security (unwrap db.sec)
+    def c:Catalog (unwrap en.cat)
+    def e:Entry (c.find("t"))
+    def tb:Table (unwrap e.table)
+    def map:AccessMap (sec.accessOf(user))
+    return Security.mayAdd((new Run(user)) (map.of("t")) Fixture.rows(tb text))
+  }
+
+  sfn all:void (t:Check) {
+    SecurityTest.rows(t)
+    SecurityTest.statements(t)
+    SecurityTest.names(t)
+    SecurityTest.transactions(t)
+  }
+
+  sfn rows:void (t:Check) {
+    t.equal("admin reads every row" SecurityTest.ids("admin" false) "1,2,3")
+    t.equal("admin changes every row" SecurityTest.ids("admin" true) "1,2,3")
+    t.equal("a row is read when one policy of the user's roles holds" SecurityTest.ids("alice" false) "1,2")
+    t.equal("only FOR ALL policies let change" SecurityTest.ids("alice" true) "1")
+    t.equal("a FOR SELECT policy reads" SecurityTest.ids("bob" false) "1,2")
+    t.equal("a FOR SELECT policy changes nothing" SecurityTest.ids("bob" true) "")
+    t.equal("a user without a policy reads nothing" SecurityTest.ids("carol" false) "")
+    t.equal("a user who was not made has no roles" SecurityTest.ids("dave" false) "")
+    t.yes("a row that a policy holds for is added" SecurityTest.adds("alice" "4,alice,9"))
+    t.no("one row that no policy holds for stops all" SecurityTest.adds("alice" "4,alice,9;5,bob,9"))
+    t.no("a condition that is NULL does not hold" SecurityTest.adds("alice" "4,,9"))
+    def s:Security (SecurityTest.sec())
+    def map:AccessMap (s.accessOf("carol"))
+    def nothing:[Row]
+    t.yes("no rows break no policy" Security.mayAdd((new Run("carol")) (map.of("t")) nothing))
+    def a@(optional):Access (map.of("open"))
+    t.yes("a table without policies has no limits" (null? a))
+  }
+
+  sfn statements:void (t:Check) {
+    def texts:[string] (strsplit "CREATE TABLE a (b INT);CREATE VIEW a AS SELECT 1;CREATE INDEX a ON b (c);CREATE ROLE a;CREATE USER a;CREATE POLICY a ON b TO c USING (1);DROP TABLE a;DROP VIEW a;DROP INDEX a;DROP POLICY a ON b;SET USER a" ";")
+    def n:int 0
+    def copy:int 0
+    def owner:int 0
+    for texts sql:string i {
+      def st:Stmt (Fixture.parse(sql))
+      if (Security.mayRun("alice" false st.kind)) { n = (n + 1) }
+      if (Security.mayRun("admin" true st.kind)) { copy = (copy + 1) }
+      if (Security.mayRun("admin" false st.kind)) { owner = (owner + 1) }
+    }
+    t.int("a user runs no CREATE, DROP or SET USER" n 0)
+    t.int("in a local copy not even admin does" copy 0)
+    t.int("admin runs all of them" owner 11)
+    t.yes("a user runs queries" Security.mayRun("alice" false SK.Select))
+    t.yes("a user runs changes" Security.mayRun("alice" false SK.Update))
+    t.yes("a user runs SYNC in a local copy" Security.mayRun("alice" true SK.Sync))
+  }
+
+  sfn names:void (t:Check) {
+    def s:Security (SecurityTest.sec())
+    def one:PExpr (new PExpr)
+    t.equal("a role that exists is an error" s.createRole(Fixture.parse("CREATE ROLE reader") 1) "table")
+    t.equal("a role may have the name of a user" s.createRole(Fixture.parse("CREATE ROLE alice") 1) "")
+    t.equal("a user that exists is an error" s.createUser(Fixture.parse("CREATE USER bob") 1) "table")
+    t.equal("admin exists" s.createUser(Fixture.parse("CREATE USER admin") 1) "table")
+    t.equal("an unknown role of a user is an error" s.createUser(Fixture.parse("CREATE USER eve ROLE reader, nope") 1) "table")
+    t.no("after an error the user is not there" s.hasUser("eve"))
+    t.equal("a policy that the table has is an error" s.createPolicy(Fixture.parse("CREATE POLICY own ON t TO reader USING (1)") one 1) "table")
+    t.equal("an unknown role of a policy is an error" s.createPolicy(Fixture.parse("CREATE POLICY p ON t TO nope USING (1)") one 1) "table")
+    t.equal("another table may have a policy of the same name" s.createPolicy(Fixture.parse("CREATE POLICY own ON open TO reader USING (1)") one 1) "")
+    t.equal("DROP POLICY of an unknown name is an error" s.dropPolicy("nope" "t") "table")
+    t.equal("DROP POLICY of another table's policy is an error" s.dropPolicy("low" "open") "table")
+    t.equal("DROP POLICY takes the policy" s.dropPolicy("own" "open") "")
+    t.yes("DROP POLICY leaves the one of the same name on another table" s.hasPolicy("own" "t"))
+    s.dropTable("t")
+    t.no("the policies go with their table" (s.hasPolicy("own" "t") || s.hasPolicy("low" "t")))
+  }
+
+  sfn transactions:void (t:Check) {
+    def s:Security (SecurityTest.sec())
+    s.begin()
+    s.dropPolicy("own" "t")
+    def made:string (s.createRole(Fixture.parse("CREATE ROLE other") 1))
+    s.rollback()
+    t.yes("ROLLBACK brings back a dropped policy" s.hasPolicy("own" "t"))
+    t.no("ROLLBACK takes back a new role" s.hasRole("other"))
+    def texts:[string]
+    def defs:[Definition] (s.definitions("bob"))
+    for defs d:Definition i {
+      push texts (substring d.text 7 15)
+    }
+    t.equal("the definitions are all roles and policies and the one user" (join texts ",") "ROLE rea,ROLE wri,USER bob,POLICY o,POLICY l")
+  }
+}
