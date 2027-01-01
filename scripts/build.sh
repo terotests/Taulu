@@ -5,7 +5,7 @@
 # RGRC is the Ranger compiler, default `npx ranger-compiler`.
 set -u
 cd "$(dirname "$0")/.."; ROOT=$PWD
-RGRC=${RGRC:-npx --yes ranger-compiler@4.2.0}
+RGRC=${RGRC:-npx --yes ranger-compiler@4.3.0}
 RANGER="js go cpp rust python php java"
 ALL="blood rust rangerrs-cargo"
 for t in $RANGER; do ALL="$ALL ranger-$t"; done
@@ -24,11 +24,8 @@ ranger() {
   cd "$d" || return 1
   case $t in
     js) echo "node $d/main.js" > run;;
-    go) # `native!` in the .rs source needs a package that Ranger does not import
-        grep -q '"os"' main.go || sed -i '0,/^import (/s//import (\n  "os"/' main.go
-        grep -q 'os\.' main.go || sed -i '/^  "os"$/d' main.go
-        go build -o taulu main.go && echo "$d/taulu" > run;;
-    cpp) ${CXX:-g++} -O2 -std=c++17 -w -include fstream main.cpp -o taulu && echo "$d/taulu" > run;;
+    go) go build -o taulu main.go && echo "$d/taulu" > run;;
+    cpp) ${CXX:-g++} -O2 -std=c++17 -w main.cpp -o taulu && echo "$d/taulu" > run;;
     rust) rustc -O --edition 2021 -A warnings main.rs -o taulu && echo "$d/taulu" > run;;
     python) # deeply nested SQL needs more frames than Python's default
         sed -i '/^from __future__/a import sys; sys.setrecursionlimit(20000)' main.py

@@ -220,7 +220,7 @@ class Window {
     def out:[Value]
     def k:int (Window.literal(w 0))
     def n:int (array_length p.rows)
-    def size:int (Funcs.quot(n k))
+    def size:int (idiv n k)
     def larger:int (n - (size * k))
     def tile:int 1
     def left:int size
