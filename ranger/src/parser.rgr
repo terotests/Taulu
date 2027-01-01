@@ -1,0 +1,774 @@
+; Tokens to statements. A statement outside the grammar gets the kind Bad.
+Import "lexer.rgr"
+Import "ast.rgr"
+
+; Binding strengths: 1 OR, 2 AND, 3 NOT, 4 comparisons, 5 + -, 6 * / %, 7 ||.
+class Parser {
+  def toks:[Token]
+  def p:int 0
+  def failed:boolean false
+  def endToken:Token
+
+  Constructor (script:string) {
+    def lx:Lexer (new Lexer)
+    toks = (lx.scan(script))
+    endToken = (new Token)
+  }
+
+  ; After a failure every token reads as the end, so all loops stop.
+  fn fail:void () {
+    failed = true
+  }
+  fn peekAt:Token (d:int) {
+    if (failed || ((p + d) >= (array_length toks))) { return (unwrap endToken) }
+    return (itemAt toks (p + d))
+  }
+  fn isKwAt:boolean (d:int w:string) {
+    def t:Token (this.peekAt(d))
+    return ((t.kind == TK.Keyword) && (t.text == w))
+  }
+  fn isKw:boolean (w:string) {
+    return this.isKwAt(0 w)
+  }
+  fn isSym:boolean (w:string) {
+    def t:Token (this.peekAt(0))
+    return ((t.kind == TK.Sym) && (t.text == w))
+  }
+  fn takeKw:boolean (w:string) {
+    if (this.isKw(w)) {
+      p = (p + 1)
+      return true
+    }
+    return false
+  }
+  fn takeSym:boolean (w:string) {
+    if (this.isSym(w)) {
+      p = (p + 1)
+      return true
+    }
+    return false
+  }
+  fn needKw:void (w:string) {
+    if (false == this.takeKw(w)) { this.fail() }
+  }
+  fn needSym:void (w:string) {
+    if (false == this.takeSym(w)) { this.fail() }
+  }
+  fn isName:boolean () {
+    def t:Token (this.peekAt(0))
+    return (t.kind == TK.Name)
+  }
+  fn name:string () {
+    def t:Token (this.peekAt(0))
+    if (t.kind != TK.Name) {
+      this.fail()
+      return ""
+    }
+    p = (p + 1)
+    return t.text
+  }
+  fn number:int () {
+    def t:Token (this.peekAt(0))
+    if (t.kind != TK.Number) {
+      this.fail()
+      return 0
+    }
+    p = (p + 1)
+    return t.num
+  }
+  ; ( name, ... )
+  fn nameList:[string] () {
+    def out:[string]
+    this.needSym("(")
+    push out (this.name())
+    while (this.takeSym(",")) {
+      push out (this.name())
+    }
+    this.needSym(")")
+    return out
+  }
+
+  ; ---- statements ----
+
+  ; The next statement that is not empty; the kind End at the end of the script.
+  fn nextStmt:Stmt () {
+    failed = false
+    while (this.takeSym(";")) {
+      failed = false
+    }
+    def t:Token (this.peekAt(0))
+    if (t.kind == TK.End) {
+      def none:Stmt (new Stmt)
+      none.kind = SK.End
+      return none
+    }
+    def st:Stmt (this.statement())
+    def stop:Token (this.peekAt(0))
+    if ((stop.kind != TK.End) && (false == this.isSym(";"))) { this.fail() }
+    if failed {
+      failed = false
+      st.kind = SK.Bad
+      def t2:Token (this.peekAt(0))
+      while ((t2.kind != TK.End) && (false == this.isSym(";"))) {
+        p = (p + 1)
+        t2 = (this.peekAt(0))
+      }
+    }
+    return st
+  }
+
+  fn statement:Stmt () {
+    def st:Stmt (new Stmt)
+    if (this.isQuery(0)) {
+      st.kind = SK.Select
+      st.query = (this.query())
+      return st
+    }
+    if (this.takeKw("create")) {
+      if (this.takeKw("view")) {
+        this.createView(st)
+      } {
+        this.needKw("table")
+        this.createTable(st)
+      }
+      return st
+    }
+    if (this.takeKw("drop")) {
+      st.kind = SK.DropView
+      if (false == this.takeKw("view")) {
+        st.kind = SK.DropTable
+        this.needKw("table")
+      }
+      st.name = (this.name())
+      return st
+    }
+    if (this.takeKw("insert")) {
+      this.insertInto(st)
+      return st
+    }
+    if (this.takeKw("update")) {
+      this.updateSet(st)
+      return st
+    }
+    if (this.takeKw("delete")) {
+      st.kind = SK.Delete
+      this.needKw("from")
+      st.name = (this.name())
+      if (this.takeKw("where")) { st.cond = (this.expr(1)) }
+      return st
+    }
+    if (this.takeKw("begin")) {
+      st.kind = SK.Begin
+      return st
+    }
+    if (this.takeKw("commit")) {
+      st.kind = SK.Commit
+      return st
+    }
+    if (this.takeKw("rollback")) {
+      st.kind = SK.Rollback
+      return st
+    }
+    this.fail()
+    return st
+  }
+
+  fn createView:void (st:Stmt) {
+    st.kind = SK.CreateView
+    st.name = (this.name())
+    if (this.isSym("(")) { st.cols = (this.nameList()) }
+    this.needKw("as")
+    st.query = (this.query())
+  }
+
+  fn createTable:void (st:Stmt) {
+    st.kind = SK.CreateTable
+    st.name = (this.name())
+    this.needSym("(")
+    push st.defs (this.colDef())
+    while (this.takeSym(",")) {
+      push st.defs (this.colDef())
+    }
+    this.needSym(")")
+    def primaries:int 0
+    for st.defs d:ColDef i {
+      if d.primary { primaries = (primaries + 1) }
+    }
+    if (primaries > 1) { this.fail() }
+  }
+
+  fn colDef:ColDef () {
+    def c:ColDef (new ColDef)
+    c.dflt = (Val.nul())
+    c.name = (this.name())
+    if (this.takeKw("text")) {
+      c.ty = 2
+    } {
+      this.needKw("int")
+    }
+    def more:boolean true
+    while more {
+      more = (this.constraint(c))
+    }
+    return c
+  }
+
+  fn constraint:boolean (c:ColDef) {
+    if (this.takeKw("primary")) {
+      this.needKw("key")
+      if c.primary { this.fail() }
+      c.primary = true
+      c.notNull = true
+      c.unique = true
+      return true
+    }
+    if (this.takeKw("not")) {
+      this.needKw("null")
+      c.notNull = true
+      return true
+    }
+    if (this.takeKw("unique")) {
+      c.unique = true
+      return true
+    }
+    if (this.takeKw("default")) {
+      def minus:boolean (this.takeSym("-"))
+      def t:Token (this.peekAt(0))
+      def e:Expr (this.literal())
+      c.dflt = (unwrap e.value)
+      if minus {
+        if (t.kind == TK.Text) { this.fail() }
+        if (t.kind == TK.Number) { c.dflt = (Val.int((0 - t.num))) }
+      }
+      return true
+    }
+    return false
+  }
+
+  fn insertInto:void (st:Stmt) {
+    st.kind = SK.Insert
+    this.needKw("into")
+    st.name = (this.name())
+    if (this.isSym("(")) { st.cols = (this.nameList()) }
+    if (this.isQuery(0)) {
+      st.query = (this.query())
+      return
+    }
+    this.needKw("values")
+    push st.rows (this.valueRow())
+    while (this.takeSym(",")) {
+      push st.rows (this.valueRow())
+    }
+  }
+  fn valueRow:ExprList () {
+    def r:ExprList (new ExprList)
+    this.needSym("(")
+    push r.items (this.expr(1))
+    while (this.takeSym(",")) {
+      push r.items (this.expr(1))
+    }
+    this.needSym(")")
+    return r
+  }
+
+  fn updateSet:void (st:Stmt) {
+    st.kind = SK.Update
+    st.name = (this.name())
+    this.needKw("set")
+    def more:boolean true
+    while more {
+      push st.cols (this.name())
+      this.needSym("=")
+      push st.sets (this.expr(1))
+      more = (this.takeSym(","))
+    }
+    if (this.takeKw("where")) { st.cond = (this.expr(1)) }
+  }
+
+  ; ---- queries ----
+
+  fn isQuery:boolean (d:int) {
+    return (this.isKwAt(d "select") || this.isKwAt(d "with"))
+  }
+
+  fn query:Query () {
+    def q:Query (new Query)
+    if (this.takeKw("with")) {
+      q.recursive = (this.takeKw("recursive"))
+      push q.withs (this.withItem())
+      while (this.takeSym(",")) {
+        push q.withs (this.withItem())
+      }
+    }
+    push q.selects (this.select())
+    def more:boolean true
+    while more {
+      def r:SetOpRef (new SetOpRef)
+      if (this.takeKw("union")) {
+        if (this.takeKw("all")) { r.op = SetOp.UnionAll }
+      } {
+        if (this.takeKw("except")) {
+          r.op = SetOp.Except
+        } {
+          if (this.takeKw("intersect")) {
+            r.op = SetOp.Intersect
+          } {
+            more = false
+          }
+        }
+      }
+      if more {
+        push q.ops r
+        push q.selects (this.select())
+      }
+    }
+    if (this.takeKw("order")) {
+      q.order = (this.orderList())
+    }
+    if (this.takeKw("limit")) {
+      q.limit = (this.number())
+      if (this.takeKw("offset")) { q.offset = (this.number()) }
+    }
+    return q
+  }
+
+  fn withItem:WithItem () {
+    def w:WithItem (new WithItem)
+    w.name = (this.name())
+    if (this.isSym("(")) { w.cols = (this.nameList()) }
+    this.needKw("as")
+    w.query = (this.subquery())
+    return w
+  }
+
+  ; ( query )
+  fn subquery:Query () {
+    this.needSym("(")
+    def q:Query (this.query())
+    this.needSym(")")
+    return q
+  }
+
+  ; BY key [ASC|DESC], ...
+  fn orderList:[OrderItem] () {
+    def out:[OrderItem]
+    this.needKw("by")
+    def more:boolean true
+    while more {
+      def o:OrderItem (new OrderItem)
+      o.e = (this.expr(1))
+      if (this.takeKw("desc")) {
+        o.desc = true
+      } {
+        this.takeKw("asc")
+      }
+      push out o
+      more = (this.takeSym(","))
+    }
+    return out
+  }
+
+  fn select:Select () {
+    def s:Select (new Select)
+    this.needKw("select")
+    s.distinct = (this.takeKw("distinct"))
+    push s.items (this.item())
+    while (this.takeSym(",")) {
+      push s.items (this.item())
+    }
+    if (this.takeKw("from")) { this.sources(s) }
+    if (this.takeKw("where")) { s.cond = (this.expr(1)) }
+    if (this.takeKw("group")) {
+      this.needKw("by")
+      push s.groups (this.groupKey())
+      while (this.takeSym(",")) {
+        push s.groups (this.groupKey())
+      }
+    }
+    if (this.takeKw("having")) { s.having = (this.expr(1)) }
+    return s
+  }
+
+  ; Only a column is grammar; aggregates are let through for the binder's error.
+  fn groupKey:Expr () {
+    def e:Expr (this.expr(1))
+    if ((e.kind != EK.Col) && ((e.hasAgg || e.hasWin) == false)) { this.fail() }
+    return e
+  }
+
+  fn item:SelItem () {
+    def it:SelItem (new SelItem)
+    if (this.takeSym("*")) {
+      it.star = true
+      return it
+    }
+    def b:Token (this.peekAt(1))
+    def c:Token (this.peekAt(2))
+    if (this.isName() && ((b.kind == TK.Sym) && (b.text == "."))) {
+      if ((c.kind == TK.Sym) && (c.text == "*")) {
+        it.star = true
+        it.qual = (this.name())
+        p = (p + 2)
+        return it
+      }
+    }
+    it.e = (this.expr(1))
+    it.alias = (this.alias())
+    return it
+  }
+
+  ; [[AS] name]
+  fn alias:string () {
+    if (this.takeKw("as")) { return this.name() }
+    if (this.isName()) { return this.name() }
+    return ""
+  }
+
+  fn sources:void (s:Select) {
+    push s.sources (this.source())
+    def more:boolean true
+    while more {
+      more = false
+      if (this.takeSym(",")) {
+        push s.sources (this.source())
+        more = true
+      } {
+        if (this.takeKw("cross")) {
+          this.needKw("join")
+          push s.sources (this.source())
+          more = true
+        } {
+          if (this.isKw("inner") || (this.isKw("left") || this.isKw("join"))) {
+            push s.sources (this.joined())
+            more = true
+          }
+        }
+      }
+    }
+  }
+
+  fn joined:Source () {
+    def isLeft:boolean (this.takeKw("left"))
+    if isLeft {
+      this.takeKw("outer")
+    } {
+      this.takeKw("inner")
+    }
+    this.needKw("join")
+    def r:Source (this.source())
+    r.left = isLeft
+    this.needKw("on")
+    r.on = (this.expr(1))
+    return r
+  }
+
+  fn source:Source () {
+    def r:Source (new Source)
+    if (this.isSym("(")) {
+      r.query = (this.subquery())
+      r.alias = (this.alias())
+      if (r.alias == "") { this.fail() }
+      return r
+    }
+    r.name = (this.name())
+    r.alias = (this.alias())
+    if (r.alias == "") { r.alias = r.name }
+    return r
+  }
+
+  ; ---- expressions ----
+
+  sfn node:Expr (kind:EK op:Op) {
+    def e:Expr (new Expr)
+    e.kind = kind
+    e.op = op
+    return e
+  }
+  sfn constant:Expr (v:Value) {
+    def e:Expr (new Expr)
+    e.value = v
+    return e
+  }
+  sfn unaryNode:Expr (kind:EK a:Expr) {
+    def e:Expr (Parser.node(kind Op.None))
+    e.add(a)
+    return e
+  }
+
+  ; How strongly the operator at the current token binds; 0 when it is none.
+  fn strength:int () {
+    def t:Token (this.peekAt(0))
+    if (t.kind == TK.Sym) { return Names.strength(t.text) }
+    if (t.kind != TK.Keyword) { return 0 }
+    if (t.text == "or") { return 1 }
+    if (t.text == "and") { return 2 }
+    if ((t.text == "is") || ((t.text == "in") || (t.text == "not"))) { return 4 }
+    if ((t.text == "between") || (t.text == "like")) { return 4 }
+    return 0
+  }
+
+  ; An expression of operators that bind at least as strongly as `least`.
+  fn expr:Expr (least:int) {
+    def e:Expr (this.operand(least))
+    def s:int (this.strength())
+    while ((s >= least) && (s > 0)) {
+      if (s == 4) {
+        e = (this.comparison(e))
+        if (this.strength() == 4) { this.fail() }
+      } {
+        e = (this.binary(e s))
+      }
+      s = (this.strength())
+    }
+    return e
+  }
+
+  fn operand:Expr (least:int) {
+    if (this.isKw("not")) {
+      if (least > 3) { this.fail() }
+      p = (p + 1)
+      return Parser.unaryNode(EK.Not this.expr(3))
+    }
+    return this.unary()
+  }
+
+  fn binary:Expr (left:Expr s:int) {
+    def t:Token (this.peekAt(0))
+    p = (p + 1)
+    def kind:EK EK.Arith
+    if (s == 1) { kind = EK.Or }
+    if (s == 2) { kind = EK.And }
+    def e:Expr (Parser.node(kind Names.opOf(t.text)))
+    e.add(left)
+    e.add(this.expr((s + 1)))
+    return e
+  }
+
+  fn comparison:Expr (left:Expr) {
+    def t:Token (this.peekAt(0))
+    if (t.kind == TK.Sym) {
+      p = (p + 1)
+      def c:Expr (Parser.node(EK.Cmp Names.opOf(t.text)))
+      c.add(left)
+      c.add(this.expr(5))
+      return c
+    }
+    if (this.takeKw("is")) {
+      def negated:boolean (this.takeKw("not"))
+      this.needKw("null")
+      def n:Expr (Parser.unaryNode(EK.IsNull left))
+      if negated { return Parser.unaryNode(EK.Not n) }
+      return n
+    }
+    if (this.takeKw("not")) { return Parser.unaryNode(EK.Not this.matching(left)) }
+    return this.matching(left)
+  }
+
+  ; IN, BETWEEN and LIKE
+  fn matching:Expr (left:Expr) {
+    if (this.takeKw("between")) {
+      def b:Expr (Parser.unaryNode(EK.Between left))
+      b.add(this.expr(5))
+      this.needKw("and")
+      b.add(this.expr(5))
+      return b
+    }
+    if (this.takeKw("like")) {
+      def k:Expr (Parser.unaryNode(EK.Like left))
+      k.add(this.expr(5))
+      return k
+    }
+    this.needKw("in")
+    if (this.isQuery(1)) {
+      def q:Expr (Parser.unaryNode(EK.InQuery left))
+      q.query = (this.subquery())
+      return q
+    }
+    def e:Expr (Parser.unaryNode(EK.InList left))
+    this.needSym("(")
+    e.add(this.expr(1))
+    while (this.takeSym(",")) {
+      e.add(this.expr(1))
+    }
+    this.needSym(")")
+    return e
+  }
+
+  fn unary:Expr () {
+    if (this.takeSym("-")) { return Parser.unaryNode(EK.Neg this.unary()) }
+    return this.primary()
+  }
+
+  fn literal:Expr () {
+    def t:Token (this.peekAt(0))
+    if (t.kind == TK.Number) {
+      p = (p + 1)
+      return Parser.constant(Val.int(t.num))
+    }
+    if (t.kind == TK.Text) {
+      p = (p + 1)
+      return Parser.constant(Val.text(t.text))
+    }
+    this.needKw("null")
+    return Parser.constant(Val.nul())
+  }
+
+  fn primary:Expr () {
+    def t:Token (this.peekAt(0))
+    if (t.kind == TK.Name) { return this.column() }
+    if (t.kind == TK.Func) { return this.call(t.text) }
+    if (this.isSym("(")) {
+      if (this.isQuery(1)) {
+        def q:Expr (Parser.node(EK.Scalar Op.None))
+        q.query = (this.subquery())
+        return q
+      }
+      p = (p + 1)
+      def e:Expr (this.expr(1))
+      this.needSym(")")
+      return e
+    }
+    if (this.takeKw("exists")) {
+      def x:Expr (Parser.node(EK.Exists Op.None))
+      x.query = (this.subquery())
+      return x
+    }
+    if (this.takeKw("case")) { return this.caseExpr() }
+    return this.literal()
+  }
+
+  fn column:Expr () {
+    def e:Expr (Parser.node(EK.Col Op.None))
+    e.name = (this.name())
+    if (this.takeSym(".")) {
+      e.qual = e.name
+      e.name = (this.name())
+    }
+    return e
+  }
+
+  fn caseExpr:Expr () {
+    def e:Expr (Parser.node(EK.Case Op.None))
+    if (false == this.isKw("when")) {
+      e.kind = EK.CaseOf
+      e.add(this.expr(1))
+    }
+    def more:boolean true
+    while more {
+      this.needKw("when")
+      e.add(this.expr(1))
+      this.needKw("then")
+      e.add(this.expr(1))
+      more = (this.isKw("when"))
+    }
+    if (this.takeKw("else")) {
+      e.hasElse = true
+      e.add(this.expr(1))
+    }
+    this.needKw("end")
+    return e
+  }
+
+  fn call:Expr (fname:string) {
+    def e:Expr (Parser.node(EK.Call Names.functionOp(fname)))
+    p = (p + 1)
+    this.needSym("(")
+    if ((fname == "count") && this.takeSym("*")) {
+      e.op = Op.CountStar
+    } {
+      if (fname == "count") { e.distinct = (this.takeKw("distinct")) }
+      if (e.distinct || (false == this.isSym(")"))) {
+        e.add(this.expr(1))
+        while (this.takeSym(",")) {
+          e.add(this.expr(1))
+        }
+      }
+    }
+    this.needSym(")")
+    if (Names.isScalar(fname)) {
+      if (this.isKw("over")) { this.fail() }
+      return e
+    }
+    if (this.takeKw("over")) {
+      if e.distinct { this.fail() }
+      e.kind = EK.Win
+      this.windowNumber(e)
+      this.overSpec(e)
+      e.hasWin = true
+      return e
+    }
+    if (Names.isAggregate(fname) == false) { this.fail() }
+    e.kind = EK.Agg
+    e.hasAgg = true
+    return e
+  }
+
+  ; k of NTILE and n of LAG and LEAD are integer literals.
+  fn windowNumber:void (e:Expr) {
+    def at:int -1
+    def least:int 0
+    if (e.op == Op.Ntile) {
+      at = 0
+      least = 1
+    }
+    if ((e.op == Op.Lag) || (e.op == Op.Lead)) { at = 1 }
+    if ((at < 0) || (at >= (array_length e.args))) { return }
+    def a:Expr (itemAt e.args at)
+    if (a.kind != EK.Const) {
+      this.fail()
+      return
+    }
+    def v:Value (unwrap a.value)
+    if ((v.kind != 1) || (v.i < least)) { this.fail() }
+  }
+
+  fn overSpec:void (e:Expr) {
+    def o:Over (new Over)
+    this.needSym("(")
+    if (this.takeKw("partition")) {
+      this.needKw("by")
+      push o.parts (this.expr(1))
+      while (this.takeSym(",")) {
+        push o.parts (this.expr(1))
+      }
+    }
+    if (this.takeKw("order")) { o.order = (this.orderList()) }
+    if (this.takeKw("rows")) {
+      o.hasFrame = true
+      this.needKw("between")
+      o.loKind = (this.bound())
+      o.loN = boundN
+      this.needKw("and")
+      o.hiKind = (this.bound())
+      o.hiN = boundN
+    }
+    this.needSym(")")
+    for o.parts x:Expr i {
+      if x.hasAgg { e.hasAgg = true }
+    }
+    for o.order y:OrderItem i2 {
+      def ye:Expr (unwrap y.e)
+      if ye.hasAgg { e.hasAgg = true }
+    }
+    e.over = o
+  }
+
+  ; The kind of a frame bound; its number goes to boundN.
+  def boundN:int 0
+  fn bound:int () {
+    boundN = 0
+    if (this.takeKw("current")) {
+      this.needKw("row")
+      return 2
+    }
+    def far:boolean (this.takeKw("unbounded"))
+    if (false == far) { boundN = (this.number()) }
+    if (this.takeKw("preceding")) {
+      if far { return 0 }
+      return 1
+    }
+    this.needKw("following")
+    if far { return 4 }
+    return 3
+  }
+}

@@ -1,0 +1,128 @@
+Import "../src/exec.rgr"
+
+class ExecTest {
+  sfn is:void (t:Check name:string sql:string expected:string) {
+    def f:Fixture (new Fixture)
+    f.view("CREATE VIEW w (p) AS SELECT g FROM t WHERE g IS NOT NULL")
+    f.view("CREATE VIEW w2 AS SELECT COUNT(*) n FROM w")
+    t.equal(name f.query(sql) expected)
+  }
+
+  sfn all:void (t:Check) {
+    ExecTest.basics(t)
+    ExecTest.joins(t)
+    ExecTest.groups(t)
+    ExecTest.sets(t)
+    ExecTest.withs(t)
+    ExecTest.stages(t)
+  }
+
+  sfn basics:void (t:Check) {
+    ExecTest.is(t "without FROM there is one row" "SELECT 1 + 2" "3")
+    ExecTest.is(t "without FROM the row can be filtered" "SELECT 1 WHERE 0" "")
+    ExecTest.is(t "WHERE drops 0 and NULL" "SELECT id FROM t WHERE g - 1" "3")
+    ExecTest.is(t "a key finds its row" "SELECT s FROM t WHERE id = 3" "c")
+    ExecTest.is(t "a key of NULL finds nothing" "SELECT s FROM t WHERE id = NULL" "")
+    ExecTest.is(t "a key and another condition both hold" "SELECT s FROM t WHERE id = 3 AND g = 1" "")
+    ExecTest.is(t "a key from a subquery works" "SELECT s FROM t WHERE id = (SELECT MAX(k) FROM u)" "c")
+    ExecTest.is(t "ORDER BY puts NULL first" "SELECT g, id FROM t ORDER BY g, id" "NULL,4;1,1;1,2;2,3")
+    ExecTest.is(t "DESC puts NULL last" "SELECT s FROM t ORDER BY s DESC, id" "c;a;a;NULL")
+    ExecTest.is(t "ORDER BY takes a position" "SELECT 0, id FROM t ORDER BY 2 DESC" "0,4;0,3;0,2;0,1")
+    ExecTest.is(t "ORDER BY prefers an output name" "SELECT -id AS id FROM t ORDER BY id" "-4;-3;-2;-1")
+    ExecTest.is(t "ORDER BY takes expressions over the input" "SELECT s FROM t WHERE g = 1 ORDER BY -id" "NULL;a")
+    ExecTest.is(t "LIMIT cuts" "SELECT id FROM t ORDER BY id LIMIT 2" "1;2")
+    ExecTest.is(t "OFFSET skips" "SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 3" "4")
+    ExecTest.is(t "OFFSET after the end gives nothing" "SELECT id FROM t LIMIT 2 OFFSET 9" "")
+    ExecTest.is(t "LIMIT 0 gives nothing" "SELECT id FROM t LIMIT 0" "")
+    ExecTest.is(t "LIMIT without ORDER BY cuts" "SELECT 7 FROM t WHERE id > 1 LIMIT 2" "7;7")
+    ExecTest.is(t "DISTINCT takes NULLs as equal" "SELECT DISTINCT g * 0 FROM t ORDER BY 1" "NULL;0")
+    ExecTest.is(t "a subquery that gives two rows is an error" "SELECT (SELECT id FROM t)" "cardinality")
+    ExecTest.is(t "a correlated subquery runs for each row" "SELECT id, (SELECT SUM(v) FROM u WHERE k = id) FROM t ORDER BY 1" "1,21;2,NULL;3,30;4,NULL")
+    ExecTest.is(t "a view gives its rows" "SELECT p FROM w ORDER BY p" "1;1;2")
+    ExecTest.is(t "a view may use a view" "SELECT n FROM w2" "3")
+  }
+
+  sfn joins:void (t:Check) {
+    ExecTest.is(t "a comma gives all pairs" "SELECT COUNT(*) FROM t, u" "16")
+    ExecTest.is(t "CROSS JOIN gives all pairs" "SELECT COUNT(*) FROM t CROSS JOIN u" "16")
+    ExecTest.is(t "JOIN gives the matching pairs" "SELECT id, v FROM t JOIN u ON id = k ORDER BY 1, 2" "1,10;1,11;3,30")
+    ExecTest.is(t "WHERE joins as ON does" "SELECT id, v FROM t, u WHERE k = id ORDER BY 1, 2" "1,10;1,11;3,30")
+    ExecTest.is(t "NULLs do not join" "SELECT COUNT(*) FROM u a JOIN u b ON a.k = b.k" "5")
+    ExecTest.is(t "an equality joins with a further condition" "SELECT id, v FROM t JOIN u ON id = k AND v > 10 ORDER BY 1" "1,11;3,30")
+    ExecTest.is(t "two equalities join" "SELECT COUNT(*) FROM u a JOIN u b ON a.k = b.k AND a.v = b.v" "3")
+    ExecTest.is(t "another comparison joins" "SELECT id, v FROM t JOIN u ON v < id * 4 ORDER BY 1, 2" "3,10;3,11;4,10;4,11")
+    ExecTest.is(t "LEFT JOIN keeps rows without a match" "SELECT id, v FROM t LEFT JOIN u ON id = k ORDER BY 1, 2" "1,10;1,11;2,NULL;3,30;4,NULL")
+    ExecTest.is(t "ON of LEFT JOIN does not drop left rows" "SELECT id, v FROM t LEFT JOIN u ON id = k AND id > 1 ORDER BY 1, 2" "1,NULL;2,NULL;3,30;4,NULL")
+    ExecTest.is(t "ON of LEFT JOIN may filter the right side" "SELECT id, v FROM t LEFT JOIN u ON id = k AND v = 11 ORDER BY 1" "1,11;2,NULL;3,NULL;4,NULL")
+    ExecTest.is(t "WHERE after LEFT JOIN sees the NULLs" "SELECT id FROM t LEFT JOIN u ON id = k WHERE v IS NULL ORDER BY 1" "2;4")
+    ExecTest.is(t "LEFT JOIN without equality works" "SELECT id, v FROM t LEFT JOIN u ON v < id ORDER BY 1" "1,NULL;2,NULL;3,NULL;4,NULL")
+    ExecTest.is(t "LEFT JOIN by a key works" "SELECT v, s FROM u LEFT JOIN t ON t.id = u.k ORDER BY v" "10,a;11,a;30,c;40,NULL")
+    ExecTest.is(t "joins are left-associative" "SELECT a.id, b.v, c.id FROM t a LEFT JOIN u b ON b.k = a.id JOIN t c ON c.id = b.k + 1 ORDER BY 2" "1,10,2;1,11,2;3,30,4")
+    ExecTest.is(t "three sources join in any order of keys" "SELECT a.v, b.v FROM u a, u b, t c WHERE a.k = c.id AND c.id = b.k AND a.v < b.v" "10,11")
+    ExecTest.is(t "a subquery is a source" "SELECT x.n FROM (SELECT g, COUNT(*) n FROM t GROUP BY g) x WHERE x.g = 1" "2")
+  }
+
+  sfn groups:void (t:Check) {
+    ExecTest.is(t "the aggregates of all rows" "SELECT COUNT(*), COUNT(g), COUNT(DISTINCT g), SUM(g), AVG(g), MIN(g), MAX(g) FROM t" "4,3,2,4,1,1,2")
+    ExecTest.is(t "MIN and MAX of texts" "SELECT MIN(s), MAX(s) FROM t" "a,c")
+    ExecTest.is(t "without rows there is one group" "SELECT COUNT(*), COUNT(g), SUM(g), AVG(g), MIN(s), MAX(s) FROM t WHERE 0" "0,0,NULL,NULL,NULL,NULL")
+    ExecTest.is(t "without rows GROUP BY gives no group" "SELECT COUNT(*) FROM t WHERE 0 GROUP BY g" "")
+    ExecTest.is(t "NULLs are one group" "SELECT g, COUNT(*) FROM t GROUP BY g ORDER BY g" "NULL,1;1,2;2,1")
+    ExecTest.is(t "several columns group" "SELECT s, g, COUNT(*) FROM t GROUP BY g, s ORDER BY 1, 2" "NULL,1,1;a,NULL,1;a,1,1;c,2,1")
+    ExecTest.is(t "HAVING drops groups" "SELECT g FROM t GROUP BY g HAVING COUNT(*) > 1" "1")
+    ExecTest.is(t "HAVING alone makes one group" "SELECT 5 FROM t HAVING COUNT(*) = 4" "5")
+    ExecTest.is(t "ORDER BY takes aggregates" "SELECT g FROM t GROUP BY g ORDER BY SUM(id) DESC, g" "NULL;1;2")
+    ExecTest.is(t "AVG truncates toward zero" "SELECT AVG(-v) FROM u WHERE v < 12" "-10")
+    ExecTest.is(t "an aggregate takes a correlated subquery" "SELECT SUM((SELECT COUNT(*) FROM u WHERE k = id)) FROM t" "3")
+    ExecTest.is(t "a subquery sees the group" "SELECT g, (SELECT COUNT(*) FROM u WHERE k = g) FROM t GROUP BY g ORDER BY 1" "NULL,0;1,2;2,0")
+  }
+
+  sfn sets:void (t:Check) {
+    ExecTest.is(t "UNION removes duplicates and takes NULLs as equal" "SELECT g FROM t UNION SELECT k FROM u ORDER BY 1" "NULL;1;2;3")
+    ExecTest.is(t "UNION ALL keeps all" "SELECT 1 UNION ALL SELECT 1" "1;1")
+    ExecTest.is(t "EXCEPT takes away and removes duplicates" "SELECT g FROM t EXCEPT SELECT 2 ORDER BY 1" "NULL;1")
+    ExecTest.is(t "EXCEPT takes NULLs as equal" "SELECT g FROM t EXCEPT SELECT NULL ORDER BY 1" "1;2")
+    ExecTest.is(t "INTERSECT keeps what is in both, once" "SELECT g FROM t INTERSECT SELECT k FROM u ORDER BY 1" "NULL;1")
+    ExecTest.is(t "set operations go from left to right" "SELECT 1 UNION ALL SELECT 2 INTERSECT SELECT 2" "2")
+    ExecTest.is(t "UNION removes duplicates of the left side too" "SELECT 1 UNION ALL SELECT 1 UNION SELECT 2 ORDER BY 1" "1;2")
+    ExecTest.is(t "UNION ALL after UNION keeps duplicates" "SELECT 1 UNION SELECT 2 UNION ALL SELECT 1 ORDER BY 1" "1;1;2")
+    ExecTest.is(t "ORDER BY and LIMIT belong to the whole" "SELECT id AS n FROM t UNION SELECT 9 ORDER BY n DESC LIMIT 2" "9;4")
+  }
+
+  sfn withs:void (t:Check) {
+    ExecTest.is(t "a WITH name can be read twice" "WITH a AS (SELECT id FROM t WHERE id < 3) SELECT x.id, y.id FROM a x, a y ORDER BY 1, 2" "1,1;1,2;2,1;2,2")
+    ExecTest.is(t "a WITH name can use an earlier one" "WITH a (n) AS (SELECT 1), b AS (SELECT n + 1 m FROM a) SELECT m FROM b" "2")
+    ExecTest.is(t "a WITH name hides a table" "WITH t AS (SELECT id FROM t WHERE id = 2) SELECT * FROM t" "2")
+    ExecTest.is(t "a WITH name does not reach into a view" "WITH t AS (SELECT 1 g) SELECT n FROM w2" "3")
+    ExecTest.is(t "subqueries see the WITH names" "WITH a AS (SELECT 3 n) SELECT id FROM t WHERE id IN (SELECT n FROM a)" "3")
+    ExecTest.is(t "UNION ALL recursion counts" "WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 4) SELECT n FROM r ORDER BY n" "1;2;3;4")
+    ExecTest.is(t "UNION recursion stops at known rows" "WITH RECURSIVE r (n) AS (SELECT 0 UNION SELECT (n + 1) % 3 FROM r) SELECT n FROM r ORDER BY n" "0;1;2")
+    ExecTest.is(t "UNION recursion drops duplicates of the start" "WITH RECURSIVE r (n) AS (SELECT g FROM t UNION SELECT n FROM r) SELECT n FROM r ORDER BY n" "NULL;1;2")
+    ExecTest.is(t "UNION ALL recursion keeps duplicates" "WITH RECURSIVE r (n) AS (SELECT g FROM t WHERE g = 1 UNION ALL SELECT n + 1 FROM r WHERE n < 2) SELECT n FROM r ORDER BY n" "1;1;2;2")
+    ExecTest.is(t "recursion joins" "WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT t.id FROM t JOIN r ON t.id = r.n + 1) SELECT SUM(n) FROM r" "10")
+    ExecTest.is(t "RECURSIVE allows queries that are not" "WITH RECURSIVE a AS (SELECT 1 n) SELECT n FROM a" "1")
+  }
+
+  ; The functions behind a query, called one by one.
+  sfn stages:void (t:Check) {
+    def f:Fixture (new Fixture)
+    def none@(optional):Env
+    def rn:Run (new Run)
+    def p:QueryPlan (f.plan("SELECT (SELECT COUNT(*) FROM u) FROM t WHERE id > 1"))
+    def s:SelectPlan (itemAt p.selects 0)
+    def rows:[Row] (Exec.source(rn s none -1))
+    t.equal("the rows of one table are its own" Fixture.show(rows) "2,1,NULL;3,2,c;4,NULL,a")
+    def few:[Row] (Exec.source(rn s none 1))
+    t.int("no more rows are read than needed" (array_length few) 1)
+    Exec.query(rn p none -1)
+    def e:PExpr (itemAt s.items 0)
+    t.yes("a subquery without outer columns is kept after one run" e.ready)
+    def a:Row (new Row)
+    push a.v (Val.int(1))
+    def b@(optional):Row
+    def j:Row (Exec.joined(a b 2))
+    def l:[Row]
+    push l j
+    t.equal("a row without a match is filled with NULL" Fixture.show(l) "1,NULL,NULL")
+  }
+}

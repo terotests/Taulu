@@ -1,0 +1,337 @@
+/// Runs queries: sources, joins, filters, groups, set operations, WITH, order and limit.
+namespace taulu
+
+/// The rows of a query. When `enough` is not the maximum the caller only wants to know whether
+/// there are that many.
+pub fn run_query(q: QueryPlan, db: Catalog, mut run: Run, enough: u64) -> Vec<Vec<Value>> fails { SqlError } {
+    let want = if q.rest.is_empty() && q.limit is .None && q.offset == 0 { enough } else { std.u64.MAX }
+    let rows = run_select(q.first, db, mut run, want)?
+    let width = q.cols.len()
+    for part in q.rest {
+        let more = run_select(part.select, db, mut run, std.u64.MAX)?
+        rows = combine(part.op, move rows, move more, width)
+    }
+    sort_rows(mut rows, q.order)
+    if q.offset > 0 { rows.drop_front(std.num.min(q.offset, rows.len())) }
+    if q.limit is .Some(n) { rows.truncate(std.num.min(n, rows.len())) }
+    if q.first.items.len() > width {
+        for r in mut rows { r.truncate(width) }
+    }
+    rows
+}
+
+priv fn sort_rows(mut rows: Vec<Vec<Value>>, order: Vec<SortKey>) {
+    if order.is_empty() { return }
+    rows.sort_by { a, b =>
+        let out: Ordering = .Equal
+        for k in order {
+            let o = compare(a[k.col], b[k.col])
+            if !(o is .Equal) {
+                out = if k.desc { o.reverse() } else { o }
+                break
+            }
+        }
+        out
+    }
+}
+
+priv fn to_set(move rows: Vec<Vec<Value>>, width: u64) -> RowSet {
+    let s = RowSet.new(width)
+    for r in move rows { let _ = s.insert(r) }
+    s
+}
+
+pub fn combine(op: SetOp, move a: Vec<Vec<Value>>, move b: Vec<Vec<Value>>, width: u64) -> Vec<Vec<Value>> {
+    if op == .UnionAll || op == .Union {
+        a.append_move(move b)
+        if op == .UnionAll { return a }
+        let all = to_set(move a, width)
+        return all.rows
+    }
+    let right = to_set(move b, width)
+    let out = RowSet.new(width)
+    for r in move a {
+        if right.find(r).is_some() == (op == .Intersect) { let _ = out.insert(r) }
+    }
+    out.rows
+}
+
+/// Computes the WITH queries, views and plain subqueries in FROM that a statement uses. One that
+/// fails makes the statement fail only if it is read.
+pub fn run_temps(plans: Vec<TempPlan>, mut db: Catalog, mut run: Run) {
+    for p in plans {
+        match try run_temp(p, mut db, mut run) {
+            .Ok(rows) => db.temps.push(Temp { rows, failed: .None })
+            .Err(e) => {
+                run.outer = []
+                db.delta = []
+                db.temps.push(Temp { rows: [], failed: .Some(e) })
+            }
+        }
+    }
+}
+
+priv fn run_temp(p: TempPlan, mut db: Catalog, mut run: Run) -> Vec<Vec<Value>> fails { SqlError } {
+    let rows = run_query(p.q, db, mut run, std.u64.MAX)?
+    if p.step.is_empty() { return rows }
+    let width = p.q.cols.len()
+    let seen = RowSet.new(width)
+    let all: Vec<Vec<Value>> = []
+    loop {
+        let fresh: Vec<Vec<Value>> = []
+        if p.all { fresh = rows } else {
+            for r in move rows {
+                if seen.insert(r.clone()) { fresh.push(r) }
+            }
+        }
+        if fresh.is_empty() { break }
+        db.delta = fresh
+        rows = run_select(p.step[0], db, mut run, std.u64.MAX)?
+        if p.all { all.append_move(std.mem.take(mut db.delta)) }
+    }
+    db.delta = []
+    if p.all { all } else { seen.rows }
+}
+
+pub fn run_select(s: SelectPlan, db: Catalog, mut run: Run, enough: u64) -> Vec<Vec<Value>> fails { SqlError } {
+    let simple = !s.grouped && !s.distinct && s.wins.is_empty()
+    let rows: Vec<Vec<Value>> = [Vec.filled(s.width, .Null)]
+    for i in 0..s.steps.len() {
+        rows = join(s.steps[i], move rows, db, mut run, if simple && i + 1 == s.steps.len() { enough } else { std.u64.MAX })?
+    }
+    if s.grouped {
+        rows = group(s, rows, db, mut run)?
+        if !s.having.is_empty() {
+            let kept: Vec<Vec<Value>> = []
+            for r in move rows {
+                if passes_all(s.having, r, db, mut run)? { kept.push(r) }
+            }
+            rows = kept
+        }
+    }
+    for w in s.wins { add_window(w, mut rows, db, mut run)? }
+    let out: Vec<Vec<Value>> = Vec.with_capacity(rows.len())
+    for r in rows {
+        let values: Vec<Value> = Vec.with_capacity(s.items.len())
+        for e in s.items { values.push(eval(e, r, db, mut run)?) }
+        out.push(values)
+    }
+    if s.distinct {
+        let set = to_set(move out, s.visible)
+        return set.rows
+    }
+    out
+}
+
+/// The rows a step reads; those of a correlated subquery are in `own`.
+priv fn source_rows(step: Step, db: Catalog, own: Vec<Vec<Value>>) -> [Vec<Value>] from { db, own } {
+    match step.kind {
+        .Table(id) => db.tables[id].rows.view_of()
+        .Temp(id) => db.temps[id].rows.view_of()
+        .Delta => db.delta.view_of()
+        .Unit | .Derived => own.view_of()
+    }
+}
+
+/// Copies the columns that the query reads into their places in `row`.
+priv fn fill(step: Step, mut row: Vec<Value>, from: Vec<Value>) {
+    for c in step.used { row[step.offset + c.to_u64()] = from[c].clone() }
+}
+
+priv fn join(step: Step, move left: Vec<Vec<Value>>, db: Catalog, mut run: Run, enough: u64) -> Vec<Vec<Value>> fails { SqlError } {
+    let own: Vec<Vec<Value>> = match step.kind {
+        .Unit => [[]]
+        .Derived => run_query(step.derived[0], db, mut run, std.u64.MAX)?
+        .Temp(id) => if db.temps[id].failed is .Some(e) { fail e } else { [] }
+        _ => []
+    }
+    let rows = source_rows(step, db, own)
+    let out: Vec<Vec<Value>> = []
+    if rows.len() == 0 && !step.left || left.is_empty() { return out }
+    let index = take_index(step, rows, left.len(), db, mut run)?
+    let ids: Vec<u32> = []
+    for l in move left {
+        let row = move l
+        let all = candidates(step, index, rows, mut row, db, mut run, mut ids)?
+        let n = if all { rows.len() } else { ids.len() }
+        let matched = false
+        for i in 0..n {
+            let id = if all { i } else { ids[i].to_u64() }
+            // The first source can be judged where it is, before anything is copied.
+            let direct = step.offset == 0 && step.width == rows[id].len() && step.width == row.len() && !step.left
+            if direct {
+                if !passes_all(step.filter, rows[id], db, mut run)? { continue }
+                fill(step, mut row, rows[id])
+            } else {
+                fill(step, mut row, rows[id])
+                if step.left {
+                    if !passes_all(step.on, row, db, mut run)? { continue }
+                    matched = true
+                }
+                if !passes_all(step.filter, row, db, mut run)? { continue }
+            }
+            out.push(row.clone())
+            if out.len() >= enough { break }
+        }
+        if step.left && !matched {
+            for c in step.used { row[step.offset + c.to_u64()] = .Null }
+            if passes_all(step.filter, row, db, mut run)? { out.push(row) }
+        }
+        if out.len() >= enough { break }
+    }
+    if step.kind is .Table(_) | .Temp(_) { run.indexes[step.scan] = move index }
+    out
+}
+
+/// The hash index over the keys of the source: the one from before, or a new one when more than
+/// one row will look things up, now or because this step has run before.
+priv fn take_index(step: Step, rows: [Vec<Value>], lookups: u64, db: Catalog, mut run: Run) -> Option<ScanIndex> fails { SqlError } {
+    if step.keys.is_empty() || step.unique.is_some() { return .None }
+    let lasting = step.kind is .Table(_) | .Temp(_)
+    if lasting && run.indexes[step.scan].is_some() { return std.mem.replace(mut run.indexes[step.scan], .None) }
+    let again = lasting && run.scanned[step.scan]
+    run.scanned[step.scan] = true
+    if lookups < 2 && !again { return .None }
+    let index = ScanIndex { table: HashTable.new(), keys: [], ids: [] }
+    let row: Vec<Value> = Vec.filled(step.offset + step.width, .Null)
+    for i in 0..rows.len() {
+        let key = build_key(step, rows[i], mut row, db, mut run)?
+        if key.any({ v => is_null(v) }) { continue }
+        index.table.add(hash_row(key))
+        index.ids.push(i.to_u32())
+        index.keys.append_move(move key)
+    }
+    .Some(move index)
+}
+
+priv fn build_key(step: Step, from: Vec<Value>, mut row: Vec<Value>, db: Catalog, mut run: Run) -> Vec<Value> fails { SqlError } {
+    let key: Vec<Value> = Vec.with_capacity(step.keys.len())
+    let filled = false
+    for k in step.keys {
+        if k.build is .Col(slot) {
+            key.push(from[slot.to_u64() - step.offset].clone())
+        } else {
+            if !filled { fill(step, mut row, from) }
+            filled = true
+            key.push(eval(k.build, row, db, mut run)?)
+        }
+    }
+    key
+}
+
+/// Puts the rows whose keys match `row` into `ids`; true, with no keys, means all rows.
+pub fn candidates(
+    step: Step, index: Option<ScanIndex>, rows: [Vec<Value>], mut row: Vec<Value>, db: Catalog, mut run: Run, mut ids: Vec<u32>
+) -> bool fails { SqlError } {
+    ids.clear()
+    if step.keys.is_empty() { return true }
+    if rows.len() == 0 { return false }
+    let probe: Vec<Value> = []
+    for k in step.keys {
+        let v = eval(k.probe, row, db, mut run)?
+        if is_null(v) { return false }
+        probe.push(v)
+    }
+    if step.unique is .Some(col) && step.kind is .Table(id) {
+        for k in db.tables[id].keys {
+            if k.col == col && k.map.lookup(probe[0]) is .Some(at) { ids.push(at) }
+        }
+        return false
+    }
+    if index is .Some(x) {
+        let n = probe.len()
+        let e = x.table.first(hash_row(probe))
+        while e != NONE {
+            let at = e.to_u64() * n
+            if same_row(probe, x.keys.view_of()[at..at + n]) { ids.push(x.ids[e]) }
+            e = x.table.after(e)
+        }
+        return false
+    }
+    for i in 0..rows.len() {
+        if same_row(probe, build_key(step, rows[i], mut row, db, mut run)?) { ids.push(i.to_u32()) }
+    }
+    false
+}
+
+/// The places of the table's rows that UPDATE or DELETE changes, in ascending order.
+pub fn matching_rows(step: Step, db: Catalog, mut run: Run) -> Vec<u32> fails { SqlError } {
+    let none: Vec<Vec<Value>> = []
+    let rows = source_rows(step, db, none)
+    let ids: Vec<u32> = []
+    let row: Vec<Value> = Vec.filled(step.width, .Null)
+    let all = candidates(step, .None, rows, mut row, db, mut run, mut ids)?
+    let out: Vec<u32> = []
+    for i in 0..(if all { rows.len() } else { ids.len() }) {
+        let id = if all { i } else { ids[i].to_u64() }
+        if passes_all(step.filter, rows[id], db, mut run)? { out.push(id.to_u32()) }
+    }
+    out
+}
+
+/// What an aggregate has seen of one group.
+pub struct Acc { count: i64, sum: i64, best: Value }
+
+/// Adds `v`, which is not NULL.
+pub fn Acc.add(mut a: Acc, func: Agg, move v: Value) {
+    a.count += 1
+    if func == .Min || func == .Max {
+        let o = compare(v, a.best)
+        if a.count == 1 || func == .Min && o is .Less || func == .Max && o is .Greater { a.best = v }
+    } else if v is .Int(i) {
+        a.sum += i
+    }
+}
+
+pub fn Acc.result(a: Acc, func: Agg) -> Value {
+    if func == .Count { return .Int(a.count) }
+    if a.count == 0 { return .Null }
+    match func {
+        .Sum => .Int(a.sum)
+        .Avg => .Int(a.sum / a.count)
+        _ => a.best.clone()
+    }
+}
+
+/// One row per group: the keys, then the aggregates.
+priv fn group(s: SelectPlan, rows: Vec<Vec<Value>>, db: Catalog, mut run: Run) -> Vec<Vec<Value>> fails { SqlError } {
+    let nk = s.keys.len()
+    let na = s.aggs.len()
+    let groups = RowSet.new(nk)
+    let accs: Vec<Acc> = []
+    let seen: Vec<RowSet> = []
+    for _ in s.aggs { seen.push(RowSet.new(2)) }
+    if nk == 0 {
+        let _ = groups.insert([])
+        for _ in s.aggs { accs.push(Acc { count: 0, sum: 0, best: .Null }) }
+    }
+    let key: Vec<Value> = []
+    for r in rows {
+        let g: u64 = 0
+        if nk > 0 {
+            key.clear()
+            for k in s.keys { key.push(r[k].clone()) }
+            if groups.find(key) is .Some(at) { g = at } else {
+                g = groups.rows.len()
+                let _ = groups.insert(key.clone())
+                for _ in s.aggs { accs.push(Acc { count: 0, sum: 0, best: .Null }) }
+            }
+        }
+        for i in 0..na {
+            let a = g * na + i
+            if s.aggs[i].arg.is_empty() {
+                accs[a].count += 1
+                continue
+            }
+            let v = eval(s.aggs[i].arg[0], r, db, mut run)?
+            if is_null(v) || s.aggs[i].distinct && !seen[i].insert([Value.Int(g.to_i64()), v.clone()]) { continue }
+            accs[a].add(s.aggs[i].func, v)
+        }
+    }
+    let out = std.mem.take(mut groups.rows)
+    for g in 0..out.len() {
+        for i in 0..na { out[g].push(accs[g * na + i].result(s.aggs[i].func)) }
+        for _ in na..s.agg_slots { out[g].push(.Null) }
+    }
+    out
+}

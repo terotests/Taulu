@@ -1,0 +1,88 @@
+namespace taulu
+
+/// `NULL`, a number, or a text, as in the script without quotes.
+priv fn val(s: str) -> Value {
+    if s == "NULL" { return .Null }
+    let n = std.num.parse_i64(s) catch {
+        std.Malformed { .. } | std.Overflow {} => return .Text(s.clone())
+    }
+    .Int(n)
+}
+
+/// Rows written as `1|a;2|NULL`.
+priv fn vals(s: str) -> Vec<Value> { s.split("|").map { x => val(x) } }
+
+priv fn rows_from(s: str) -> Vec<Vec<Value>> { s.split(";").map { r => vals(r) } }
+
+priv fn show_rows(rows: Vec<Vec<Value>>) -> str {
+    std.text.join(rows.map { r => std.text.join(r.map { v => show_value(v) }, "|") }, ";")
+}
+
+priv fn order_word(a: str, b: str) -> str {
+    match compare(val(a), val(b)) {
+        .Less => "less"
+        .Equal => "equal"
+        .Greater => "greater"
+    }
+}
+
+/// `f` over 1, 0 and NULL on both sides, row by row.
+priv fn truth_table(f: fn(Value, Value) -> Value) -> str {
+    let out: Vec<str> = []
+    for a in ["1", "0", "NULL"] {
+        for b in ["1", "0", "NULL"] { out.push(show_value(f(val(a), val(b)))) }
+    }
+    std.text.join(out, " ")
+}
+
+test "value: NULL sorts below integers" { assert order_word("NULL", "-5") == "less" }
+test "value: NULL sorts below texts" { assert order_word("a", "NULL") == "greater" }
+test "value: two NULLs sort as equal" { assert order_word("NULL", "NULL") == "equal" }
+test "value: integers sort by size" { assert order_word("9", "10") == "less" }
+test "value: texts sort by character code" { assert order_word("Z", "a") == "less" }
+test "value: a longer text sorts after its beginning" { assert order_word("ab", "a") == "greater" }
+test "value: two NULLs are the same key" { assert val("NULL") == val("NULL") }
+test "value: equal rows have equal hashes" { assert hash_row(vals("1|a|NULL")) == hash_row(vals("1|a|NULL")) }
+test "value: a row differs from its mirror in hash" { assert hash_row(vals("1|2")) != hash_row(vals("2|1")) }
+
+test "value: AND is three-valued" {
+    assert truth_table({ a, b => logic_and(a, b) }) == "1 0 NULL 0 0 0 NULL 0 NULL"
+}
+test "value: OR is three-valued" {
+    assert truth_table({ a, b => logic_or(a, b) }) == "1 1 1 1 0 NULL 1 NULL NULL"
+}
+test "value: NOT 0 is 1" { assert show_value(logic_not(val("0"))) == "1" }
+test "value: NOT of any other number is 0" { assert show_value(logic_not(val("7"))) == "0" }
+test "value: NOT NULL is NULL" { assert show_value(logic_not(val("NULL"))) == "NULL" }
+test "value: a condition passes when neither 0 nor NULL" { assert passes(val("-2")) }
+test "value: 0 does not pass" { assert !passes(val("0")) }
+test "value: NULL does not pass" { assert !passes(val("NULL")) }
+
+test "value: each kind has its text form" {
+    let out = std.bytes.Bytes.new()
+    for v in vals("NULL|-12|it's") { write_value(v, mut out) }
+    assert out.into_str_lossy() == "NULL-12it's"
+}
+test "value: an error prints as its word" { assert Kind.Cardinality.word() == "cardinality" }
+
+test "value: a hash table finds every entry of a hash after growing" {
+    let t = HashTable.new()
+    for i in 0..1000 { t.add(i % 10) }
+    let n: u64 = 0
+    let e = t.first(3)
+    while e != NONE {
+        n += 1
+        e = t.after(e)
+    }
+    assert n == 100
+}
+test "value: a hash table has nothing under an unknown hash" {
+    let t = HashTable.new()
+    t.add(1)
+    assert t.first(17) == NONE
+}
+test "value: a row set keeps one of equal rows" {
+    let s = RowSet.new(2)
+    for r in rows_from("1|NULL;1|NULL;2|NULL") { let _ = s.insert(r.clone()) }
+    assert show_rows(s.rows) == "1|NULL;2|NULL"
+}

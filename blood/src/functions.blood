@@ -1,0 +1,103 @@
+/// The scalar functions and the arithmetic operators on values. NULL in gives NULL out.
+namespace taulu
+
+priv fn int_pair(a: Value, b: Value) -> Option<(i64, i64)> {
+    if a is .Int(x) {
+        if b is .Int(y) { return .Some((x, y)) }
+    }
+    .None
+}
+
+pub fn add(a: Value, b: Value) -> Value {
+    if int_pair(a, b) is .Some(p) { .Int(p.0 + p.1) } else { .Null }
+}
+
+pub fn subtract(a: Value, b: Value) -> Value {
+    if int_pair(a, b) is .Some(p) { .Int(p.0 - p.1) } else { .Null }
+}
+
+pub fn multiply(a: Value, b: Value) -> Value {
+    if int_pair(a, b) is .Some(p) { .Int(p.0 * p.1) } else { .Null }
+}
+
+/// Truncates toward zero; NULL when dividing by 0.
+pub fn divide(a: Value, b: Value) -> Value {
+    if int_pair(a, b) is .Some(p) && p.1 != 0 { .Int(p.0 / p.1) } else { .Null }
+}
+
+/// The remainder has the sign of `a`; NULL when dividing by 0.
+pub fn remainder(a: Value, b: Value) -> Value {
+    if int_pair(a, b) is .Some(p) && p.1 != 0 { .Int(p.0 % p.1) } else { .Null }
+}
+
+pub fn negate(a: Value) -> Value { if a is .Int(x) { .Int(-x) } else { .Null } }
+
+pub fn absolute(a: Value) -> Value {
+    if a is .Int(x) { .Int(if x < 0 { -x } else { x }) } else { .Null }
+}
+
+/// `||`: integers join as decimal text.
+pub fn concat(a: Value, b: Value) -> Value {
+    if is_null(a) || is_null(b) { return .Null }
+    let s = show_value(a)
+    s.push(show_value(b))
+    .Text(move s)
+}
+
+pub fn length(a: Value) -> Value { if a is .Text(t) { .Int(t.len().to_i64()) } else { .Null } }
+
+pub fn upper(a: Value) -> Value {
+    if a is .Text(t) { .Text(std.text.ascii_upper_str(t)) } else { .Null }
+}
+
+pub fn lower(a: Value) -> Value {
+    if a is .Text(t) { .Text(std.text.ascii_lower_str(t)) } else { .Null }
+}
+
+/// `start` counts from 1; what lies outside the text is left out.
+pub fn substr(a: Value, start: Value, len: Value) -> Value {
+    let .Some(p) = int_pair(start, len) else { return .Null }
+    if a is .Text(t) {
+        let n = t.len().to_i64()
+        let from = std.num.clamp(p.0 - 1, 0, n)
+        let to = std.num.clamp(p.0 - 1 + p.1, from, n)
+        let b: [u8] = t
+        return .Text(std.text.from_utf8_lossy(b[from.to_u64()..to.to_u64()]))
+    }
+    .Null
+}
+
+priv fn fold_case(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// Matches by going back only to the latest `%`, so the cost is at most text times pattern.
+pub fn like_text(text: [u8], pattern: [u8]) -> bool {
+    let t: u64 = 0
+    let p: u64 = 0
+    let star: Option<u64> = .None
+    let retry: u64 = 0
+    while t < text.len() {
+        if p < pattern.len() && pattern[p] == '%' {
+            star = .Some(p)
+            retry = t
+            p += 1
+        } else if p < pattern.len() && (pattern[p] == '_' || fold_case(pattern[p]) == fold_case(text[t])) {
+            t += 1
+            p += 1
+        } else if star is .Some(s) {
+            p = s + 1
+            retry += 1
+            t = retry
+        } else {
+            return false
+        }
+    }
+    while p < pattern.len() && pattern[p] == '%' { p += 1 }
+    p == pattern.len()
+}
+
+pub fn like(a: Value, b: Value) -> Value {
+    if a is .Text(t) {
+        if b is .Text(p) { return from_bool(like_text(t, p)) }
+    }
+    .Null
+}

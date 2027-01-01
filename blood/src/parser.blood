@@ -1,0 +1,608 @@
+/// Tokens to statements. Whatever is not in the grammar fails with `syntax`.
+namespace taulu
+
+pub struct Parser { toks: Vec<Tok>, at: u64 }
+
+pub fn Parser.new(script: str) -> Parser { Parser { toks: tokenize(script), at: 0 } }
+
+priv fn syntax() -> SqlError { SqlError { kind: .Syntax } }
+
+priv fn word_at(p: Parser, i: u64, w: str) -> bool { i < p.toks.len() && p.toks[i] is .Word(x) && x == w }
+
+priv fn is_word(p: Parser, w: str) -> bool { word_at(p, p.at, w) }
+
+priv fn is_sym(p: Parser, s: str) -> bool { p.toks[p.at] is .Sym(x) && x == s }
+
+priv fn eat_word(mut p: Parser, w: str) -> bool {
+    let hit = is_word(p, w)
+    if hit { p.at += 1 }
+    hit
+}
+
+priv fn eat_sym(mut p: Parser, s: str) -> bool {
+    let hit = is_sym(p, s)
+    if hit { p.at += 1 }
+    hit
+}
+
+priv fn need_word(mut p: Parser, w: str) fails { SqlError } { if !eat_word(mut p, w) { fail syntax() } }
+
+priv fn need_sym(mut p: Parser, s: str) fails { SqlError } { if !eat_sym(mut p, s) { fail syntax() } }
+
+priv fn opt_name(mut p: Parser) -> Option<str> {
+    let found: Option<str> = if p.toks[p.at] is .Name(n) { .Some(n.clone()) } else { .None }
+    if found.is_some() { p.at += 1 }
+    found
+}
+
+priv fn need_name(mut p: Parser) -> str fails { SqlError } {
+    let .Some(n) = opt_name(mut p) else { fail syntax() }
+    n
+}
+
+priv fn opt_int(mut p: Parser) -> Option<i64> {
+    let found: Option<i64> = if p.toks[p.at] is .Int(n) { .Some(n) } else { .None }
+    if found.is_some() { p.at += 1 }
+    found
+}
+
+priv fn need_count(mut p: Parser) -> u64 fails { SqlError } {
+    let .Some(n) = opt_int(mut p) else { fail syntax() }
+    n.to_u64()
+}
+
+priv fn names_in_parens(mut p: Parser) -> Vec<str> fails { SqlError } {
+    need_sym(mut p, "(")?
+    let out: Vec<str> = [need_name(mut p)?]
+    while eat_sym(mut p, ",") { out.push(need_name(mut p)?) }
+    need_sym(mut p, ")")?
+    out
+}
+
+/// The next statement, or `None` at the end of the script. After a failure the
+/// parser stands after the next `;`.
+pub fn next_statement(mut p: Parser) -> Option<Statement> fails { SqlError } {
+    while eat_sym(mut p, ";") {}
+    if p.toks[p.at] is .End { return .None }
+    let s = try {
+        let s = statement(mut p)?
+        if !(p.toks[p.at] is .End) { need_sym(mut p, ";")? }
+        s
+    } catch {
+        SqlError { kind } => {
+            while !is_sym(p, ";") && !(p.toks[p.at] is .End) { p.at += 1 }
+            fail SqlError { kind }
+        }
+    }
+    .Some(move s)
+}
+
+priv fn statement(mut p: Parser) -> Statement fails { SqlError } {
+    if starts_query(p) { return .Select(query(mut p)?) }
+    if eat_word(mut p, "create") {
+        if eat_word(mut p, "table") { return create_table(mut p)? }
+        need_word(mut p, "view")?
+        let name = need_name(mut p)?
+        let cols: Vec<str> = if is_sym(p, "(") { names_in_parens(mut p)? } else { [] }
+        need_word(mut p, "as")?
+        return .CreateView { name, cols, q: query(mut p)? }
+    }
+    if eat_word(mut p, "drop") {
+        if eat_word(mut p, "table") { return .DropTable(need_name(mut p)?) }
+        need_word(mut p, "view")?
+        return .DropView(need_name(mut p)?)
+    }
+    if eat_word(mut p, "insert") { return insert(mut p)? }
+    if eat_word(mut p, "update") {
+        let table = need_name(mut p)?
+        need_word(mut p, "set")?
+        let sets: Vec<SetClause> = []
+        loop {
+            let col = need_name(mut p)?
+            need_sym(mut p, "=")?
+            sets.push(SetClause { col, e: expr(mut p, 0)? })
+            if !eat_sym(mut p, ",") { break }
+        }
+        return .Update { table, sets, filter: clause(mut p, "where")? }
+    }
+    if eat_word(mut p, "delete") {
+        need_word(mut p, "from")?
+        let table = need_name(mut p)?
+        return .Delete { table, filter: clause(mut p, "where")? }
+    }
+    if eat_word(mut p, "begin") { return .Begin }
+    if eat_word(mut p, "commit") { return .Commit }
+    need_word(mut p, "rollback")?
+    .Rollback
+}
+
+priv fn create_table(mut p: Parser) -> Statement fails { SqlError } {
+    let name = need_name(mut p)?
+    need_sym(mut p, "(")?
+    let cols: Vec<ColumnDef> = []
+    loop {
+        cols.push(column_def(mut p)?)
+        if !eat_sym(mut p, ",") { break }
+    }
+    need_sym(mut p, ")")?
+    if cols.count({ c => c.primary }) > 1 { fail syntax() }
+    .CreateTable { name, cols }
+}
+
+priv fn column_def(mut p: Parser) -> ColumnDef fails { SqlError } {
+    let name = need_name(mut p)?
+    let ty: Ty = .Int
+    if !eat_word(mut p, "int") {
+        need_word(mut p, "text")?
+        ty = .Text
+    }
+    let c = ColumnDef { name, ty, primary: false, not_null: false, unique: false, default: .Null }
+    loop {
+        if eat_word(mut p, "primary") {
+            need_word(mut p, "key")?
+            c.primary = true
+            c.not_null = true
+            c.unique = true
+        } else if eat_word(mut p, "not") {
+            need_word(mut p, "null")?
+            c.not_null = true
+        } else if eat_word(mut p, "unique") {
+            c.unique = true
+        } else if eat_word(mut p, "default") {
+            c.default = default_literal(mut p)?
+        } else {
+            break
+        }
+    }
+    c
+}
+
+priv fn default_literal(mut p: Parser) -> Value fails { SqlError } {
+    if eat_sym(mut p, "-") {
+        let .Some(n) = opt_int(mut p) else { fail syntax() }
+        return .Int(-n)
+    }
+    let .Some(v) = opt_literal(mut p) else { fail syntax() }
+    v
+}
+
+priv fn opt_literal(mut p: Parser) -> Option<Value> {
+    let found: Option<Value> = match p.toks[p.at] {
+        .Int(n) => .Some(Value.Int(n))
+        .Text(t) => .Some(Value.Text(t.clone()))
+        .Word(w) => if w == "null" { .Some(Value.Null) } else { .None }
+        _ => .None
+    }
+    if found.is_some() { p.at += 1 }
+    found
+}
+
+priv fn insert(mut p: Parser) -> Statement fails { SqlError } {
+    need_word(mut p, "into")?
+    let table = need_name(mut p)?
+    let cols: Vec<str> = if is_sym(p, "(") { names_in_parens(mut p)? } else { [] }
+    if starts_query(p) { return .Insert { table, cols, rows: [], q: [query(mut p)?] } }
+    need_word(mut p, "values")?
+    let rows: Vec<Vec<Ex>> = []
+    loop {
+        need_sym(mut p, "(")?
+        rows.push(expr_list(mut p)?)
+        need_sym(mut p, ")")?
+        if !eat_sym(mut p, ",") { break }
+    }
+    .Insert { table, cols, rows, q: [] }
+}
+
+priv fn starts_query(p: Parser) -> bool { is_word(p, "select") || is_word(p, "with") }
+
+/// `WHERE e` and the like: none or one expression.
+priv fn clause(mut p: Parser, w: str) -> Vec<Ex> fails { SqlError } {
+    if eat_word(mut p, w) { [expr(mut p, 0)?] } else { [] }
+}
+
+pub fn query(mut p: Parser) -> Query fails { SqlError } {
+    let with: Vec<Cte> = []
+    let recursive = false
+    if eat_word(mut p, "with") {
+        recursive = eat_word(mut p, "recursive")
+        loop {
+            let name = need_name(mut p)?
+            let cols: Vec<str> = if is_sym(p, "(") { names_in_parens(mut p)? } else { [] }
+            need_word(mut p, "as")?
+            need_sym(mut p, "(")?
+            let q = query(mut p)?
+            need_sym(mut p, ")")?
+            with.push(Cte { name, cols, q })
+            if !eat_sym(mut p, ",") { break }
+        }
+    }
+    let first = select(mut p)?
+    let rest: Vec<SetPart> = []
+    loop {
+        let op: SetOp = .Union
+        if eat_word(mut p, "union") {
+            if eat_word(mut p, "all") { op = .UnionAll }
+        } else if eat_word(mut p, "except") {
+            op = .Except
+        } else if eat_word(mut p, "intersect") {
+            op = .Intersect
+        } else {
+            break
+        }
+        rest.push(SetPart { op, select: select(mut p)? })
+    }
+    let order = order_by(mut p)?
+    let limit: Option<u64> = .None
+    let offset: u64 = 0
+    if eat_word(mut p, "limit") {
+        limit = .Some(need_count(mut p)?)
+        if eat_word(mut p, "offset") { offset = need_count(mut p)? }
+    }
+    Query { recursive, with, first, rest, order, limit, offset }
+}
+
+priv fn order_by(mut p: Parser) -> Vec<OrderKey> fails { SqlError } {
+    let out: Vec<OrderKey> = []
+    if eat_word(mut p, "order") {
+        need_word(mut p, "by")?
+        loop {
+            let e = expr(mut p, 0)?
+            let desc = eat_word(mut p, "desc")
+            if !desc { let _ = eat_word(mut p, "asc") }
+            out.push(OrderKey { e, desc })
+            if !eat_sym(mut p, ",") { break }
+        }
+    }
+    out
+}
+
+priv fn select(mut p: Parser) -> Select fails { SqlError } {
+    need_word(mut p, "select")?
+    let distinct = eat_word(mut p, "distinct")
+    let items: Vec<Item> = []
+    loop {
+        items.push(item(mut p)?)
+        if !eat_sym(mut p, ",") { break }
+    }
+    let from: Vec<FromItem> = []
+    if eat_word(mut p, "from") {
+        from.push(from_item(mut p, .Cross)?)
+        while join_kind(mut p)? is .Some(kind) { from.push(from_item(mut p, kind)?) }
+    }
+    let filter = clause(mut p, "where")?
+    let group: Vec<Ex> = []
+    if eat_word(mut p, "group") {
+        need_word(mut p, "by")?
+        loop {
+            let e = expr(mut p, 0)?
+            // An aggregate here is an error of its own, which the binder reports.
+            if !(e is .Col { .. }) && count_aggregates(e, true) == 0 { fail syntax() }
+            group.push(move e)
+            if !eat_sym(mut p, ",") { break }
+        }
+    }
+    Select { distinct, items, from, filter, group, having: clause(mut p, "having")? }
+}
+
+priv fn item(mut p: Parser) -> Item fails { SqlError } {
+    if eat_sym(mut p, "*") { return .Star }
+    let n = p.at
+    if n + 2 < p.toks.len() && p.toks[n + 1] == Tok.Sym(".") && p.toks[n + 2] == Tok.Sym("*") {
+        let t = need_name(mut p)?
+        p.at += 2
+        return .TableStar(move t)
+    }
+    let e = expr(mut p, 0)?
+    .Expr { e, alias: alias(mut p)? }
+}
+
+/// `[[AS] alias]`; the empty text when there is none.
+priv fn alias(mut p: Parser) -> str fails { SqlError } {
+    if eat_word(mut p, "as") { return need_name(mut p)? }
+    opt_name(mut p) ?? ""
+}
+
+priv fn join_kind(mut p: Parser) -> Option<JoinKind> fails { SqlError } {
+    if eat_sym(mut p, ",") { return .Some(.Cross) }
+    if eat_word(mut p, "cross") {
+        need_word(mut p, "join")?
+        return .Some(.Cross)
+    }
+    if eat_word(mut p, "left") {
+        let _ = eat_word(mut p, "outer")
+        need_word(mut p, "join")?
+        return .Some(.Left)
+    }
+    if eat_word(mut p, "inner") {
+        need_word(mut p, "join")?
+        return .Some(.Inner)
+    }
+    if eat_word(mut p, "join") { return .Some(.Inner) }
+    .None
+}
+
+priv fn from_item(mut p: Parser, join: JoinKind) -> FromItem fails { SqlError } {
+    let source: Source = .Table("")
+    let name = ""
+    if eat_sym(mut p, "(") {
+        source = .Derived(query(mut p)?)
+        need_sym(mut p, ")")?
+        name = alias(mut p)?
+        if name.is_empty() { fail syntax() }
+    } else {
+        let t = need_name(mut p)?
+        name = alias(mut p)?
+        if name.is_empty() { name = t.clone() }
+        source = .Table(move t)
+    }
+    let on: Vec<Ex> = []
+    if join != .Cross {
+        need_word(mut p, "on")?
+        on.push(expr(mut p, 0)?)
+    }
+    FromItem { join, source, alias: name, on }
+}
+
+priv fn expr_list(mut p: Parser) -> Vec<Ex> fails { SqlError } {
+    let out: Vec<Ex> = [expr(mut p, 0)?]
+    while eat_sym(mut p, ",") { out.push(expr(mut p, 0)?) }
+    out
+}
+
+const PREDICATE: u64 = 4
+
+/// How tightly a binary operator binds; 0 for anything else.
+priv fn binary_op(p: Parser) -> (Op, u64) {
+    match p.toks[p.at] {
+        .Word(w) => match w {
+            "or" => (Op.Or, 1)
+            "and" => (Op.And, 2)
+            "is" | "in" | "between" | "like" | "not" => (Op.Like, PREDICATE)
+            _ => (Op.Or, 0)
+        }
+        .Sym(s) => match s {
+            "=" => (Op.Eq, PREDICATE)
+            "<>" | "!=" => (Op.Ne, PREDICATE)
+            "<" => (Op.Lt, PREDICATE)
+            "<=" => (Op.Le, PREDICATE)
+            ">" => (Op.Gt, PREDICATE)
+            ">=" => (Op.Ge, PREDICATE)
+            "+" => (Op.Add, 5)
+            "-" => (Op.Sub, 5)
+            "*" => (Op.Mul, 6)
+            "/" => (Op.Div, 6)
+            "%" => (Op.Rem, 6)
+            "||" => (Op.Concat, 7)
+            _ => (Op.Or, 0)
+        }
+        _ => (Op.Or, 0)
+    }
+}
+
+/// An expression whose operators bind at least as tightly as `min`.
+pub fn expr(mut p: Parser, min: u64) -> Ex fails { SqlError } {
+    // A predicate and NOT are never an operand of a tighter operator without parentheses.
+    let max: u64 = 7
+    let left: Ex = if min < PREDICATE && eat_word(mut p, "not") {
+        max = 2
+        .Not(expr(mut p, 3)?)
+    } else if eat_sym(mut p, "-") {
+        .Neg(expr(mut p, 8)?)
+    } else {
+        primary(mut p)?
+    }
+    loop {
+        let (op, level) = binary_op(p)
+        if level == 0 || level < min || level > max { break }
+        if level == PREDICATE {
+            left = predicate(mut p, move left, op)?
+            max = 3
+        } else {
+            p.at += 1
+            let right = expr(mut p, level + 1)?
+            left = .Bin { op, a: move left, b: move right }
+        }
+    }
+    left
+}
+
+/// The rest of a comparison, IS NULL, IN, BETWEEN or LIKE after its left operand.
+priv fn predicate(mut p: Parser, move left: Ex, op: Op) -> Ex fails { SqlError } {
+    let operand = PREDICATE + 1
+    if p.toks[p.at] is .Sym(_) {
+        p.at += 1
+        let right = expr(mut p, operand)?
+        return .Bin { op, a: move left, b: move right }
+    }
+    if eat_word(mut p, "is") {
+        let negated = eat_word(mut p, "not")
+        need_word(mut p, "null")?
+        return negate_if(negated, .IsNull(move left))
+    }
+    let negated = eat_word(mut p, "not")
+    if eat_word(mut p, "like") {
+        let right = expr(mut p, operand)?
+        return negate_if(negated, .Bin { op: .Like, a: move left, b: move right })
+    }
+    if eat_word(mut p, "between") {
+        let lo = expr(mut p, operand)?
+        need_word(mut p, "and")?
+        let hi = expr(mut p, operand)?
+        return negate_if(negated, .Between { e: move left, lo, hi })
+    }
+    need_word(mut p, "in")?
+    need_sym(mut p, "(")?
+    let out: Ex = if starts_query(p) {
+        .InQuery { e: move left, q: query(mut p)? }
+    } else {
+        .InList { e: move left, list: expr_list(mut p)? }
+    }
+    need_sym(mut p, ")")?
+    negate_if(negated, move out)
+}
+
+priv fn negate_if(negated: bool, move e: Ex) -> Ex { if negated { .Not(move e) } else { move e } }
+
+priv fn primary(mut p: Parser) -> Ex fails { SqlError } {
+    if opt_literal(mut p) is .Some(v) { return .Lit(v) }
+    if eat_sym(mut p, "(") {
+        let e: Ex = if starts_query(p) { .Scalar(query(mut p)?) } else { expr(mut p, 0)? }
+        need_sym(mut p, ")")?
+        return e
+    }
+    if opt_name(mut p) is .Some(n) {
+        if eat_sym(mut p, ".") { return .Col { table: n, name: need_name(mut p)? } }
+        return .Col { table: "", name: n }
+    }
+    if eat_word(mut p, "case") { return case_expr(mut p)? }
+    if eat_word(mut p, "exists") {
+        need_sym(mut p, "(")?
+        let q = query(mut p)?
+        need_sym(mut p, ")")?
+        return .Exists(move q)
+    }
+    let word = if p.toks[p.at] is .Word(w) { w.clone() } else { fail syntax() }
+    if scalar_func(word) is .Some(func) {
+        p.at += 1
+        need_sym(mut p, "(")?
+        let args: Vec<Ex> = if is_sym(p, ")") { [] } else { expr_list(mut p)? }
+        need_sym(mut p, ")")?
+        return .Call { func, args }
+    }
+    let .Some(func) = agg_func(word) else { fail syntax() }
+    p.at += 1
+    aggregate(mut p, func)?
+}
+
+priv fn scalar_func(w: str) -> Option<Func> {
+    match w {
+        "length" => .Some(.Length)
+        "upper" => .Some(.Upper)
+        "lower" => .Some(.Lower)
+        "substr" => .Some(.Substr)
+        "abs" => .Some(.Abs)
+        "coalesce" => .Some(.Coalesce)
+        "nullif" => .Some(.Nullif)
+        _ => .None
+    }
+}
+
+priv fn agg_func(w: str) -> Option<Agg> {
+    match w {
+        "count" => .Some(.Count)
+        "sum" => .Some(.Sum)
+        "avg" => .Some(.Avg)
+        "min" => .Some(.Min)
+        "max" => .Some(.Max)
+        "row_number" => .Some(.RowNumber)
+        "rank" => .Some(.Rank)
+        "dense_rank" => .Some(.DenseRank)
+        "ntile" => .Some(.Ntile)
+        "lag" => .Some(.Lag)
+        "lead" => .Some(.Lead)
+        "first_value" => .Some(.FirstValue)
+        "last_value" => .Some(.LastValue)
+        _ => .None
+    }
+}
+
+priv fn case_expr(mut p: Parser) -> Ex fails { SqlError } {
+    let subject: Vec<Ex> = if is_word(p, "when") { [] } else { [expr(mut p, 0)?] }
+    let whens: Vec<When> = []
+    while eat_word(mut p, "when") {
+        let cond = expr(mut p, 0)?
+        need_word(mut p, "then")?
+        whens.push(When { cond, result: expr(mut p, 0)? })
+    }
+    if whens.is_empty() { fail syntax() }
+    let other = clause(mut p, "else")?
+    need_word(mut p, "end")?
+    .Case { subject, whens, other }
+}
+
+/// The functions that exist only with OVER.
+priv fn window_only(f: Agg) -> bool {
+    match f {
+        .Count | .Sum | .Avg | .Min | .Max => false
+        _ => true
+    }
+}
+
+priv fn is_int_literal(e: Ex) -> bool { e is .Lit(v) && v is .Int(_) }
+
+priv fn aggregate(mut p: Parser, func: Agg) -> Ex fails { SqlError } {
+    need_sym(mut p, "(")?
+    let star = func == .Count && eat_sym(mut p, "*")
+    let distinct = func == .Count && !star && eat_word(mut p, "distinct")
+    let args: Vec<Ex> = if star || !distinct && is_sym(p, ")") { [] } else { expr_list(mut p)? }
+    need_sym(mut p, ")")?
+    if func == .Ntile && args.len() == 1 && !(args[0] is .Lit(v) && v is .Int(k) && k > 0) { fail syntax() }
+    if (func == .Lag || func == .Lead) && args.len() > 1 && !is_int_literal(args[1]) { fail syntax() }
+    let call = AggCall { func, star, distinct, args }
+    if !eat_word(mut p, "over") {
+        if window_only(func) { fail syntax() }
+        return .Aggregate(move call)
+    }
+    if distinct { fail syntax() }
+    need_sym(mut p, "(")?
+    let partition: Vec<Ex> = []
+    if eat_word(mut p, "partition") {
+        need_word(mut p, "by")?
+        partition = expr_list(mut p)?
+    }
+    let order = order_by(mut p)?
+    let frame: Option<Frame> = .None
+    if eat_word(mut p, "rows") {
+        need_word(mut p, "between")?
+        let from = bound(mut p)?
+        need_word(mut p, "and")?
+        frame = .Some(Frame { from, to: bound(mut p)? })
+    }
+    need_sym(mut p, ")")?
+    .Window { call, over: Over { partition, order, frame } }
+}
+
+priv fn bound(mut p: Parser) -> i64 fails { SqlError } {
+    if eat_word(mut p, "current") {
+        need_word(mut p, "row")?
+        return 0
+    }
+    let n: i64 = FAR
+    if !eat_word(mut p, "unbounded") {
+        let .Some(k) = opt_int(mut p) else { fail syntax() }
+        n = k
+    }
+    if eat_word(mut p, "preceding") { return -n }
+    need_word(mut p, "following")?
+    n
+}
+
+priv fn count_in(list: Vec<Ex>, windows: bool) -> u64 {
+    let n: u64 = 0
+    for e in list { n += count_aggregates(e, windows) }
+    n
+}
+
+/// How many aggregates `e` has outside its subqueries; `windows` counts the window functions too.
+pub fn count_aggregates(e: Ex, windows: bool) -> u64 {
+    match e {
+        .Lit(_) | .Col { .. } | .Scalar(_) | .Exists(_) => 0
+        .Neg(a) | .Not(a) | .IsNull(a) => count_aggregates(a, windows)
+        .Bin { a, b, .. } => count_aggregates(a, windows) + count_aggregates(b, windows)
+        .InList { e: a, list } => count_aggregates(a, windows) + count_in(list, windows)
+        .InQuery { e: a, .. } => count_aggregates(a, windows)
+        .Between { e: a, lo, hi } => count_aggregates(a, windows) + count_aggregates(lo, windows) + count_aggregates(hi, windows)
+        .Case { subject, whens, other } => {
+            let n = count_in(subject, windows) + count_in(other, windows)
+            for w in whens { n += count_aggregates(w.cond, windows) + count_aggregates(w.result, windows) }
+            n
+        }
+        .Call { args, .. } => count_in(args, windows)
+        .Aggregate(call) => 1 + count_in(call.args, windows)
+        .Window { call, over } => {
+            let n = count_in(call.args, windows) + count_in(over.partition, windows)
+            for k in over.order { n += count_aggregates(k.e, windows) }
+            if windows { n + 1 } else { n }
+        }
+    }
+}

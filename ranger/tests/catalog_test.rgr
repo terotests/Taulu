@@ -1,0 +1,130 @@
+Import "../src/catalog.rgr"
+
+class CatalogTest {
+  sfn make:Table (c:Catalog) {
+    def t:Table (Fixture.table("CREATE TABLE p (id INT PRIMARY KEY, n INT NOT NULL, u TEXT UNIQUE)"))
+    c.addTable(t)
+    return t
+  }
+  sfn add:string (c:Catalog t:Table text:string) {
+    if (Fixture.fill(c t text)) { return "ok" }
+    return "constraint"
+  }
+  ; Gives the rows `from .. to` the values of text.
+  sfn set:string (c:Catalog t:Table from:int to:int text:string) {
+    def rows:[Row]
+    def i:int from
+    while (i <= to) {
+      push rows (itemAt t.rows i)
+      i = (i + 1)
+    }
+    if (c.update(t rows Fixture.rows(t text))) { return "ok" }
+    return "constraint"
+  }
+  sfn take:void (c:Catalog t:Table at:int) {
+    def rows:[Row]
+    push rows (itemAt t.rows at)
+    c.remove(t rows)
+  }
+  sfn has1:boolean (t:Table id:int) {
+    def r@(optional):Row (t.lookup(0 Val.int(id)))
+    return (!null? r)
+  }
+
+  sfn all:void (t:Check) {
+    CatalogTest.constraints(t)
+    CatalogTest.changes(t)
+    CatalogTest.transactions(t)
+  }
+
+  sfn constraints:void (t:Check) {
+    def c:Catalog (new Catalog)
+    def p:Table (CatalogTest.make(c))
+    t.equal("rows that keep the constraints go in" CatalogTest.add(c p "1,5,a;2,5,b") "ok")
+    t.equal("a second PRIMARY KEY value is refused" CatalogTest.add(c p "1,6,x") "constraint")
+    t.equal("NULL in a PRIMARY KEY is refused" CatalogTest.add(c p ",6,x") "constraint")
+    t.equal("NULL in a NOT NULL column is refused" CatalogTest.add(c p "3,,x") "constraint")
+    t.equal("a second UNIQUE value is refused" CatalogTest.add(c p "3,6,a") "constraint")
+    t.equal("equal values in one INSERT are refused" CatalogTest.add(c p "7,6,x;7,6,y") "constraint")
+    t.equal("a refused INSERT leaves nothing" Fixture.show(p.rows) "1,5,a;2,5,b")
+    t.no("a refused INSERT leaves no key" CatalogTest.has1(p 7))
+    t.equal("UNIQUE takes any number of NULLs" CatalogTest.add(c p "3,6,;4,6,") "ok")
+    t.yes("a key finds its row" CatalogTest.has1(p 4))
+    t.no("a key that is not there finds nothing" CatalogTest.has1(p 9))
+    t.int("a column is found by name" p.column("u") 2)
+    t.int("an unknown column is not found" p.column("x") -1)
+  }
+
+  sfn changes:void (t:Check) {
+    def c:Catalog (new Catalog)
+    def p:Table (CatalogTest.make(c))
+    CatalogTest.add(c p "1,0,;2,0,;3,0,")
+    t.equal("UNIQUE is judged on the finished table" CatalogTest.set(c p 0 2 "2,0,;3,0,;4,0,") "ok")
+    t.no("the old key of a changed row is gone" CatalogTest.has1(p 1))
+    t.yes("the new key of a changed row is found" CatalogTest.has1(p 4))
+    t.equal("an UPDATE to a taken key is refused" CatalogTest.set(c p 0 0 "3,0,") "constraint")
+    t.equal("an UPDATE to equal keys is refused" CatalogTest.set(c p 0 1 "9,0,;9,0,") "constraint")
+    t.equal("an UPDATE to NULL is refused where NOT NULL" CatalogTest.set(c p 0 0 "2,,") "constraint")
+    t.equal("a refused UPDATE changes nothing" Fixture.show(p.rows) "2,0,NULL;3,0,NULL;4,0,NULL")
+    t.yes("a refused UPDATE keeps the keys" CatalogTest.has1(p 2))
+    CatalogTest.take(c p 0)
+    t.equal("removed rows are gone" Fixture.show(p.rows) "3,0,NULL;4,0,NULL")
+    t.no("the key of a removed row is gone" CatalogTest.has1(p 2))
+    t.equal("the key of a removed row is free" CatalogTest.add(c p "2,1,") "ok")
+    def i:int 10
+    while (i < 210) {
+      CatalogTest.add(c p ((to_string i) + ",0,"))
+      i = (i + 1)
+    }
+    def gone:[Row]
+    for p.rows r:Row k {
+      def id:Value (itemAt r.v 0)
+      if (r.live && (id.i >= 10)) { push gone r }
+    }
+    c.remove(p gone)
+    t.int("dead rows do not stay when they are many" (array_length p.rows) 3)
+    t.yes("the keys survive that" CatalogTest.has1(p 3))
+  }
+
+  sfn transactions:void (t:Check) {
+    def c:Catalog (new Catalog)
+    def p:Table (CatalogTest.make(c))
+    CatalogTest.add(c p "1,0,a;2,0,b")
+    c.begin()
+    CatalogTest.add(c p "3,0,c")
+    CatalogTest.set(c p 0 1 "2,1,b;1,1,a")
+    CatalogTest.take(c p 0)
+    CatalogTest.add(c p "2,7,b")
+    c.rollback()
+    t.equal("ROLLBACK undoes INSERT, UPDATE and DELETE" Fixture.show(p.rows) "1,0,a;2,0,b")
+    def r:Row (unwrap (p.lookup(0 Val.int(2))))
+    t.equal("ROLLBACK brings the keys back" Val.show((itemAt r.v 2)) "b")
+    t.no("ROLLBACK ends the transaction" c.inTransaction)
+    c.begin()
+    def q:Table (new Table)
+    q.name = "q"
+    c.addTable(q)
+    c.drop("p")
+    t.no("a dropped table is not there" c.exists("p"))
+    c.rollback()
+    t.yes("ROLLBACK undoes DROP TABLE" c.exists("p"))
+    t.no("ROLLBACK undoes CREATE TABLE" c.exists("q"))
+    c.begin()
+    def v:View (new View)
+    v.name = "v"
+    c.addView(v)
+    c.rollback()
+    t.no("ROLLBACK undoes CREATE VIEW" c.exists("v"))
+    c.addView(v)
+    c.begin()
+    c.drop("v")
+    c.rollback()
+    t.yes("ROLLBACK undoes DROP VIEW" c.exists("v"))
+    c.begin()
+    CatalogTest.add(c p "5,0,e")
+    c.commit()
+    c.begin()
+    c.rollback()
+    t.yes("ROLLBACK does not undo what was committed" CatalogTest.has1(p 5))
+  }
+}

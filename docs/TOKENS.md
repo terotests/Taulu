@@ -46,3 +46,34 @@ without changes.
 | Net tokens | 86,000 | 65,000 | 96,000 | 69,000 |
 | Time | 3.2 min | 3.3 min | 4.1 min | 3.6 min |
 | Lines added | 344 | 454 | 500 | 345 |
+
+## Round 3: everything again, with one structure and unit tests
+
+One agent per language wrote the whole engine from nothing: rounds 0–2 and the speed rules in one
+[specification](SPEC.md), with [the same files and unit tests](STRUCTURE.md) in every
+language. The code in this repository is from this round. All four were right the first time:
+9,476 statements, no wrong answer, and the other Ranger targets worked without changes. One loop of the `.rgr`
+source was changed afterwards, because it was slow on the Rust target.
+
+| | Blood | Ranger .rgr | Ranger .rs | Rust |
+| --- | --- | --- | --- | --- |
+| Net tokens | 248,000 | 214,000 | 276,000 | 167,000 |
+| Time | 20 min | 26 min | 28 min | 21 min |
+| Tool calls | 35 | 34 | 44 | 16 |
+| Lines of the engine | 3,157 | 4,315 | 4,935 | 4,207 |
+| Lines of unit tests | 1,111 | 1,423 | 2,924 | 1,313 |
+| Unit tests | 458 | 650 | 409 | 491 |
+
+What counts as one test differs between the languages, so the last row does not compare them.
+
+## All rounds
+
+Net tokens with Rust as 1. Round 0 is the mean of five agents, the others one agent each, so
+small differences can be chance.
+
+| | Blood | Ranger .rgr | Ranger .rs | Rust |
+| --- | --- | --- | --- | --- |
+| 0: from nothing | 2.0 | 1.4 | 2.0 | 1 |
+| 1: added to existing code | 1.2 | 1.0 | 1.4 | 1 |
+| 2: added to existing code | 1.2 | 0.9 | 1.4 | 1 |
+| 3: from nothing, with unit tests | 1.5 | 1.3 | 1.7 | 1 |

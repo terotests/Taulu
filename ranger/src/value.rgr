@@ -1,0 +1,137 @@
+; A value, comparing, three-valued logic, hash keys and the text form.
+
+; kind: 0 NULL, 1 INT, 2 TEXT. Static types use the same numbers (0 = untyped).
+class Value {
+  def kind:int 0
+  def i:int 0
+  def s:string ""
+}
+
+; A row of a table or of a query. `id` and `live` are used by tables only.
+class Row {
+  def v:[Value]
+  def id:int 0
+  def live:boolean true
+}
+
+class RowList {
+  def rows:[Row]
+}
+
+class Val {
+  sfn nul:Value () {
+    return (new Value)
+  }
+  sfn int:Value (n:int) {
+    def r:Value (new Value)
+    r.kind = 1
+    r.i = n
+    return r
+  }
+  sfn text:Value (s:string) {
+    def r:Value (new Value)
+    r.kind = 2
+    r.s = s
+    return r
+  }
+
+  ; Texts by character code: below 0, 0 or above 0.
+  sfn cmpText:int (a:string b:string) {
+    if (a == b) { return 0 }
+    def n:int (strlen a)
+    def m:int (strlen b)
+    def i:int 0
+    while ((i < n) && (i < m)) {
+      def x:int (charAt a i)
+      def y:int (charAt b i)
+      if (x != y) { return (x - y) }
+      i = (i + 1)
+    }
+    return (n - m)
+  }
+
+  ; Two values of one type, neither NULL.
+  sfn cmp:int (a:Value b:Value) {
+    if (a.kind == 2) { return Val.cmpText(a.s b.s) }
+    if (a.i < b.i) { return -1 }
+    if (a.i > b.i) { return 1 }
+    return 0
+  }
+
+  ; The order of ORDER BY: NULL below everything.
+  sfn order:int (a:Value b:Value) {
+    if (a.kind == 0) {
+      if (b.kind == 0) { return 0 }
+      return -1
+    }
+    if (b.kind == 0) { return 1 }
+    return Val.cmp(a b)
+  }
+
+  ; Equal, with two NULLs equal.
+  sfn same:boolean (a:Value b:Value) {
+    if (a.kind != b.kind) { return false }
+    if (a.kind == 1) { return (a.i == b.i) }
+    return (a.s == b.s)
+  }
+
+  ; A hash key; different values have different keys, NULL has its own.
+  sfn key:string (a:Value) {
+    if (a.kind == 1) { return ("I" + (to_string a.i)) }
+    if (a.kind == 2) { return ("T" + a.s) }
+    return "N"
+  }
+
+  ; The key of several values. Texts carry their length, so nothing runs together.
+  sfn rowKey:string (vals:[Value]) {
+    def n:int (array_length vals)
+    if (n == 1) { return Val.key((itemAt vals 0)) }
+    def k:string "R"
+    def i:int 0
+    while (i < n) {
+      def a:Value (itemAt vals i)
+      if (a.kind == 2) {
+        k = (k + "T" + (to_string (strlen a.s)) + ":" + a.s)
+      } {
+        k = (k + Val.key(a) + ",")
+      }
+      i = (i + 1)
+    }
+    return k
+  }
+
+  sfn show:string (a:Value) {
+    if (a.kind == 1) { return (to_string a.i) }
+    if (a.kind == 2) { return a.s }
+    return "NULL"
+  }
+
+  ; Logic works on truth numbers: 1 true, 0 false, -1 unknown.
+  sfn truth:int (a:Value) {
+    if (a.kind == 0) { return -1 }
+    if (a.i == 0) { return 0 }
+    return 1
+  }
+  sfn logic:Value (t:int) {
+    if (t < 0) { return Val.nul() }
+    return Val.int(t)
+  }
+  sfn bool:Value (b:boolean) {
+    if b { return Val.int(1) }
+    return Val.int(0)
+  }
+  sfn and3:int (a:int b:int) {
+    if ((a == 0) || (b == 0)) { return 0 }
+    if ((a < 0) || (b < 0)) { return -1 }
+    return 1
+  }
+  sfn or3:int (a:int b:int) {
+    if ((a == 1) || (b == 1)) { return 1 }
+    if ((a < 0) || (b < 0)) { return -1 }
+    return 0
+  }
+  sfn not3:int (a:int) {
+    if (a < 0) { return -1 }
+    return (1 - a)
+  }
+}

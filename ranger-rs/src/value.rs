@@ -1,0 +1,355 @@
+//! A value (NULL, INT, TEXT): comparing, three-valued logic, hash keys, text form.
+use ranger::prelude::*;
+use std::rc::Rc;
+
+/// The static type of a column or an expression; `Any` is the untyped NULL.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Ty {
+    Any,
+    Int,
+    Text,
+}
+
+/// The operators and scalar functions, in `ast` and in `plan`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Op {
+    Neg,
+    Not,
+    Concat,
+    Mul,
+    Div,
+    Mod,
+    Add,
+    Sub,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+    IsNull,
+    /// x, member, ...
+    InList,
+    /// x, low, high
+    Between,
+    Like,
+    /// condition, result, ..., [else]
+    CaseWhen,
+    /// x, value, result, ..., [else]
+    CaseOf,
+    Length,
+    Upper,
+    Lower,
+    Substr,
+    Abs,
+    Coalesce,
+    Nullif,
+}
+
+#[derive(Clone, Debug)]
+pub enum Value {
+    Null,
+    Int(int),
+    Text(Rc<String>),
+}
+
+pub struct Tuple {
+    pub v: Vec<Value>,
+}
+
+/// A row is never changed once it is made, so it can be shared.
+pub type Row = Rc<Tuple>;
+
+pub struct Rows {
+    pub list: Vec<Row>,
+}
+
+pub fn row(v: Vec<Value>) -> Row {
+    Rc::new(Tuple { v: v })
+}
+
+pub fn no_rows() -> Rc<Rows> {
+    Rc::new(Rows { list: vec![] })
+}
+
+pub fn text(s: &str) -> Value {
+    Value::Text(Rc::new(s.to_string()))
+}
+
+pub fn show(v: &Value) -> string {
+    match v {
+        Value::Null => "NULL".to_string(),
+        Value::Int(n) => format!("{}", n),
+        Value::Text(s) => s.to_string(),
+    }
+}
+
+pub fn is_null(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        _ => false,
+    }
+}
+
+/// -1, 0 or 1. NULL is below everything and equal to NULL; texts go by character code.
+pub fn compare(a: &Value, b: &Value) -> int {
+    match a {
+        Value::Null => {
+            if is_null(b) {
+                0
+            } else {
+                -1
+            }
+        }
+        Value::Int(x) => match b {
+            Value::Int(y) => {
+                if x < y {
+                    -1
+                } else if x > y {
+                    1
+                } else {
+                    0
+                }
+            }
+            Value::Null => 1,
+            _ => -1,
+        },
+        Value::Text(x) => match b {
+            Value::Text(y) => x.as_str().cmp(y.as_str()) as int,
+            _ => 1,
+        },
+    }
+}
+
+// ---- three-valued logic: 1 true, 0 false, NULL unknown
+
+pub fn truth(b: bool) -> Value {
+    if b {
+        Value::Int(1)
+    } else {
+        Value::Int(0)
+    }
+}
+
+/// A condition passes when it is neither 0 nor NULL.
+pub fn is_true(v: &Value) -> bool {
+    match v {
+        Value::Int(n) => *n != 0,
+        _ => false,
+    }
+}
+
+pub fn is_false(v: &Value) -> bool {
+    match v {
+        Value::Int(n) => *n == 0,
+        _ => false,
+    }
+}
+
+pub fn not(v: &Value) -> Value {
+    match v {
+        Value::Int(n) => truth(*n == 0),
+        _ => Value::Null,
+    }
+}
+
+pub fn and(a: &Value, b: &Value) -> Value {
+    if is_false(a) || is_false(b) {
+        Value::Int(0)
+    } else if is_null(a) || is_null(b) {
+        Value::Null
+    } else {
+        Value::Int(1)
+    }
+}
+
+pub fn or(a: &Value, b: &Value) -> Value {
+    if is_true(a) || is_true(b) {
+        Value::Int(1)
+    } else if is_null(a) || is_null(b) {
+        Value::Null
+    } else {
+        Value::Int(0)
+    }
+}
+
+// ---- hash keys
+
+/// Below 2^26, so that `h * 31 + x` fits 32 bits on every target.
+const PRIME: int = 67108859;
+
+pub fn hash(v: &Value) -> int {
+    match v {
+        Value::Null => 7,
+        Value::Int(n) => {
+            let r = *n % PRIME;
+            if r < 0 {
+                r + PRIME
+            } else {
+                r
+            }
+        }
+        Value::Text(s) => {
+            let mut h: int = 11;
+            for b in s.bytes() {
+                h = (h * 31 + b as int) % PRIME;
+            }
+            h
+        }
+    }
+}
+
+pub fn hash_row(r: &Row) -> int {
+    let mut h: int = 0;
+    for v in r.v.iter() {
+        h = (h * 31 + hash(v)) % PRIME;
+    }
+    h
+}
+
+pub fn same_row(a: &Row, b: &Row) -> bool {
+    for i in 0..a.v.len() {
+        if compare(&a.v[i], &b.v[i]) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn has_null(r: &Row) -> bool {
+    for v in r.v.iter() {
+        if is_null(v) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The distinct rows added so far, numbered from 0 in the order they came. NULLs are equal.
+pub struct KeyTable {
+    pub keys: Vec<Row>,
+    hashes: Vec<int>,
+    next: Vec<int>,
+    heads: Vec<int>,
+}
+
+impl KeyTable {
+    pub fn new() -> KeyTable {
+        KeyTable { keys: vec![], hashes: vec![], next: vec![], heads: vec![-1; 8] }
+    }
+
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    fn find_hashed(&self, key: &Row, h: int) -> int {
+        let mut e = self.heads[h as usize % self.heads.len()];
+        while e >= 0 {
+            let i = e as usize;
+            if self.hashes[i] == h && same_row(&self.keys[i], key) {
+                return e;
+            }
+            e = self.next[i];
+        }
+        -1
+    }
+
+    /// The number of the row equal to `key`, or -1.
+    pub fn find(&self, key: &Row) -> int {
+        self.find_hashed(key, hash_row(key))
+    }
+
+    /// The number of `key`, which is new exactly when `len` grew.
+    pub fn add(&mut self, key: &Row) -> int {
+        let h = hash_row(key);
+        let old = self.find_hashed(key, h);
+        if old >= 0 {
+            return old;
+        }
+        let e = self.keys.len();
+        self.keys.push(Rc::clone(key));
+        self.hashes.push(h);
+        self.next.push(-1);
+        if e >= self.heads.len() {
+            self.grow();
+        } else {
+            self.link(e);
+        }
+        e as int
+    }
+
+    /// Adds `key`; true when it was not there.
+    pub fn insert(&mut self, key: &Row) -> bool {
+        let before = self.keys.len();
+        self.add(key);
+        self.keys.len() > before
+    }
+
+    fn link(&mut self, e: usize) {
+        let b = self.hashes[e] as usize % self.heads.len();
+        self.next[e] = self.heads[b];
+        self.heads[b] = e as int;
+    }
+
+    fn grow(&mut self) {
+        self.heads = vec![-1; self.heads.len() * 4];
+        for e in 0..self.keys.len() {
+            self.link(e);
+        }
+    }
+}
+
+// ---- sorting
+
+/// Compares two sort keys; `desc[i]` turns the order of the i-th value.
+pub fn compare_keys(a: &Row, b: &Row, desc: &Vec<bool>) -> int {
+    for i in 0..desc.len() {
+        let c = compare(&a.v[i], &b.v[i]);
+        if c != 0 {
+            return if desc[i] { -c } else { c };
+        }
+    }
+    0
+}
+
+/// The positions of `keys` in sorted order (a stable merge sort).
+pub fn sort_order(keys: &Vec<Row>, desc: &Vec<bool>) -> Vec<int> {
+    let n = keys.len();
+    let mut from: Vec<int> = Vec::new();
+    for i in 0..n {
+        from.push(i as int);
+    }
+    let mut width: usize = 1;
+    while width < n {
+        let mut to: Vec<int> = Vec::new();
+        let mut lo: usize = 0;
+        while lo < n {
+            let mid = if lo + width < n { lo + width } else { n };
+            let hi = if mid + width < n { mid + width } else { n };
+            let mut i = lo;
+            let mut j = mid;
+            while i < mid || j < hi {
+                let left = if i >= mid {
+                    false
+                } else if j >= hi {
+                    true
+                } else {
+                    compare_keys(&keys[from[i] as usize], &keys[from[j] as usize], desc) <= 0
+                };
+                if left {
+                    to.push(from[i]);
+                    i += 1;
+                } else {
+                    to.push(from[j]);
+                    j += 1;
+                }
+            }
+            lo = hi;
+        }
+        from = to;
+        width = width * 2;
+    }
+    from
+}

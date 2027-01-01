@@ -3,6 +3,8 @@ name = "taulu"
 version = "0.1.0"
 edition = "2021"
 publish = false
+# the files in tests/ are modules of the program, see src/main.rs
+autotests = false
 
 [dependencies]
 ranger = { path = "../third_party/ranger" }

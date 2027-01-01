@@ -13,3 +13,4 @@ Each has a workaround in this repository.
 | `.rgr` | Python | `idiv` and `%` round down for negative numbers, the other targets towards zero | `Exec.quot` |
 | `.rgr` | Scala | `continue` in a `for` loop is not supported | not built |
 | `.rgr` | Rust | `this.f((itemAt this.cx.list i))`: the list stays borrowed during the call, and rustc refuses it when `f` changes `this` | the item in a local first |
+| `.rgr` | Rust | `for list c:T i` copies each `c` with everything in it when `T` is a plain value class. Inside another loop this made window functions 19 s instead of 0.1 s for 50,000 rows | the loop over the big objects outside |

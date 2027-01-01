@@ -1,0 +1,169 @@
+; Runs all unit tests. The classes here are what the test files share.
+Import "value_test.rgr"
+Import "lexer_test.rgr"
+Import "parser_test.rgr"
+Import "catalog_test.rgr"
+Import "binder_test.rgr"
+Import "functions_test.rgr"
+Import "eval_test.rgr"
+Import "exec_test.rgr"
+Import "window_test.rgr"
+Import "engine_test.rgr"
+
+class Check {
+  def module:string ""
+  def count:int 0
+  def failed:int 0
+
+  ; One test: its name says what must hold.
+  fn equal:void (name:string got:string expected:string) {
+    count = (count + 1)
+    if (got == expected) { return }
+    failed = (failed + 1)
+    print ("FAILED " + module + ": " + name)
+    print ("  expected: " + expected)
+    print ("  came:     " + got)
+  }
+  fn yes:void (name:string holds:boolean) {
+    if holds { this.equal(name "true" "true") } { this.equal(name "false" "true") }
+  }
+  fn no:void (name:string holds:boolean) {
+    if holds { this.equal(name "true" "false") } { this.equal(name "false" "false") }
+  }
+  fn int:void (name:string got:int expected:int) {
+    this.equal(name (to_string got) (to_string expected))
+  }
+}
+
+; A database made with the catalog itself:
+;   t (id INT PRIMARY KEY, g INT, s TEXT)  (1,1,'a') (2,1,NULL) (3,2,'c') (4,NULL,'a')
+;   u (k INT, v INT)                       (1,10) (1,11) (3,30) (NULL,40)
+class Fixture {
+  def cat:Catalog
+
+  Constructor () {
+    def c:Catalog (new Catalog)
+    cat = c
+    def t:Table (Fixture.table("CREATE TABLE t (id INT PRIMARY KEY, g INT, s TEXT)"))
+    c.addTable(t)
+    Fixture.fill(c t "1,1,a;2,1,;3,2,c;4,,a")
+    def u:Table (Fixture.table("CREATE TABLE u (k INT, v INT)"))
+    c.addTable(u)
+    Fixture.fill(c u "1,10;1,11;3,30;,40")
+  }
+
+  sfn parse:Stmt (sql:string) {
+    def p:Parser (new Parser(sql))
+    return (p.nextStmt())
+  }
+  sfn table:Table (sql:string) {
+    def st:Stmt (Fixture.parse(sql))
+    def t:Table (new Table)
+    t.name = st.name
+    t.setup(st.defs)
+    return t
+  }
+  ; A row of a table from "1,,text"; nothing stands for NULL.
+  sfn row:Row (t:Table text:string) {
+    def r:Row (new Row)
+    def cells:[string] (strsplit text ",")
+    for cells c:string i {
+      def d:ColDef (itemAt t.cols i)
+      if (c == "") {
+        push r.v (Val.nul())
+      } {
+        if (d.ty == 2) { push r.v (Val.text(c)) } { push r.v (Val.int((unwrap (str2int c)))) }
+      }
+    }
+    return r
+  }
+  sfn rows:[Row] (t:Table text:string) {
+    def out:[Row]
+    def lines:[string] (strsplit text ";")
+    for lines l:string i {
+      push out (Fixture.row(t l))
+    }
+    return out
+  }
+  sfn fill:boolean (c:Catalog t:Table text:string) {
+    return c.insert(t Fixture.rows(t text))
+  }
+
+  ; "1,a;2,NULL" for rows; the live ones only
+  sfn show:string (rows:[Row]) {
+    def lines:[string]
+    for rows r:Row i {
+      if r.live {
+        def cells:[string]
+        for r.v v:Value j {
+          push cells (Val.show(v))
+        }
+        push lines (join cells ",")
+      }
+    }
+    return (join lines ";")
+  }
+
+  fn view:void (sql:string) {
+    def st:Stmt (Fixture.parse(sql))
+    def v:View (new View)
+    v.name = st.name
+    v.cols = st.cols
+    def q:Query (unwrap st.query)
+    v.query = q
+    cat.addView(v)
+  }
+
+  ; The plan of a query without binding errors.
+  fn plan:QueryPlan (sql:string) {
+    def none@(optional):Scope
+    def noCtes@(optional):CteDef
+    def st:Stmt (Fixture.parse(sql))
+    def q:Query (unwrap st.query)
+    def c:Catalog (unwrap cat)
+    def b:Binder (new Binder(c))
+    def p:QueryPlan (b.query(q none noCtes))
+    if (b.error != "") { print ("the query does not bind: " + sql) }
+    return p
+  }
+
+  ; The rows of a query run by Exec, or its error.
+  fn query:string (sql:string) {
+    def none@(optional):Env
+    def rn:Run (new Run)
+    def rows:[Row] (Exec.query(rn this.plan(sql) none -1))
+    if (rn.error != "") { return rn.error }
+    return Fixture.show(rows)
+  }
+}
+
+class TestMain {
+  sfn main:void () {
+    def c:Check (new Check)
+    c.module = "value"
+    ValueTest.all(c)
+    c.module = "lexer"
+    LexerTest.all(c)
+    c.module = "parser"
+    ParserTest.all(c)
+    c.module = "catalog"
+    CatalogTest.all(c)
+    c.module = "binder"
+    BinderTest.all(c)
+    c.module = "functions"
+    FunctionsTest.all(c)
+    c.module = "eval"
+    EvalTest.all(c)
+    c.module = "exec"
+    ExecTest.all(c)
+    c.module = "window"
+    WindowTest.all(c)
+    c.module = "engine"
+    EngineTest.all(c)
+    if (c.failed > 0) {
+      print ((to_string c.failed) + " of " + (to_string c.count) + " tests failed")
+      exit 1
+    }
+    print ((to_string c.count) + " tests passed")
+  }
+}

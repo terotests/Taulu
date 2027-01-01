@@ -1,0 +1,137 @@
+/// Runs the statements of a script and prints their results.
+namespace taulu
+
+/// The output of `script`, run against an empty database.
+pub fn run(script: str) -> str {
+    let p = Parser.new(script)
+    let db = Catalog.new()
+    let out = std.bytes.Bytes.new()
+    loop {
+        match try next_statement(mut p) {
+            .Ok(s) => {
+                let .Some(statement) = s else { break }
+                match try execute(statement, mut db, mut out) {
+                    .Ok(_) => {}
+                    .Err(e) => print_error(e, mut out)
+                }
+                db.temps.clear()
+            }
+            .Err(e) => print_error(e, mut out)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn print_error(e: SqlError, mut out: std.bytes.Bytes) {
+    out.push_str("error: ")
+    out.push_str(e.kind.word())
+    out.push_byte('\n')
+}
+
+priv fn print_count(what: str, n: u64, mut out: std.bytes.Bytes) {
+    out.push_str(what)
+    out.push_u64(n)
+    out.push_byte('\n')
+}
+
+/// Runs one statement and prints its result; when it fails it has changed and printed nothing.
+priv fn execute(s: Statement, mut db: Catalog, mut out: std.bytes.Bytes) fails { SqlError } {
+    let b = Binder.new()
+    match s {
+        .CreateTable { name, cols } => {
+            check_columns(cols)?
+            db.create_table(name, cols)?
+        }
+        .CreateView { name, cols, q } => {
+            let _ = bind_view(mut b, db, q, cols)?
+            db.create_view(name, cols, q.clone())?
+        }
+        .DropTable(name) => db.drop_entry(name, false)?
+        .DropView(name) => db.drop_entry(name, true)?
+        .Begin => db.begin()?
+        .Commit => db.commit()?
+        .Rollback => db.rollback()?
+        .Insert { table, cols, rows, q } => {
+            let plan = bind_insert(mut b, db, table, cols, rows, q)?
+            let fresh = inserted_rows(plan, b.common, mut db)?
+            let n = fresh.len()
+            db.insert_rows(plan.table, move fresh)?
+            print_count("inserted ", n, mut out)
+            return
+        }
+        .Update { table, sets, filter } => {
+            let plan = bind_change(mut b, db, table, sets, filter)?
+            let run = Run.new(b.common)
+            run_temps(b.common.temps, mut db, mut run)
+            let ids = matching_rows(plan.step, db, mut run)?
+            let fresh: Vec<Vec<Value>> = []
+            for id in ids {
+                let old = db.tables[plan.table].rows[id]
+                let row = old.clone()
+                for c in plan.sets { row[c.col] = eval(c.e, old, db, mut run)? }
+                fresh.push(row)
+            }
+            let n = ids.len()
+            db.update_rows(plan.table, move ids, move fresh)?
+            print_count("updated ", n, mut out)
+            return
+        }
+        .Delete { table, filter } => {
+            let plan = bind_change(mut b, db, table, [], filter)?
+            let run = Run.new(b.common)
+            run_temps(b.common.temps, mut db, mut run)
+            let ids = matching_rows(plan.step, db, mut run)?
+            db.delete_rows(plan.table, ids)
+            print_count("deleted ", ids.len(), mut out)
+            return
+        }
+        .Select(q) => {
+            let plan = bind_query(mut b, db, q)?
+            let run = Run.new(b.common)
+            run_temps(b.common.temps, mut db, mut run)
+            print_rows(plan.cols, run_query(plan, db, mut run, std.u64.MAX)?, mut out)
+            return
+        }
+    }
+    out.push_str("ok\n")
+}
+
+/// The rows an INSERT adds, with the defaults of the columns it does not name.
+priv fn inserted_rows(plan: InsertPlan, common: Common, mut db: Catalog) -> Vec<Vec<Value>> fails { SqlError } {
+    let run = Run.new(common)
+    run_temps(common.temps, mut db, mut run)
+    let given: Vec<Vec<Value>> = []
+    for row in plan.rows {
+        let values: Vec<Value> = []
+        for e in row { values.push(eval(e, [], db, mut run)?) }
+        given.push(values)
+    }
+    for q in plan.q { given = run_query(q, db, mut run, std.u64.MAX)? }
+    let out: Vec<Vec<Value>> = []
+    for values in given {
+        let row: Vec<Value> = Vec.with_capacity(plan.places.len())
+        for c in 0..plan.places.len() {
+            row.push(if plan.places[c] is .Some(i) { values[i].clone() } else { db.tables[plan.table].cols[c].default.clone() })
+        }
+        out.push(row)
+    }
+    out
+}
+
+priv fn print_rows(cols: Vec<ColInfo>, rows: Vec<Vec<Value>>, mut out: std.bytes.Bytes) {
+    for i in 0..cols.len() {
+        if i > 0 { out.push_byte('|') }
+        out.push_str(cols[i].name)
+    }
+    out.push_byte('\n')
+    for r in rows {
+        for i in 0..r.len() {
+            if i > 0 { out.push_byte('|') }
+            write_value(r[i], mut out)
+        }
+        out.push_byte('\n')
+    }
+    out.push_str("(")
+    out.push_u64(rows.len())
+    out.push_str(" rows)\n")
+}

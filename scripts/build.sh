@@ -45,7 +45,7 @@ one() {
     rust) cargo_ rust "$d";;
     rangerrs-cargo) cargo_ ranger-rs "$d";;
     rangerrs-*) ranger "$ROOT/ranger-rs/src/main.rs" "${b#rangerrs-}" "$d";;
-    ranger-*) ranger "$ROOT/ranger/taulu.rgr" "${b#ranger-}" "$d";;
+    ranger-*) ranger "$ROOT/ranger/src/main.rgr" "${b#ranger-}" "$d";;
     *) echo "unknown build $b"; return 1;;
   esac > "$d/build.log" 2>&1
   if [ -f "$d/run" ]; then echo "ok   $b"; else echo "FAIL $b"; tail -15 "$d/build.log"; return 1; fi

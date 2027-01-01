@@ -1,0 +1,273 @@
+use super::*;
+
+/// Expressions written with all their parentheses.
+fn show(e: &Expr) -> String {
+    let not = |n: &bool| if *n { "NOT " } else { "" };
+    let list = |l: &[Expr]| l.iter().map(show).collect::<Vec<_>>().join(", ");
+    match e {
+        Expr::Literal(Value::Text(t)) => format!("'{}'", t),
+        Expr::Literal(v) => v.to_string(),
+        Expr::Column(None, c) => c.clone(),
+        Expr::Column(Some(t), c) => format!("{}.{}", t, c),
+        Expr::Neg(a) => format!("(-{})", show(a)),
+        Expr::Not(a) => format!("(NOT {})", show(a)),
+        Expr::And(a, b) => format!("({} AND {})", show(a), show(b)),
+        Expr::Or(a, b) => format!("({} OR {})", show(a), show(b)),
+        Expr::Binary(op, a, b) => format!("({} {:?} {})", show(a), op, show(b)),
+        Expr::IsNull(a, n) => format!("({} IS {}NULL)", show(a), not(n)),
+        Expr::InList(a, l, n) => format!("({} {}IN [{}])", show(a), not(n), list(l)),
+        Expr::InQuery(a, _, n) => format!("({} {}IN query)", show(a), not(n)),
+        Expr::Between(a, b, c, n) => {
+            format!("({} {}BETWEEN {} AND {})", show(a), not(n), show(b), show(c))
+        }
+        Expr::Like(a, b, n) => format!("({} {}LIKE {})", show(a), not(n), show(b)),
+        Expr::Case { operand, whens, other } => {
+            let whens: Vec<_> =
+                whens.iter().map(|(w, t)| format!("{}:{}", show(w), show(t))).collect();
+            let part = |e: &Option<Box<Expr>>| e.as_ref().map_or("-".to_string(), |e| show(e));
+            format!("case({}; {}; {})", part(operand), whens.join(", "), part(other))
+        }
+        Expr::Scalar(_) => "query".to_string(),
+        Expr::Exists(_) => "exists".to_string(),
+        Expr::Call(f, l) => format!("{:?}({})", f, list(l)),
+        Expr::Aggregate { func, args, star, distinct } => {
+            format!("{:?}({}{}{})", func, if *star { "*" } else { "" }, if *distinct { "distinct " } else { "" }, list(args))
+        }
+        Expr::Window { func, args, star, over } => format!(
+            "{:?}({}{}) over({}; {}; {:?})",
+            func,
+            if *star { "*" } else { "" },
+            list(args),
+            list(&over.partition),
+            over.order.iter().map(|k| format!("{} {}", show(&k.expr), k.desc)).collect::<Vec<_>>().join(", "),
+            over.frame
+        ),
+    }
+}
+
+fn parse(sql: &str) -> Result<Statement, Error> {
+    Parser::new(sql).next_statement().unwrap_or(Err(Error::Syntax))
+}
+
+fn query(sql: &str) -> Query {
+    match parse(sql) {
+        Ok(Statement::Query(q)) => q,
+        other => panic!("{}: expected a query, came {:?}", sql, other),
+    }
+}
+
+/// An expression with all its parentheses, or `error`.
+fn expr(text: &str) -> String {
+    match parse(&format!("SELECT {}", text)) {
+        Ok(Statement::Query(q)) => match &q.first.items[..] {
+            [Item::Expr(e, None)] => show(e),
+            other => panic!("{}: expected one expression, came {:?}", text, other),
+        },
+        _ => "error".to_string(),
+    }
+}
+
+/// How many of the texts are no syntax errors.
+fn accepted(list: &[&str]) -> Vec<String> {
+    list.iter().filter(|s| parse(s) != Err(Error::Syntax)).map(|s| s.to_string()).collect()
+}
+
+fn none() -> Vec<String> {
+    Vec::new()
+}
+
+// Precedence
+case!(unary_minus_binds_before_concat, expr("-a || b"), "((-a) Concat b)");
+case!(minus_may_repeat, expr("- -1"), "(-(-1))");
+case!(concat_binds_before_times, expr("a * b || c"), "(a Mul (b Concat c))");
+case!(times_binds_before_plus, expr("1 + 2 * 3 - 4 / 5 % 6"), "((1 Add (2 Mul 3)) Sub ((4 Div 5) Mod 6))");
+case!(minus_is_left_associative, expr("1 - 2 - 3"), "((1 Sub 2) Sub 3)");
+case!(division_is_left_associative, expr("8 / 4 / 2"), "((8 Div 4) Div 2)");
+case!(plus_binds_before_comparison, expr("a + 1 < b"), "((a Add 1) Lt b)");
+case!(comparison_binds_before_not, expr("NOT a = b"), "(NOT (a Eq b))");
+case!(not_binds_before_and, expr("NOT a AND b"), "((NOT a) AND b)");
+case!(and_binds_before_or, expr("a OR b AND c OR d"), "((a OR (b AND c)) OR d)");
+case!(parentheses_win, expr("(1 + 2) * 3"), "((1 Add 2) Mul 3)");
+case!(between_takes_its_own_and, expr("a BETWEEN 1 AND 2 AND b"), "((a BETWEEN 1 AND 2) AND b)");
+case!(between_bounds_are_sums, expr("a NOT BETWEEN b - 1 AND b + 1"), "(a NOT BETWEEN (b Sub 1) AND (b Add 1))");
+case!(is_null_binds_before_not, expr("NOT a + 1 IS NOT NULL"), "(NOT ((a Add 1) IS NOT NULL))");
+case!(in_takes_a_sum_on_the_left, expr("a + 1 NOT IN (1, b)"), "((a Add 1) NOT IN [1, b])");
+case!(like_takes_concats, expr("a LIKE b || '%'"), "(a LIKE (b Concat '%'))");
+case!(
+    comparisons_do_not_chain,
+    accepted(&["SELECT 1 = 1 = 1", "SELECT 1 < 2 IS NULL", "SELECT a IS NULL IS NULL", "SELECT a LIKE b LIKE c"]),
+    none()
+);
+case!(comparisons_chain_with_parentheses, expr("(1 = 1) = 1"), "((1 Eq 1) Eq 1)");
+case!(not_cannot_stand_behind_an_operator, accepted(&["SELECT 1 = NOT 1", "SELECT 1 + NOT 1"]), none());
+
+// Expressions
+case!(all_comparisons, expr("(a = b) + (a <> b) + (a != b) + (a <= b) + (a > b) + (a >= b)"),
+    "((((((a Eq b) Add (a Ne b)) Add (a Ne b)) Add (a Le b)) Add (a Gt b)) Add (a Ge b))");
+case!(literals, expr("coalesce(1, 'x''y', NULL)"), "Coalesce(1, 'x'y', NULL)");
+case!(a_column_may_have_its_table, expr("T.C"), "t.c");
+case!(case_with_conditions, expr("CASE WHEN a THEN 1 WHEN b THEN 2 END"), "case(-; a:1, b:2; -)");
+case!(case_with_operand_and_else, expr("CASE a WHEN 1 THEN 2 ELSE 3 END"), "case(a; 1:2; 3)");
+case!(case_needs_a_when_and_an_end, accepted(&["SELECT CASE ELSE 1 END", "SELECT CASE WHEN 1 THEN 2"]), none());
+case!(a_query_in_parentheses_is_a_value, expr("(SELECT 1) + ((SELECT 2))"), "(query Add query)");
+case!(exists_and_in_take_queries, expr("EXISTS (SELECT 1) AND a IN (WITH x AS (SELECT 1) SELECT 2)"), "(exists AND (a IN query))");
+case!(functions_of_values, expr("length(upper(lower(substr(a, 1, abs(2)))))"), "Length(Upper(Lower(Substr(a, 1, Abs(2)))))");
+case!(a_call_may_have_any_number_of_arguments, expr("nullif()"), "Nullif()");
+case!(unknown_functions_are_errors, accepted(&["SELECT foo(1)", "SELECT SUM(*)", "SELECT SUM(DISTINCT a)", "SELECT COUNT(DISTINCT)"]), none());
+case!(aggregates, expr("count(*) + count(a) + count(DISTINCT a) + sum(a) + avg(a) + min(a) + max(a)"),
+    "((((((Count(*) Add Count(a)) Add Count(distinct a)) Add Sum(a)) Add Avg(a)) Add Min(a)) Add Max(a))");
+case!(deep_parentheses_work, expr(&format!("{}1{}", "(".repeat(300), ")".repeat(300))), "1");
+case!(a_chain_of_1000_operators_works, expr(&format!("1{}", " + 1".repeat(1000))).len(), 1 + 1000 * 8);
+
+// Window functions
+case!(over_may_be_empty, expr("row_number() OVER ()"), "RowNumber() over(; ; None)");
+case!(over_with_all_parts, expr("sum(a) OVER (PARTITION BY b, c ORDER BY d DESC, e ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)"),
+    "Agg(Sum)(a) over(b, c; d true, e false; Some((Preceding(2), CurrentRow)))");
+case!(unbounded_frames, expr("count(*) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"),
+    "Agg(Count)(*) over(; ; Some((UnboundedPreceding, UnboundedFollowing)))");
+case!(frame_with_following, expr("max(a) OVER (ROWS BETWEEN 1 FOLLOWING AND 3 FOLLOWING)"),
+    "Agg(Max)(a) over(; ; Some((Following(1), Following(3))))");
+case!(lag_and_ntile_take_literals, expr("lag(a, 2, 0) OVER () + ntile(3) OVER ()"),
+    "(Lag(a, 2, 0) over(; ; None) Add Ntile(3) over(; ; None))");
+case!(
+    window_functions_need_over,
+    accepted(&["SELECT row_number()", "SELECT rank()", "SELECT dense_rank()", "SELECT ntile(1)", "SELECT lag(a)",
+        "SELECT lead(a)", "SELECT first_value(a)", "SELECT last_value(a)"]),
+    none()
+);
+case!(
+    other_functions_take_no_over,
+    accepted(&["SELECT length('a') OVER ()", "SELECT count(DISTINCT a) OVER ()", "SELECT coalesce(a, b) OVER ()"]),
+    none()
+);
+case!(
+    k_and_n_must_be_literals,
+    accepted(&["SELECT ntile(a) OVER ()", "SELECT ntile(1 + 1) OVER ()", "SELECT lag(a, b) OVER ()",
+        "SELECT lead(a, NULL) OVER ()", "SELECT sum(a) OVER (ROWS BETWEEN a PRECEDING AND CURRENT ROW)"]),
+    none()
+);
+case!(
+    frames_have_only_one_form,
+    accepted(&["SELECT sum(a) OVER (ROWS 1 PRECEDING)", "SELECT sum(a) OVER (ROWS BETWEEN 1 AND 2)",
+        "SELECT sum(a) OVER (ROWS BETWEEN CURRENT ROW AND UNBOUNDED)"]),
+    none()
+);
+
+// Queries
+#[test]
+fn items_with_stars_and_aliases() {
+    let Item::Expr(a, _) = &query("SELECT a").first.items[0] else { panic!("expected an expression") };
+    let x = Some("x".to_string());
+    let want = vec![Item::Star, Item::TableStar("t".into()), Item::Expr(a.clone(), x.clone()), Item::Expr(a.clone(), x)];
+    assert_eq!(query("SELECT *, t.*, a AS x, a x FROM t").first.items, want);
+}
+
+#[test]
+fn every_kind_of_join() {
+    let q = query("SELECT * FROM a, b CROSS JOIN c JOIN d ON 1 INNER JOIN e ON 1 LEFT JOIN f ON 1 LEFT OUTER JOIN g ON 1");
+    let got: Vec<_> = q.first.from.iter().map(|j| (j.left, j.on.is_some())).collect();
+    assert_eq!(got, [(false, false), (false, false), (false, false), (false, true), (false, true), (true, true), (true, true)]);
+}
+
+#[test]
+fn sources_with_aliases() {
+    let q = query("SELECT * FROM a AS x, b y, (SELECT 1) z, (SELECT 1) AS w");
+    let names = q.first.from.iter().map(|j| match &j.source {
+        Source::Named { name, alias } => format!("{} {:?}", name, alias),
+        Source::Query { alias, .. } => alias.clone(),
+    });
+    assert_eq!(names.collect::<Vec<_>>(), ["a Some(\"x\")", "b Some(\"y\")", "z", "w"]);
+}
+
+#[test]
+fn all_clauses_of_a_select() {
+    let q = query("SELECT DISTINCT a FROM t WHERE b GROUP BY a, t.c HAVING d ORDER BY 1 DESC, a ASC, b LIMIT 5 OFFSET 2");
+    let s = &q.first;
+    assert_eq!((s.distinct, s.filter.is_some(), s.group.len(), s.having.is_some()), (true, true, 2, true));
+    assert_eq!(q.order.iter().map(|k| k.desc).collect::<Vec<_>>(), [true, false, false]);
+    assert_eq!((q.limit, q.offset), (Some(5), 2));
+}
+
+#[test]
+fn set_operations_in_their_order() {
+    let q = query("SELECT 1 UNION SELECT 2 UNION ALL SELECT 3 EXCEPT SELECT 4 INTERSECT SELECT 5 ORDER BY 1");
+    let ops: Vec<_> = q.rest.iter().map(|(op, _)| *op).collect();
+    assert_eq!(ops, [SetOp::Union, SetOp::UnionAll, SetOp::Except, SetOp::Intersect]);
+}
+
+#[test]
+fn with_lists() {
+    let q = query("WITH RECURSIVE a (x, y) AS (SELECT 1, 2), b AS (SELECT 3) SELECT 4");
+    let with: Vec<_> = q.with.iter().map(|w| (w.name.as_str(), w.columns.as_ref().map(Vec::len))).collect();
+    assert_eq!((q.recursive, with), (true, vec![("a", Some(2)), ("b", None)]));
+}
+
+case!(
+    malformed_queries_are_errors,
+    accepted(&["SELECT", "SELECT FROM t", "SELECT a FROM", "SELECT a,", "SELECT a b c", "SELECT a FROM (SELECT 1)",
+        "SELECT a FROM t JOIN u", "SELECT a FROM t LEFT u ON 1", "SELECT a FROM t CROSS JOIN u ON 1",
+        "SELECT a WHERE", "SELECT a LIMIT b", "SELECT a OFFSET 1", "SELECT a ORDER a", "SELECT a UNION",
+        "(SELECT 1)", "SELECT 1 ORDER BY 1 UNION SELECT 2", "SELECT (1", "SELECT 1)", "SELECT +1", "SELECT 1 2",
+        "WITH a AS SELECT 1 SELECT 2", "SELECT 1 UNION WITH a AS (SELECT 1) SELECT 2", "SELECT ?"]),
+    none()
+);
+case!(group_by_takes_columns_only, accepted(&["SELECT 1 FROM t GROUP BY 1", "SELECT 1 FROM t GROUP BY a + 1"]), none());
+case!(keywords_and_functions_are_no_names, accepted(&["SELECT 1 AS order", "SELECT 1 FROM count", "SELECT a AS max", "SELECT row"]), none());
+
+// Statements
+#[test]
+fn create_table_with_all_constraints() {
+    let sql = "CREATE TABLE T (Id INT PRIMARY KEY, a TEXT UNIQUE NOT NULL DEFAULT 'x', b INT DEFAULT -5 UNIQUE)";
+    let def = |name: &str, ty, primary, not_null, default| ColumnDef {
+        name: name.to_string(), ty, primary, not_null, unique: true, default,
+    };
+    let columns = vec![
+        def("id", Type::Int, true, true, None),
+        def("a", Type::Text, false, true, Some((Value::text("x"), false))),
+        def("b", Type::Int, false, false, Some((Value::Int(5), true))),
+    ];
+    assert_eq!(parse(sql), Ok(Statement::CreateTable { name: "t".into(), columns }));
+}
+
+#[test]
+fn insert_with_values() {
+    let Ok(Statement::Insert { table, columns, source: InsertSource::Values(rows) }) =
+        parse("INSERT INTO t (a, b) VALUES (1, 2), (3, 4), (5, 6)") else { panic!("expected an INSERT with values") };
+    assert_eq!((table.as_str(), columns, rows.len()), ("t", Some(vec!["a".into(), "b".into()]), 3));
+}
+
+#[test]
+fn update_with_several_columns() {
+    let Ok(Statement::Update { set, filter, .. }) = parse("UPDATE t SET a = 1, b = a = 2 WHERE c") else { panic!("expected an UPDATE") };
+    let set: Vec<_> = set.iter().map(|(c, e)| format!("{}: {}", c, show(e))).collect();
+    assert_eq!((set.join(", "), filter.is_some()), ("a: 1, b: (a Eq 2)".into(), true));
+}
+
+fn is_query_insert(sql: &str) -> bool {
+    matches!(parse(sql), Ok(Statement::Insert { source: InsertSource::Query(_), .. }))
+}
+
+case!(insert_with_a_query, is_query_insert("INSERT INTO t SELECT 1"), true);
+case!(insert_with_columns_and_with, is_query_insert("INSERT INTO t (a) WITH x AS (SELECT 1) SELECT 2"), true);
+case!(delete_without_where, parse("DELETE FROM t"), Ok(Statement::Delete { table: "t".into(), filter: None }));
+case!(delete_with_where, matches!(parse("DELETE FROM t WHERE a"), Ok(Statement::Delete { filter: Some(_), .. })), true);
+case!(drop_table_and_view, (parse("DROP TABLE t"), parse("DROP VIEW v")), (Ok(Statement::DropTable("t".into())), Ok(Statement::DropView("v".into()))));
+case!(transaction_statements, ["BEGIN", "COMMIT", "ROLLBACK"].map(parse), [Ok(Statement::Begin), Ok(Statement::Commit), Ok(Statement::Rollback)]);
+case!(create_view_with_columns, matches!(parse("CREATE VIEW v (a, b) AS SELECT 1, 2"), Ok(Statement::CreateView { columns: Some(c), .. }) if c.len() == 2), true);
+case!(create_view_without_columns, matches!(parse("CREATE VIEW v AS WITH x AS (SELECT 1) SELECT 2"), Ok(Statement::CreateView { columns: None, .. })), true);
+case!(
+    malformed_statements_are_errors,
+    accepted(&["CREATE t (a INT)", "CREATE TABLE t ()", "CREATE TABLE t (a)", "CREATE TABLE t (a FLOAT)",
+        "CREATE TABLE t (a INT DEFAULT 1 + 1)", "CREATE TABLE t (a INT PRIMARY)", "INSERT t VALUES (1)",
+        "INSERT INTO t VALUES ()", "INSERT INTO t VALUES 1", "INSERT INTO t () VALUES (1)", "UPDATE t a = 1",
+        "UPDATE t SET t.a = 1", "DELETE t", "DROP t", "BEGIN 1", "foo", "CREATE VIEW v SELECT 1", "1"]),
+    none()
+);
+
+fn script(sql: &str) -> Vec<bool> {
+    let mut parser = Parser::new(sql);
+    std::iter::from_fn(|| parser.next_statement()).map(|s| s.is_ok()).collect()
+}
+
+case!(empty_statements_are_ignored, script(";; BEGIN ;; -- x\n; COMMIT;;"), vec![true, true]);
+case!(after_an_error_the_next_statement_is_read, script("SELECT FROM 1 2 ; BEGIN; x ';' y; BEGIN;"), vec![false, true, false, true]);

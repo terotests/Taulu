@@ -1,0 +1,35 @@
+use super::*;
+
+fn name(s: &str) -> Token {
+    Token::Name(s.to_string())
+}
+
+fn text(s: &str) -> Token {
+    Token::Text(Rc::from(s))
+}
+
+use Token::{Bad, Int, Key, Sym};
+
+case!(keywords_are_case_insensitive, tokenize("select Select SELECT"), vec![Key("SELECT"); 3]);
+case!(names_become_lower_case, tokenize("Ab_1 _x"), vec![name("ab_1"), name("_x")]);
+case!(a_keyword_inside_a_name_is_no_keyword, tokenize("selected"), vec![name("selected")]);
+case!(every_keyword_is_found, KEYWORDS.iter().all(|k| tokenize(k) == [Key(k)]), true);
+case!(names_of_functions_are_names, tokenize("COUNT"), vec![name("count")]);
+case!(integers, tokenize("0 42"), vec![Int(0), Int(42)]);
+case!(two_quotes_in_a_text_are_one, tokenize("'O''Neil' ''''"), vec![text("O'Neil"), text("'")]);
+case!(a_text_may_be_empty, tokenize("''"), vec![text("")]);
+case!(a_text_keeps_semicolon_dashes_and_case, tokenize("'A;--b'"), vec![text("A;--b")]);
+case!(a_comment_runs_to_the_end_of_the_line, tokenize("1 -- x ; 'y\n2"), vec![Int(1), Int(2)]);
+case!(a_comment_may_end_the_script, tokenize("1--"), vec![Int(1)]);
+case!(one_minus_is_no_comment, tokenize("1-2"), vec![Int(1), Sym("-"), Int(2)]);
+case!(both_signs_for_not_equal_are_one, tokenize("<> !="), vec![Sym("<>"), Sym("<>")]);
+case!(the_longest_symbol_wins, tokenize("<=>=||"), vec![Sym("<="), Sym(">="), Sym("||")]);
+case!(
+    single_symbols,
+    tokenize("(),;.*/%+=<>"),
+    ["(", ")", ",", ";", ".", "*", "/", "%", "+", "=", "<>"].map(Sym).to_vec()
+);
+case!(unknown_characters_are_bad, tokenize("? | !"), vec![Bad, Bad, Bad]);
+case!(a_text_without_end_is_bad, tokenize("'a; b"), vec![Bad]);
+case!(a_name_cannot_begin_with_a_digit, tokenize("12ab"), vec![Bad]);
+case!(newlines_and_tabs_separate_tokens, tokenize("a\n\tb\r\n"), vec![name("a"), name("b")]);

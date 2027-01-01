@@ -1,0 +1,158 @@
+; The script to tokens.
+
+Enum TK ( End Name Keyword Func Number Text Sym Bad )
+
+class Token {
+  def kind:TK TK.End
+  def text:string ""
+  def num:int 0
+}
+
+class Lexer {
+  def src:string ""
+  def pos:int 0
+  def words:[string:int]
+  def toks:[Token]
+
+  Constructor () {
+    def kw:string "select distinct from where group by having union all except intersect order asc desc limit offset as cross join inner left outer on create table drop insert into values update set delete begin commit rollback int text null primary key not unique default and or is in between like case when then else end exists with recursive view over partition rows unbounded preceding current row following"
+    def fns:string "length upper lower substr abs coalesce nullif count sum avg min max row_number rank dense_rank ntile lag lead first_value last_value"
+    def a:[string] (strsplit kw " ")
+    for a w:string i {
+      set words w 1
+    }
+    def b:[string] (strsplit fns " ")
+    for b w2:string i2 {
+      set words w2 2
+    }
+  }
+
+  fn add:void (kind:TK text:string num:int) {
+    def t:Token (new Token)
+    t.kind = kind
+    t.text = text
+    t.num = num
+    push toks t
+  }
+
+  sfn isLetter:boolean (c:int) {
+    if ((c >= 97) && (c <= 122)) { return true }
+    if ((c >= 65) && (c <= 90)) { return true }
+    return (c == 95)
+  }
+  sfn isDigit:boolean (c:int) {
+    return ((c >= 48) && (c <= 57))
+  }
+
+  fn code:int (i:int) {
+    if (i >= (strlen src)) { return 0 }
+    def c:int (charAt src i)
+    return c
+  }
+
+  ; All tokens of the script; the last one is End.
+  fn scan:[Token] (script:string) {
+    src = script
+    def n:int (strlen src)
+    while (pos < n) {
+      def c:int (this.code(pos))
+      if ((c == 32) || ((c >= 9) && (c <= 13))) {
+        pos = (pos + 1)
+      } {
+        if ((c == 45) && (this.code((pos + 1)) == 45)) {
+          while ((pos < n) && (this.code(pos) != 10)) {
+            pos = (pos + 1)
+          }
+        } {
+          this.token(c)
+        }
+      }
+    }
+    this.add(TK.End "" 0)
+    return toks
+  }
+
+  fn token:void (c:int) {
+    if (Lexer.isLetter(c)) {
+      this.word()
+      return
+    }
+    if (Lexer.isDigit(c)) {
+      def num:int 0
+      while (Lexer.isDigit(this.code(pos))) {
+        num = ((num * 10) + (this.code(pos) - 48))
+        pos = (pos + 1)
+      }
+      this.add(TK.Number "" num)
+      return
+    }
+    if (c == 39) {
+      this.quoted()
+      return
+    }
+    this.symbol(c)
+  }
+
+  fn word:void () {
+    def start:int pos
+    while (Lexer.isLetter(this.code(pos)) || Lexer.isDigit(this.code(pos))) {
+      pos = (pos + 1)
+    }
+    def w:string (to_lowercase (substring src start pos))
+    if (has words w) {
+      def k:int (unwrap (get words w))
+      if (k == 1) {
+        this.add(TK.Keyword w 0)
+      } {
+        this.add(TK.Func w 0)
+      }
+    } {
+      this.add(TK.Name w 0)
+    }
+  }
+
+  fn quoted:void () {
+    def n:int (strlen src)
+    def out:string ""
+    pos = (pos + 1)
+    def start:int pos
+    while (pos < n) {
+      if (this.code(pos) == 39) {
+        out = (out + (substring src start pos))
+        if (this.code((pos + 1)) != 39) {
+          pos = (pos + 1)
+          this.add(TK.Text out 0)
+          return
+        }
+        out = (out + "'")
+        pos = (pos + 2)
+        start = pos
+      } {
+        pos = (pos + 1)
+      }
+    }
+    this.add(TK.Bad "" 0)
+  }
+
+  fn symbol:void (c:int) {
+    def d:int (this.code((pos + 1)))
+    def two:string ""
+    if ((c == 60) && (d == 61)) { two = "<=" }
+    if ((c == 60) && (d == 62)) { two = "<>" }
+    if ((c == 62) && (d == 61)) { two = ">=" }
+    if ((c == 33) && (d == 61)) { two = "<>" }
+    if ((c == 124) && (d == 124)) { two = "||" }
+    if (two != "") {
+      pos = (pos + 2)
+      this.add(TK.Sym two 0)
+      return
+    }
+    def one:string (substring src pos (pos + 1))
+    pos = (pos + 1)
+    if ((indexOf "(),.;*/%+-=<>" one) >= 0) {
+      this.add(TK.Sym one 0)
+    } {
+      this.add(TK.Bad one 0)
+    }
+  }
+}

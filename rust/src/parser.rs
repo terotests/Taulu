@@ -1,653 +1,633 @@
+//! Tokens to `ast`; finds the `syntax` errors.
+
 use crate::ast::*;
-use crate::lexer::Tok;
-use crate::value::{Error, Res, Ty, Value};
+use crate::lexer::{tokenize, Token};
+use crate::value::{Error, Value};
+use std::rc::Rc;
 
-pub struct Parser<'a> {
-    toks: &'a [Tok],
-    pos: usize,
+type Parsed<T> = Result<T, Error>;
+
+pub struct Parser {
+    tokens: Vec<Token>,
+    at: usize,
+    /// The index of the `;` that ends the current statement, or of the end.
+    end: usize,
 }
 
-/// Parses one statement from its tokens, without the `;`.
-pub fn parse(toks: &[Tok]) -> Res<Stmt> {
-    let mut p = Parser { toks, pos: 0 };
-    let stmt = p.stmt()?;
-    if p.pos == toks.len() {
-        Ok(stmt)
-    } else {
-        Err(Error::Syntax)
+impl Parser {
+    pub fn new(script: &str) -> Parser {
+        Parser { tokens: tokenize(script), at: 0, end: 0 }
     }
-}
 
-impl Parser<'_> {
-    fn peek(&self) -> Option<&Tok> {
-        self.toks.get(self.pos)
+    /// The next statement that is not empty; None at the end of the script.
+    /// After an error the parser stands behind the next `;`.
+    pub fn next_statement(&mut self) -> Option<Parsed<Statement>> {
+        loop {
+            let rest = self.tokens.get(self.at..)?;
+            if rest.is_empty() {
+                return None;
+            }
+            let length = rest.iter().position(|t| *t == Token::Sym(";")).unwrap_or(rest.len());
+            self.end = self.at + length;
+            if length > 0 {
+                break;
+            }
+            self.at += 1;
+        }
+        let result = self.statement().and_then(|s| {
+            if self.at == self.end { Ok(s) } else { Err(Error::Syntax) }
+        });
+        self.at = self.end + 1;
+        Some(result)
     }
-    fn is_kw_at(&self, n: usize, kw: &str) -> bool {
-        matches!(self.toks.get(self.pos + n), Some(Tok::Kw(k)) if *k == kw)
+
+    // Tokens
+
+    fn peek_at(&self, ahead: usize) -> Option<&Token> {
+        self.tokens[..self.end].get(self.at + ahead)
     }
-    fn is_sym_at(&self, n: usize, sym: &str) -> bool {
-        matches!(self.toks.get(self.pos + n), Some(Tok::Sym(s)) if *s == sym)
+
+    fn peek(&self) -> Option<&Token> {
+        self.peek_at(0)
     }
-    fn kw(&mut self, kw: &str) -> bool {
-        let hit = self.is_kw_at(0, kw);
-        self.pos += hit as usize;
-        hit
+
+    fn is_key(&self, key: &str) -> bool {
+        matches!(self.peek(), Some(Token::Key(k)) if *k == key)
     }
+
+    fn is_sym_at(&self, ahead: usize, sym: &str) -> bool {
+        matches!(self.peek_at(ahead), Some(Token::Sym(s)) if *s == sym)
+    }
+
+    fn key(&mut self, key: &str) -> bool {
+        let found = self.is_key(key);
+        self.at += found as usize;
+        found
+    }
+
     fn sym(&mut self, sym: &str) -> bool {
-        let hit = self.is_sym_at(0, sym);
-        self.pos += hit as usize;
-        hit
+        let found = self.is_sym_at(0, sym);
+        self.at += found as usize;
+        found
     }
-    fn need_kw(&mut self, kw: &str) -> Res<()> {
-        self.kw(kw).then_some(()).ok_or(Error::Syntax)
+
+    fn need_key(&mut self, key: &str) -> Parsed<()> {
+        if self.key(key) { Ok(()) } else { Err(Error::Syntax) }
     }
-    fn need_sym(&mut self, sym: &str) -> Res<()> {
-        self.sym(sym).then_some(()).ok_or(Error::Syntax)
+
+    fn need_sym(&mut self, sym: &str) -> Parsed<()> {
+        if self.sym(sym) { Ok(()) } else { Err(Error::Syntax) }
     }
-    fn opt_name(&mut self) -> Option<String> {
-        if let Some(Tok::Name(n)) = self.peek() {
-            let n = n.clone();
-            self.pos += 1;
-            return Some(n);
+
+    /// A name; the name of a function is none.
+    fn name(&mut self) -> Parsed<String> {
+        match self.peek() {
+            Some(Token::Name(n)) if function(n).is_none() => {
+                let name = n.clone();
+                self.at += 1;
+                Ok(name)
+            }
+            _ => Err(Error::Syntax),
         }
-        None
     }
-    fn name(&mut self) -> Res<String> {
-        self.opt_name().ok_or(Error::Syntax)
-    }
-    fn int(&mut self) -> Res<i64> {
-        if let Some(Tok::Int(i)) = self.peek() {
-            let i = *i;
-            self.pos += 1;
-            return Ok(i);
+
+    fn integer(&mut self) -> Parsed<i64> {
+        match self.peek() {
+            Some(Token::Int(i)) => {
+                let i = *i;
+                self.at += 1;
+                Ok(i)
+            }
+            _ => Err(Error::Syntax),
         }
-        Err(Error::Syntax)
     }
-    fn list<T>(&mut self, mut f: impl FnMut(&mut Self) -> Res<T>) -> Res<Vec<T>> {
-        let mut out = vec![f(self)?];
+
+    /// One or more, separated by commas.
+    fn list<T>(&mut self, mut one: impl FnMut(&mut Parser) -> Parsed<T>) -> Parsed<Vec<T>> {
+        let mut out = vec![one(self)?];
         while self.sym(",") {
-            out.push(f(self)?);
+            out.push(one(self)?);
         }
         Ok(out)
     }
 
-    fn stmt(&mut self) -> Res<Stmt> {
-        if self.at_query() {
-            return Ok(Stmt::Query(self.query()?));
-        }
-        if self.kw("create") {
-            if self.kw("view") {
-                let name = self.name()?;
-                let columns = self.opt_names()?;
-                self.need_kw("as")?;
-                return Ok(Stmt::CreateView(Named { name, columns, query: self.query()? }));
-            }
-            self.need_kw("table")?;
-            let name = self.name()?;
-            self.need_sym("(")?;
-            let mut keys = 0;
-            let cols = self.list(|p| p.column_def(&mut keys))?;
-            self.need_sym(")")?;
-            if keys > 1 {
-                return Err(Error::Syntax);
-            }
-            return Ok(Stmt::Create(name, cols));
-        }
-        if self.kw("drop") {
-            if self.kw("view") {
-                return Ok(Stmt::DropView(self.name()?));
-            }
-            self.need_kw("table")?;
-            return Ok(Stmt::Drop(self.name()?));
-        }
-        if self.kw("insert") {
-            self.need_kw("into")?;
-            let name = self.name()?;
-            let cols = self.opt_names()?;
-            let source = if self.kw("values") {
-                InsertSource::Values(self.list(|p| {
-                    p.need_sym("(")?;
-                    let row = p.list(Self::expr)?;
-                    p.need_sym(")")?;
-                    Ok(row)
-                })?)
-            } else {
-                InsertSource::Query(self.query()?)
-            };
-            return Ok(Stmt::Insert(name, cols, source));
-        }
-        if self.kw("update") {
-            let name = self.name()?;
-            self.need_kw("set")?;
-            let sets = self.list(|p| {
-                let col = p.name()?;
-                p.need_sym("=")?;
-                Ok((col, p.expr()?))
-            })?;
-            return Ok(Stmt::Update(name, sets, self.opt_where()?));
-        }
-        if self.kw("delete") {
-            self.need_kw("from")?;
-            let name = self.name()?;
-            return Ok(Stmt::Delete(name, self.opt_where()?));
-        }
-        if self.kw("begin") {
-            return Ok(Stmt::Begin);
-        }
-        if self.kw("commit") {
-            return Ok(Stmt::Commit);
-        }
-        if self.kw("rollback") {
-            return Ok(Stmt::Rollback);
-        }
-        Err(Error::Syntax)
-    }
-
-    /// An optional column list: `(c, ...)`.
-    fn opt_names(&mut self) -> Res<Option<Vec<String>>> {
+    /// `(name, ...)` if there is one.
+    fn name_list(&mut self) -> Parsed<Option<Vec<String>>> {
         if !self.sym("(") {
             return Ok(None);
         }
-        let names = self.list(Self::name)?;
+        let names = self.list(Parser::name)?;
         self.need_sym(")")?;
         Ok(Some(names))
     }
 
-    fn opt_where(&mut self) -> Res<Option<Expr>> {
-        if self.kw("where") {
-            Ok(Some(self.expr()?))
-        } else {
-            Ok(None)
+    // Statements
+
+    fn statement(&mut self) -> Parsed<Statement> {
+        let key = match self.peek() {
+            Some(Token::Key(k)) => *k,
+            _ => return Err(Error::Syntax),
+        };
+        if key == "SELECT" || key == "WITH" {
+            return Ok(Statement::Query(self.query()?));
+        }
+        self.at += 1;
+        match key {
+            "CREATE" if self.key("VIEW") => {
+                let name = self.name()?;
+                let columns = self.name_list()?;
+                self.need_key("AS")?;
+                Ok(Statement::CreateView { name, columns, query: Rc::new(self.query()?) })
+            }
+            "CREATE" => {
+                self.need_key("TABLE")?;
+                let name = self.name()?;
+                self.need_sym("(")?;
+                let columns = self.list(Parser::column_def)?;
+                self.need_sym(")")?;
+                if columns.iter().filter(|c| c.primary).count() > 1 {
+                    return Err(Error::Syntax);
+                }
+                Ok(Statement::CreateTable { name, columns })
+            }
+            "DROP" if self.key("VIEW") => Ok(Statement::DropView(self.name()?)),
+            "DROP" => {
+                self.need_key("TABLE")?;
+                Ok(Statement::DropTable(self.name()?))
+            }
+            "INSERT" => self.insert(),
+            "UPDATE" => {
+                let table = self.name()?;
+                self.need_key("SET")?;
+                let set = self.list(|p| {
+                    let column = p.name()?;
+                    p.need_sym("=")?;
+                    Ok((column, p.expr()?))
+                })?;
+                Ok(Statement::Update { table, set, filter: self.condition("WHERE")? })
+            }
+            "DELETE" => {
+                self.need_key("FROM")?;
+                let table = self.name()?;
+                Ok(Statement::Delete { table, filter: self.condition("WHERE")? })
+            }
+            "BEGIN" => Ok(Statement::Begin),
+            "COMMIT" => Ok(Statement::Commit),
+            "ROLLBACK" => Ok(Statement::Rollback),
+            _ => Err(Error::Syntax),
         }
     }
 
-    fn column_def(&mut self, keys: &mut usize) -> Res<ColumnDef> {
+    fn column_def(&mut self) -> Parsed<ColumnDef> {
         let name = self.name()?;
-        let ty = if self.kw("int") {
-            Ty::Int
+        let ty = if self.key("INT") {
+            Type::Int
         } else {
-            self.need_kw("text")?;
-            Ty::Text
+            self.need_key("TEXT")?;
+            Type::Text
         };
-        let mut def = ColumnDef { name, ty, not_null: false, unique: false, default: Value::Null };
+        let mut def =
+            ColumnDef { name, ty, primary: false, not_null: false, unique: false, default: None };
         loop {
-            if self.kw("primary") {
-                self.need_kw("key")?;
+            if self.key("PRIMARY") {
+                self.need_key("KEY")?;
+                def.primary = true;
                 def.not_null = true;
                 def.unique = true;
-                *keys += 1;
-            } else if self.kw("not") {
-                self.need_kw("null")?;
+            } else if self.key("NOT") {
+                self.need_key("NULL")?;
                 def.not_null = true;
-            } else if self.kw("unique") {
+            } else if self.key("UNIQUE") {
                 def.unique = true;
-            } else if self.kw("default") {
+            } else if self.key("DEFAULT") {
                 let minus = self.sym("-");
-                let lit = self.literal().ok_or(Error::Syntax)?;
-                def.default = match lit {
-                    Value::Int(i) if minus => Value::Int(-i),
-                    Value::Text(_) if minus => return Err(Error::Type),
-                    v => v,
-                };
+                def.default = Some((self.literal().ok_or(Error::Syntax)?, minus));
             } else {
                 return Ok(def);
             }
         }
     }
 
-    fn literal(&mut self) -> Option<Value> {
-        let v = match self.peek()? {
-            Tok::Int(i) => Value::Int(*i),
-            Tok::Str(s) => Value::text(s),
-            Tok::Kw("null") => Value::Null,
-            _ => return None,
+    fn insert(&mut self) -> Parsed<Statement> {
+        self.need_key("INTO")?;
+        let table = self.name()?;
+        let columns = self.name_list()?;
+        let source = if self.key("VALUES") {
+            InsertSource::Values(self.list(|p| {
+                p.need_sym("(")?;
+                let row = p.list(Parser::expr)?;
+                p.need_sym(")")?;
+                Ok(row)
+            })?)
+        } else {
+            InsertSource::Query(Box::new(self.query()?))
         };
-        self.pos += 1;
-        Some(v)
+        Ok(Statement::Insert { table, columns, source })
     }
 
-    /// Whether a query starts here.
-    fn at_query(&self) -> bool {
-        self.is_kw_at(0, "select") || self.is_kw_at(0, "with")
+    fn condition(&mut self, key: &str) -> Parsed<Option<Expr>> {
+        if self.key(key) { Ok(Some(self.expr()?)) } else { Ok(None) }
     }
 
-    fn with_entry(&mut self) -> Res<Named> {
-        let name = self.name()?;
-        let columns = self.opt_names()?;
-        self.need_kw("as")?;
-        self.need_sym("(")?;
-        let query = self.query()?;
-        self.need_sym(")")?;
-        Ok(Named { name, columns, query })
-    }
+    // Queries
 
-    fn query(&mut self) -> Res<Query> {
-        let mut with = Vec::new();
+    fn query(&mut self) -> Parsed<Query> {
         let mut recursive = false;
-        if self.kw("with") {
-            recursive = self.kw("recursive");
-            with = self.list(Self::with_entry)?;
+        let mut with = Vec::new();
+        if self.key("WITH") {
+            recursive = self.key("RECURSIVE");
+            with = self.list(|p| {
+                let name = p.name()?;
+                let columns = p.name_list()?;
+                p.need_key("AS")?;
+                p.need_sym("(")?;
+                let query = p.query()?;
+                p.need_sym(")")?;
+                Ok(With { name, columns, query })
+            })?;
         }
         let first = self.select()?;
         let mut rest = Vec::new();
         loop {
-            let op = if self.kw("union") {
-                if self.kw("all") {
-                    SetOp::UnionAll
-                } else {
-                    SetOp::Union
-                }
-            } else if self.kw("except") {
+            let op = if self.key("UNION") {
+                if self.key("ALL") { SetOp::UnionAll } else { SetOp::Union }
+            } else if self.key("EXCEPT") {
                 SetOp::Except
-            } else if self.kw("intersect") {
+            } else if self.key("INTERSECT") {
                 SetOp::Intersect
             } else {
                 break;
             };
             rest.push((op, self.select()?));
         }
-        let mut order = Vec::new();
-        if self.kw("order") {
-            self.need_kw("by")?;
-            order = self.list(Self::order_key)?;
-        }
-        let mut limit = None;
-        let mut offset = 0;
-        if self.kw("limit") {
-            limit = Some(self.int()? as usize);
-            if self.kw("offset") {
-                offset = self.int()? as usize;
+        let order = self.order_by()?;
+        let (mut limit, mut offset) = (None, 0);
+        if self.key("LIMIT") {
+            limit = Some(self.integer()?);
+            if self.key("OFFSET") {
+                offset = self.integer()?;
             }
         }
-        Ok(Query { with, recursive, first, rest, order, limit, offset })
+        Ok(Query { recursive, with, first, rest, order, limit, offset })
     }
 
-    fn order_key(&mut self) -> Res<(Key, bool)> {
-        let start = self.pos;
-        let e = self.expr()?;
-        let single = self.pos == start + 1;
-        let key = match e {
-            Expr::Lit(Value::Int(i)) if single => Key::Pos(i),
-            Expr::Col(None, n) if single => Key::Name(n),
-            e => Key::Expr(e),
-        };
-        Ok((key, self.descending()))
-    }
-
-    /// An optional ASC or DESC.
-    fn descending(&mut self) -> bool {
-        !self.kw("asc") && self.kw("desc")
-    }
-
-    fn select(&mut self) -> Res<Select> {
-        self.need_kw("select")?;
-        let distinct = self.kw("distinct");
-        let items = self.list(Self::item)?;
-        let mut from = Vec::new();
-        if self.kw("from") {
-            from.push(self.source()?);
-            loop {
-                let (left, on) = if self.sym(",") {
-                    (false, false)
-                } else if self.kw("cross") {
-                    self.need_kw("join")?;
-                    (false, false)
-                } else if self.kw("inner") {
-                    self.need_kw("join")?;
-                    (false, true)
-                } else if self.kw("join") {
-                    (false, true)
-                } else if self.kw("left") {
-                    self.kw("outer");
-                    self.need_kw("join")?;
-                    (true, true)
-                } else {
-                    break;
-                };
-                let mut src = self.source()?;
-                src.left = left;
-                if on {
-                    self.need_kw("on")?;
-                    src.on = Some(self.expr()?);
-                }
-                from.push(src);
-            }
-        } else if items.iter().any(|i| matches!(i, Item::Star)) {
-            return Err(Error::Syntax);
+    fn order_by(&mut self) -> Parsed<Vec<OrderKey>> {
+        if !self.key("ORDER") {
+            return Ok(Vec::new());
         }
-        let filter = self.opt_where()?;
+        self.need_key("BY")?;
+        self.list(|p| {
+            let expr = p.expr()?;
+            let desc = p.key("DESC");
+            if !desc {
+                p.key("ASC");
+            }
+            Ok(OrderKey { expr, desc })
+        })
+    }
+
+    fn select(&mut self) -> Parsed<Select> {
+        self.need_key("SELECT")?;
+        let distinct = self.key("DISTINCT");
+        let items = self.list(Parser::item)?;
+        let from = if self.key("FROM") { self.from()? } else { Vec::new() };
+        let filter = self.condition("WHERE")?;
         let mut group = Vec::new();
-        if self.kw("group") {
-            self.need_kw("by")?;
-            group = self.list(Self::expr)?;
-            // Only columns are in the grammar; aggregates and window functions
-            // have their own error.
-            let known = |e: &Expr| matches!(e, Expr::Col(..)) || e.has_agg() || e.has_window();
-            if !group.iter().all(known) {
+        if self.key("GROUP") {
+            self.need_key("BY")?;
+            group = self.list(Parser::expr)?;
+            // An aggregate here is an error of its own kind, which the binder gives.
+            if group.iter().any(|e| !matches!(e, Expr::Column(..)) && !e.has_aggregate(true)) {
                 return Err(Error::Syntax);
             }
         }
-        let having = if self.kw("having") { Some(self.expr()?) } else { None };
+        let having = self.condition("HAVING")?;
         Ok(Select { distinct, items, from, filter, group, having })
     }
 
-    fn item(&mut self) -> Res<Item> {
+    fn item(&mut self) -> Parsed<Item> {
         if self.sym("*") {
             return Ok(Item::Star);
         }
         if self.is_sym_at(1, ".") && self.is_sym_at(2, "*") {
             let name = self.name()?;
-            self.pos += 2;
+            self.at += 2;
             return Ok(Item::TableStar(name));
         }
-        let e = self.expr()?;
-        let alias = self.alias()?;
-        Ok(Item::Expr(e, alias))
+        let expr = self.expr()?;
+        Ok(Item::Expr(expr, self.alias()?))
     }
 
-    fn alias(&mut self) -> Res<Option<String>> {
-        if self.kw("as") {
-            self.name().map(Some)
-        } else {
-            Ok(self.opt_name())
+    /// `[[AS] alias]`
+    fn alias(&mut self) -> Parsed<Option<String>> {
+        if self.key("AS") || matches!(self.peek(), Some(Token::Name(_))) {
+            return Ok(Some(self.name()?));
+        }
+        Ok(None)
+    }
+
+    fn from(&mut self) -> Parsed<Vec<Join>> {
+        let mut joins = vec![Join { left: false, source: self.source()?, on: None }];
+        loop {
+            let (left, with_on) = if self.sym(",") {
+                (false, false)
+            } else if self.key("CROSS") {
+                self.need_key("JOIN")?;
+                (false, false)
+            } else if self.key("LEFT") {
+                self.key("OUTER");
+                self.need_key("JOIN")?;
+                (true, true)
+            } else if self.key("INNER") {
+                self.need_key("JOIN")?;
+                (false, true)
+            } else if self.key("JOIN") {
+                (false, true)
+            } else {
+                return Ok(joins);
+            };
+            let source = self.source()?;
+            let on = if with_on {
+                self.need_key("ON")?;
+                Some(self.expr()?)
+            } else {
+                None
+            };
+            joins.push(Join { left, source, on });
         }
     }
 
-    fn source(&mut self) -> Res<Source> {
+    fn source(&mut self) -> Parsed<Source> {
         if self.sym("(") {
-            let q = self.query()?;
+            let query = Box::new(self.query()?);
             self.need_sym(")")?;
-            let name = self.alias()?.ok_or(Error::Syntax)?;
-            return Ok(Source { kind: SourceKind::Query(q), name, left: false, on: None });
+            let alias = self.alias()?.ok_or(Error::Syntax)?;
+            return Ok(Source::Query { query, alias });
         }
-        let table = self.name()?;
-        let name = self.alias()?.unwrap_or_else(|| table.clone());
-        Ok(Source { kind: SourceKind::Table(table), name, left: false, on: None })
+        let name = self.name()?;
+        Ok(Source::Named { name, alias: self.alias()? })
     }
 
-    fn expr(&mut self) -> Res<Expr> {
-        let mut l = self.and_expr()?;
-        while self.kw("or") {
-            l = Expr::Bin(BinOp::Or, Box::new(l), Box::new(self.and_expr()?));
+    // Expressions, lowest precedence first
+
+    pub fn expr(&mut self) -> Parsed<Expr> {
+        let mut left = self.conjunction()?;
+        while self.key("OR") {
+            left = Expr::Or(Box::new(left), Box::new(self.conjunction()?));
         }
-        Ok(l)
+        Ok(left)
     }
 
-    fn and_expr(&mut self) -> Res<Expr> {
-        let mut l = self.not_expr()?;
-        while self.kw("and") {
-            l = Expr::Bin(BinOp::And, Box::new(l), Box::new(self.not_expr()?));
+    fn conjunction(&mut self) -> Parsed<Expr> {
+        let mut left = self.negation()?;
+        while self.key("AND") {
+            left = Expr::And(Box::new(left), Box::new(self.negation()?));
         }
-        Ok(l)
+        Ok(left)
     }
 
-    fn not_expr(&mut self) -> Res<Expr> {
-        if self.kw("not") {
-            return Ok(Expr::Not(Box::new(self.not_expr()?)));
+    fn negation(&mut self) -> Parsed<Expr> {
+        if self.key("NOT") {
+            return Ok(Expr::Not(Box::new(self.negation()?)));
         }
         self.comparison()
     }
 
-    fn comparison(&mut self) -> Res<Expr> {
-        const OPS: [(&str, BinOp); 7] = [
+    fn comparison(&mut self) -> Parsed<Expr> {
+        let left = self.binary(0)?;
+        for (sym, op) in [
             ("=", BinOp::Eq),
             ("<>", BinOp::Ne),
-            ("!=", BinOp::Ne),
             ("<", BinOp::Lt),
             ("<=", BinOp::Le),
             (">", BinOp::Gt),
             (">=", BinOp::Ge),
-        ];
-        let l = Box::new(self.additive()?);
-        for (sym, op) in OPS {
+        ] {
             if self.sym(sym) {
-                return Ok(Expr::Bin(op, l, Box::new(self.additive()?)));
+                return Ok(Expr::Binary(op, Box::new(left), Box::new(self.binary(0)?)));
             }
         }
-        if self.kw("is") {
-            let not = self.kw("not");
-            self.need_kw("null")?;
-            return Ok(Expr::IsNull(l, not));
+        let left = Box::new(left);
+        if self.key("IS") {
+            let not = self.key("NOT");
+            self.need_key("NULL")?;
+            return Ok(Expr::IsNull(left, not));
         }
-        let not = self.kw("not");
-        if self.kw("in") {
+        let not = self.key("NOT");
+        if self.key("IN") {
             self.need_sym("(")?;
-            let e = if self.at_query() {
-                Expr::InQuery(l, Box::new(self.query()?), not)
+            let expr = if self.at_query() {
+                Expr::InQuery(left, Box::new(self.query()?), not)
             } else {
-                Expr::InList(l, self.list(Self::expr)?, not)
+                Expr::InList(left, self.list(Parser::expr)?, not)
             };
             self.need_sym(")")?;
-            return Ok(e);
-        }
-        if self.kw("between") {
-            let lo = self.additive()?;
-            self.need_kw("and")?;
-            let hi = self.additive()?;
-            return Ok(Expr::Between(l, Box::new(lo), Box::new(hi), not));
-        }
-        if self.kw("like") {
-            return Ok(Expr::Like(l, Box::new(self.additive()?), not));
-        }
-        if not {
-            return Err(Error::Syntax);
-        }
-        Ok(*l)
-    }
-
-    fn additive(&mut self) -> Res<Expr> {
-        let mut l = self.multiplicative()?;
-        loop {
-            let op = if self.sym("+") {
-                BinOp::Add
-            } else if self.sym("-") {
-                BinOp::Sub
-            } else {
-                return Ok(l);
-            };
-            l = Expr::Bin(op, Box::new(l), Box::new(self.multiplicative()?));
+            Ok(expr)
+        } else if self.key("BETWEEN") {
+            let low = Box::new(self.binary(0)?);
+            self.need_key("AND")?;
+            Ok(Expr::Between(left, low, Box::new(self.binary(0)?), not))
+        } else if self.key("LIKE") {
+            Ok(Expr::Like(left, Box::new(self.binary(0)?), not))
+        } else if not {
+            Err(Error::Syntax)
+        } else {
+            Ok(*left)
         }
     }
 
-    fn multiplicative(&mut self) -> Res<Expr> {
-        let mut l = self.concat()?;
-        loop {
-            let op = if self.sym("*") {
-                BinOp::Mul
-            } else if self.sym("/") {
-                BinOp::Div
-            } else if self.sym("%") {
-                BinOp::Rem
-            } else {
-                return Ok(l);
-            };
-            l = Expr::Bin(op, Box::new(l), Box::new(self.concat()?));
+    /// The left-associative operators on values: `+ -`, then `* / %`, then `||`.
+    fn binary(&mut self, level: usize) -> Parsed<Expr> {
+        const LEVELS: [&[(&str, BinOp)]; 3] = [
+            &[("+", BinOp::Add), ("-", BinOp::Sub)],
+            &[("*", BinOp::Mul), ("/", BinOp::Div), ("%", BinOp::Mod)],
+            &[("||", BinOp::Concat)],
+        ];
+        if level == LEVELS.len() {
+            return self.unary();
         }
+        let mut left = self.binary(level + 1)?;
+        while let Some((_, op)) = LEVELS[level].iter().find(|(s, _)| self.is_sym_at(0, s)) {
+            self.at += 1;
+            left = Expr::Binary(*op, Box::new(left), Box::new(self.binary(level + 1)?));
+        }
+        Ok(left)
     }
 
-    fn concat(&mut self) -> Res<Expr> {
-        let mut l = self.unary()?;
-        while self.sym("||") {
-            l = Expr::Bin(BinOp::Concat, Box::new(l), Box::new(self.unary()?));
-        }
-        Ok(l)
-    }
-
-    fn unary(&mut self) -> Res<Expr> {
+    fn unary(&mut self) -> Parsed<Expr> {
         if self.sym("-") {
             return Ok(Expr::Neg(Box::new(self.unary()?)));
         }
         self.primary()
     }
 
-    fn primary(&mut self) -> Res<Expr> {
-        if let Some(v) = self.literal() {
-            return Ok(Expr::Lit(v));
+    fn at_query(&self) -> bool {
+        self.is_key("SELECT") || self.is_key("WITH")
+    }
+
+    fn literal(&mut self) -> Option<Value> {
+        let value = match self.peek()? {
+            Token::Int(i) => Value::Int(*i),
+            Token::Text(t) => Value::Text(t.clone()),
+            Token::Key("NULL") => Value::Null,
+            _ => return None,
+        };
+        self.at += 1;
+        Some(value)
+    }
+
+    fn primary(&mut self) -> Parsed<Expr> {
+        if let Some(value) = self.literal() {
+            return Ok(Expr::Literal(value));
         }
         if self.sym("(") {
-            let e = if self.at_query() {
+            let inner = if self.at_query() {
                 Expr::Scalar(Box::new(self.query()?))
             } else {
                 self.expr()?
             };
             self.need_sym(")")?;
-            return Ok(e);
+            return Ok(inner);
         }
-        if self.kw("exists") {
+        if self.key("EXISTS") {
             self.need_sym("(")?;
-            let q = self.query()?;
+            let query = Box::new(self.query()?);
             self.need_sym(")")?;
-            return Ok(Expr::Exists(Box::new(q)));
+            return Ok(Expr::Exists(query));
         }
-        if self.kw("case") {
+        if self.key("CASE") {
             return self.case();
         }
+        if let Some(Token::Name(n)) = self.peek() {
+            if let Some(f) = function(n) {
+                self.at += 1;
+                return self.call(f);
+            }
+        }
         let name = self.name()?;
-        if self.sym("(") {
-            return self.call(&name);
-        }
         if self.sym(".") {
-            return Ok(Expr::Col(Some(name), self.name()?));
+            return Ok(Expr::Column(Some(name), self.name()?));
         }
-        Ok(Expr::Col(None, name))
+        Ok(Expr::Column(None, name))
     }
 
-    fn case(&mut self) -> Res<Expr> {
-        let subject = if self.is_kw_at(0, "when") { None } else { Some(Box::new(self.expr()?)) };
+    fn case(&mut self) -> Parsed<Expr> {
+        let operand = if self.is_key("WHEN") { None } else { Some(Box::new(self.expr()?)) };
         let mut whens = Vec::new();
-        while self.kw("when") {
-            let c = self.expr()?;
-            self.need_kw("then")?;
-            whens.push((c, self.expr()?));
+        while self.key("WHEN") {
+            let when = self.expr()?;
+            self.need_key("THEN")?;
+            whens.push((when, self.expr()?));
         }
         if whens.is_empty() {
             return Err(Error::Syntax);
         }
-        let other = if self.kw("else") { Some(Box::new(self.expr()?)) } else { None };
-        self.need_kw("end")?;
-        Ok(Expr::Case(subject, whens, other))
+        let other = self.condition("ELSE")?.map(Box::new);
+        self.need_key("END")?;
+        Ok(Expr::Case { operand, whens, other })
     }
 
-    /// The rest of a call, after `name(`.
-    fn call(&mut self, name: &str) -> Res<Expr> {
-        let agg = match name {
-            "count" => Some(AggFn::Count),
-            "sum" => Some(AggFn::Sum),
-            "avg" => Some(AggFn::Avg),
-            "min" => Some(AggFn::Min),
-            "max" => Some(AggFn::Max),
-            _ => None,
-        };
-        let mut distinct = false;
-        if agg == Some(AggFn::Count) {
-            if self.sym("*") {
-                self.need_sym(")")?;
-                if self.kw("over") {
-                    let one = Expr::Lit(Value::Int(1));
-                    return self.over(WindowFn::Agg(AggFn::Count), Some(one), None);
-                }
-                return Ok(Expr::CountStar);
-            }
-            distinct = self.kw("distinct");
-        }
-        let args = if !distinct && self.is_sym_at(0, ")") {
+    /// A call, after the name of the function.
+    fn call(&mut self, function: Function) -> Parsed<Expr> {
+        self.need_sym("(")?;
+        let count = function == Function::Window(WinFunc::Agg(Agg::Count));
+        let star = count && self.sym("*");
+        let distinct = count && !star && self.key("DISTINCT");
+        let args = if star || (self.is_sym_at(0, ")") && !distinct) {
             Vec::new()
         } else {
-            self.list(Self::expr)?
+            self.list(Parser::expr)?
         };
         self.need_sym(")")?;
-        if let Some(f) = agg {
-            if !distinct && self.kw("over") {
-                return self.window(name, Some(f), args);
+        let over = self.key("OVER");
+        match function {
+            Function::Scalar(func) if !over => Ok(Expr::Call(func, args)),
+            Function::Window(WinFunc::Agg(func)) if !over => {
+                Ok(Expr::Aggregate { func, args, star, distinct })
             }
-            return Ok(Expr::Agg(f, distinct, args));
+            Function::Window(func) if over && !distinct => {
+                let literal = match func {
+                    WinFunc::Ntile => args.first().map(|a| (a, 1)),
+                    WinFunc::Lag | WinFunc::Lead => args.get(1).map(|a| (a, 0)),
+                    _ => None,
+                };
+                if let Some((arg, least)) = literal {
+                    if !matches!(arg, Expr::Literal(Value::Int(n)) if *n >= least) {
+                        return Err(Error::Syntax);
+                    }
+                }
+                Ok(Expr::Window { func, args, star, over: Box::new(self.over()?) })
+            }
+            _ => Err(Error::Syntax),
         }
-        let f = match name {
-            "length" => Func::Length,
-            "upper" => Func::Upper,
-            "lower" => Func::Lower,
-            "substr" => Func::Substr,
-            "abs" => Func::Abs,
-            "coalesce" => Func::Coalesce,
-            "nullif" => Func::Nullif,
-            _ => {
-                self.need_kw("over")?;
-                return self.window(name, None, args);
-            }
-        };
-        Ok(Expr::Func(f, args))
     }
 
-    /// The rest of a window function, after OVER.
-    fn window(&mut self, name: &str, agg: Option<AggFn>, args: Vec<Expr>) -> Res<Expr> {
-        let (min, max) = match name {
-            "row_number" | "rank" | "dense_rank" => (0, 0),
-            "lag" | "lead" => (1, 3),
-            _ => (1, 1),
-        };
-        let fits = (min..=max).contains(&args.len());
-        let mut args = args.into_iter();
-        let arg = args.next();
-        let f = match (agg, name) {
-            (Some(f), _) => WindowFn::Agg(f),
-            (_, "row_number") => WindowFn::RowNumber,
-            (_, "rank") => WindowFn::Rank,
-            (_, "dense_rank") => WindowFn::DenseRank,
-            (_, "first_value") => WindowFn::FirstValue,
-            (_, "last_value") => WindowFn::LastValue,
-            (_, "ntile") => match arg {
-                Some(Expr::Lit(Value::Int(k))) if k >= 1 => WindowFn::Ntile(k),
-                None => WindowFn::Ntile(1),
-                _ => return Err(Error::Syntax),
-            },
-            (_, "lag" | "lead") => match args.next() {
-                Some(Expr::Lit(Value::Int(n))) => WindowFn::Shift(if name == "lag" { -n } else { n }),
-                None => WindowFn::Shift(if name == "lag" { -1 } else { 1 }),
-                _ => return Err(Error::Syntax),
-            },
-            _ => return Err(Error::Syntax),
-        };
-        if !fits {
-            return Err(Error::Arity);
-        }
-        let arg = arg.filter(|_| !matches!(f, WindowFn::Ntile(_)));
-        self.over(f, arg, args.next())
-    }
-
-    /// The parenthesised part after OVER.
-    fn over(&mut self, f: WindowFn, arg: Option<Expr>, default: Option<Expr>) -> Res<Expr> {
+    fn over(&mut self) -> Parsed<Over> {
         self.need_sym("(")?;
         let mut partition = Vec::new();
-        if self.kw("partition") {
-            self.need_kw("by")?;
-            partition = self.list(Self::expr)?;
+        if self.key("PARTITION") {
+            self.need_key("BY")?;
+            partition = self.list(Parser::expr)?;
         }
-        let mut order = Vec::new();
-        if self.kw("order") {
-            self.need_kw("by")?;
-            order = self.list(|p| Ok((p.expr()?, p.descending())))?;
-        }
+        let order = self.order_by()?;
         let mut frame = None;
-        if self.kw("rows") {
-            self.need_kw("between")?;
-            let first = self.frame_bound()?;
-            self.need_kw("and")?;
-            frame = Some((first, self.frame_bound()?));
+        if self.key("ROWS") {
+            self.need_key("BETWEEN")?;
+            let start = self.bound()?;
+            self.need_key("AND")?;
+            frame = Some((start, self.bound()?));
         }
         self.need_sym(")")?;
-        Ok(Expr::Window(Box::new(Window { f, arg, default, partition, order, frame })))
+        Ok(Over { partition, order, frame })
     }
 
-    fn frame_bound(&mut self) -> Res<i64> {
-        if self.kw("current") {
-            self.need_kw("row")?;
-            return Ok(0);
+    fn bound(&mut self) -> Parsed<Bound> {
+        if self.key("CURRENT") {
+            self.need_key("ROW")?;
+            return Ok(Bound::CurrentRow);
         }
-        let n = if self.kw("unbounded") { None } else { Some(self.int()?) };
-        if self.kw("preceding") {
-            return Ok(n.map_or(i64::MIN, |n| -n));
+        let n = if self.key("UNBOUNDED") { None } else { Some(self.integer()?) };
+        if self.key("PRECEDING") {
+            return Ok(n.map_or(Bound::UnboundedPreceding, Bound::Preceding));
         }
-        self.need_kw("following")?;
-        Ok(n.unwrap_or(i64::MAX))
+        self.need_key("FOLLOWING")?;
+        Ok(n.map_or(Bound::UnboundedFollowing, Bound::Following))
     }
 }
+
+#[derive(Clone, Copy, PartialEq)]
+enum Function {
+    Scalar(Func),
+    /// The window functions; the aggregates are those that also work without OVER.
+    Window(WinFunc),
+}
+
+fn function(name: &str) -> Option<Function> {
+    Some(match name {
+        "length" => Function::Scalar(Func::Length),
+        "upper" => Function::Scalar(Func::Upper),
+        "lower" => Function::Scalar(Func::Lower),
+        "substr" => Function::Scalar(Func::Substr),
+        "abs" => Function::Scalar(Func::Abs),
+        "coalesce" => Function::Scalar(Func::Coalesce),
+        "nullif" => Function::Scalar(Func::Nullif),
+        "count" => Function::Window(WinFunc::Agg(Agg::Count)),
+        "sum" => Function::Window(WinFunc::Agg(Agg::Sum)),
+        "avg" => Function::Window(WinFunc::Agg(Agg::Avg)),
+        "min" => Function::Window(WinFunc::Agg(Agg::Min)),
+        "max" => Function::Window(WinFunc::Agg(Agg::Max)),
+        "row_number" => Function::Window(WinFunc::RowNumber),
+        "rank" => Function::Window(WinFunc::Rank),
+        "dense_rank" => Function::Window(WinFunc::DenseRank),
+        "ntile" => Function::Window(WinFunc::Ntile),
+        "lag" => Function::Window(WinFunc::Lag),
+        "lead" => Function::Window(WinFunc::Lead),
+        "first_value" => Function::Window(WinFunc::FirstValue),
+        "last_value" => Function::Window(WinFunc::LastValue),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+#[path = "../tests/parser_test.rs"]
+mod tests;

@@ -1,0 +1,427 @@
+use ranger::prelude::*;
+
+use crate::ast::{Fun, SetOp, Statement};
+use crate::binder::Binder;
+use crate::catalog::{Catalog, Column};
+use crate::evaluate::Ctx;
+use crate::exec::*;
+use crate::parser::Parser;
+use crate::value::{row, show, text, Row, Ty, Value};
+
+fn column(name: &str, ty: Ty, unique: bool) -> Column {
+    Column { name: name.to_string(), ty: ty, not_null: false, unique: unique, default: Value::Null }
+}
+
+/// p (id INT UNIQUE, g INT, s TEXT): (1, 1, 'a'), (2, 1, 'b'), (3, NULL, 'a'), (4, 2, NULL);
+/// q (k INT, v INT): (1, 10), (1, 11), (3, 30), (NULL, 40).
+fn catalog() -> Catalog {
+    let mut c = Catalog::new();
+    c.create_table("p", vec![column("id", Ty::Int, true), column("g", Ty::Int, false), column("s", Ty::Text, false)]);
+    c.create_table("q", vec![column("k", Ty::Int, false), column("v", Ty::Int, false)]);
+    c.insert(0, &row(vec![Value::Int(1), Value::Int(1), text("a")]));
+    c.insert(0, &row(vec![Value::Int(2), Value::Int(1), text("b")]));
+    c.insert(0, &row(vec![Value::Int(3), Value::Null, text("a")]));
+    c.insert(0, &row(vec![Value::Int(4), Value::Int(2), Value::Null]));
+    c.insert(1, &row(vec![Value::Int(1), Value::Int(10)]));
+    c.insert(1, &row(vec![Value::Int(1), Value::Int(11)]));
+    c.insert(1, &row(vec![Value::Int(3), Value::Int(30)]));
+    c.insert(1, &row(vec![Value::Null, Value::Int(40)]));
+    c
+}
+
+fn line(r: &Row) -> string {
+    let mut out: Vec<string> = Vec::new();
+    for v in r.v.iter() {
+        out.push(show(v));
+    }
+    out.join("|")
+}
+
+fn run_on(cat: &Catalog, src: &str) -> Vec<string> {
+    let mut b = Binder::new();
+    let plan = match Parser::new(src).statement() {
+        Ok(Statement::Select(q)) => b.query(cat, &q),
+        _ => Err("syntax".to_string()),
+    };
+    match plan {
+        Ok(q) => {
+            let mut ctx = Ctx::new(b.queries, b.sources, b.works);
+            let mut out: Vec<string> = Vec::new();
+            for r in run(&mut ctx, cat, &q, -1).list.iter() {
+                out.push(line(r));
+            }
+            if ctx.failed() {
+                return vec![ctx.error];
+            }
+            out
+        }
+        Err(e) => vec![e],
+    }
+}
+
+/// The rows in the order they come.
+fn ordered(src: &str) -> string {
+    run_on(&catalog(), src).join(" ")
+}
+
+/// The rows sorted as lines, for results whose order is open.
+fn rows(src: &str) -> string {
+    let mut list = run_on(&catalog(), src);
+    list.sort();
+    list.join(" ")
+}
+
+// ---- sources and WHERE
+
+#[test]
+fn without_from_there_is_one_row() {
+    assert_eq!(rows("SELECT 1 + 2;"), "3");
+}
+
+#[test]
+fn without_from_where_can_drop_the_row() {
+    assert_eq!(rows("SELECT 1 WHERE NULL;"), "");
+}
+
+#[test]
+fn where_keeps_rows_that_are_neither_zero_nor_null() {
+    assert_eq!(rows("SELECT id FROM p WHERE g - 1;"), "4");
+}
+
+#[test]
+fn a_row_is_found_by_its_unique_column() {
+    assert_eq!((rows("SELECT s FROM p WHERE id = 2;"), rows("SELECT s FROM p WHERE id = NULL;")), ("b".to_string(), "".to_string()));
+}
+
+#[test]
+fn a_found_row_must_pass_the_other_conditions() {
+    assert_eq!(rows("SELECT s FROM p WHERE id = 2 AND g = 2;"), "");
+}
+
+#[test]
+fn a_query_in_from_is_a_source() {
+    assert_eq!(rows("SELECT x.n + 1 FROM (SELECT id AS n FROM p WHERE g = 1) x;"), "2 3");
+}
+
+// ---- joins
+
+#[test]
+fn cross_join_and_comma_pair_all_rows() {
+    assert_eq!((rows("SELECT COUNT(*) FROM p CROSS JOIN q;"), rows("SELECT COUNT(*) FROM p, q;")), ("16".to_string(), "16".to_string()));
+}
+
+#[test]
+fn an_inner_join_on_an_equality_pairs_equal_rows() {
+    assert_eq!(rows("SELECT id, v FROM p JOIN q ON k = id;"), "1|10 1|11 3|30");
+}
+
+#[test]
+fn null_joins_nothing() {
+    assert_eq!(rows("SELECT id, v FROM p JOIN q ON g = k;"), "1|10 1|11 2|10 2|11");
+}
+
+#[test]
+fn a_join_on_another_condition_tries_all_pairs() {
+    assert_eq!(rows("SELECT id, v FROM p JOIN q ON id > k;"), "2|10 2|11 3|10 3|11 4|10 4|11 4|30");
+}
+
+#[test]
+fn a_join_by_a_unique_column_finds_one_row() {
+    assert_eq!(rows("SELECT v, s FROM q JOIN p ON p.id = q.k;"), "10|a 11|a 30|a");
+}
+
+#[test]
+fn a_comma_join_with_an_equality_in_where_pairs_equal_rows() {
+    assert_eq!(rows("SELECT id, v FROM p, q WHERE id = k AND v > 10;"), "1|11 3|30");
+}
+
+#[test]
+fn a_left_join_keeps_rows_without_a_partner() {
+    assert_eq!(rows("SELECT id, v FROM p LEFT JOIN q ON k = id;"), "1|10 1|11 2|NULL 3|30 4|NULL");
+}
+
+#[test]
+fn a_left_join_condition_on_the_left_side_only_drops_partners() {
+    assert_eq!(rows("SELECT id, v FROM p LEFT JOIN q ON k = id AND g = 1;"), "1|10 1|11 2|NULL 3|NULL 4|NULL");
+}
+
+#[test]
+fn a_left_join_condition_on_the_right_side_only_drops_partners() {
+    assert_eq!(rows("SELECT id, v FROM p LEFT JOIN q ON k = id AND v > 10;"), "1|11 2|NULL 3|30 4|NULL");
+}
+
+#[test]
+fn where_after_a_left_join_drops_rows() {
+    assert_eq!((rows("SELECT id FROM p LEFT JOIN q ON k = id WHERE v IS NULL;"), rows("SELECT id FROM p LEFT JOIN q ON k = id WHERE v = 30;")), ("2 4".to_string(), "3".to_string()));
+}
+
+#[test]
+fn a_left_join_by_a_unique_column_keeps_rows_without_a_partner() {
+    assert_eq!(rows("SELECT v, s FROM q LEFT JOIN p ON p.id = q.k;"), "10|a 11|a 30|a 40|NULL");
+}
+
+#[test]
+fn a_left_join_with_no_rows_on_the_right_keeps_the_left() {
+    assert_eq!(rows("SELECT id, x.v FROM p LEFT JOIN (SELECT v FROM q WHERE 0) x ON 1;"), "1|NULL 2|NULL 3|NULL 4|NULL");
+}
+
+#[test]
+fn joins_are_made_from_the_left() {
+    assert_eq!(rows("SELECT a.id, b.v, c.id FROM p a LEFT JOIN q b ON a.id = b.k JOIN p c ON c.id = b.k + 1;"), "1|10|2 1|11|2 3|30|4");
+}
+
+#[test]
+fn the_columns_keep_their_order_when_joins_are_made_in_another() {
+    assert_eq!(rows("SELECT * FROM q, p WHERE p.id = 3 AND k = id;"), "3|30|3|NULL|a");
+}
+
+// ---- groups
+
+#[test]
+fn group_by_puts_nulls_in_one_group() {
+    assert_eq!(rows("SELECT k, COUNT(*) FROM q GROUP BY k;"), "1|2 3|1 NULL|1");
+}
+
+#[test]
+fn group_by_two_columns_makes_a_group_for_each_pair() {
+    assert_eq!(rows("SELECT g, s, COUNT(*) FROM p GROUP BY g, s;"), "1|a|1 1|b|1 2|NULL|1 NULL|a|1");
+}
+
+#[test]
+fn aggregates_skip_nulls() {
+    assert_eq!(rows("SELECT COUNT(*), COUNT(k), SUM(k), AVG(k), MIN(k), MAX(k) FROM q;"), "4|3|5|1|1|3");
+}
+
+#[test]
+fn count_distinct_counts_each_value_once() {
+    assert_eq!(rows("SELECT COUNT(DISTINCT k), COUNT(DISTINCT v) FROM q;"), "2|4");
+}
+
+#[test]
+fn min_and_max_work_on_text() {
+    assert_eq!(rows("SELECT MIN(s), MAX(s) FROM p;"), "a|b");
+}
+
+#[test]
+fn without_group_by_no_rows_make_one_group() {
+    assert_eq!(rows("SELECT COUNT(*), SUM(v), MIN(v) FROM q WHERE 0;"), "0|NULL|NULL");
+}
+
+#[test]
+fn with_group_by_no_rows_make_no_group() {
+    assert_eq!(rows("SELECT COUNT(*) FROM q WHERE 0 GROUP BY k;"), "");
+}
+
+#[test]
+fn having_drops_groups() {
+    assert_eq!(rows("SELECT k FROM q GROUP BY k HAVING COUNT(*) > 1;"), "1");
+}
+
+#[test]
+fn having_alone_makes_one_group() {
+    assert_eq!((rows("SELECT 7 FROM q HAVING 1;"), rows("SELECT 7 FROM q HAVING COUNT(*) > 9;")), ("7".to_string(), "".to_string()));
+}
+
+#[test]
+fn an_average_truncates_toward_zero() {
+    let mut acc = new_acc();
+    accumulate(&mut acc, Fun::Avg, &Value::Int(-4));
+    accumulate(&mut acc, Fun::Avg, &Value::Int(-3));
+    assert_eq!(show(&finish(&acc, Fun::Avg)), "-3");
+}
+
+#[test]
+fn an_aggregate_of_nothing_is_null_and_count_zero() {
+    let acc = new_acc();
+    assert_eq!((show(&finish(&acc, Fun::Sum)), show(&finish(&acc, Fun::Max)), show(&finish(&acc, Fun::Count))), ("NULL".to_string(), "NULL".to_string(), "0".to_string()));
+}
+
+// ---- DISTINCT and set operations
+
+#[test]
+fn distinct_treats_nulls_as_equal() {
+    assert_eq!(rows("SELECT DISTINCT x.g FROM (SELECT g FROM p UNION ALL SELECT NULL) x;"), "1 2 NULL");
+}
+
+fn set(op: SetOp) -> string {
+    let a = vec![row(vec![Value::Int(1)]), row(vec![Value::Int(1)]), row(vec![Value::Null]), row(vec![Value::Int(2)])];
+    let b = vec![row(vec![Value::Null]), row(vec![Value::Int(2)]), row(vec![Value::Int(3)]), row(vec![Value::Int(3)])];
+    let mut out: Vec<string> = Vec::new();
+    for r in combine(op, a, b).iter() {
+        out.push(line(r));
+    }
+    out.sort();
+    out.join(" ")
+}
+
+#[test]
+fn union_all_keeps_every_row() {
+    assert_eq!(set(SetOp::UnionAll), "1 1 2 2 3 3 NULL NULL");
+}
+
+#[test]
+fn union_removes_duplicates() {
+    assert_eq!(set(SetOp::Union), "1 2 3 NULL");
+}
+
+#[test]
+fn except_removes_what_the_right_side_has() {
+    assert_eq!(set(SetOp::Except), "1");
+}
+
+#[test]
+fn intersect_keeps_what_both_sides_have() {
+    assert_eq!(set(SetOp::Intersect), "2 NULL");
+}
+
+#[test]
+fn set_operations_go_from_left_to_right() {
+    assert_eq!(rows("SELECT 1 UNION SELECT 2 UNION ALL SELECT 2 INTERSECT SELECT 2;"), "2");
+}
+
+// ---- order and limit
+
+#[test]
+fn order_by_sorts_null_below_everything() {
+    assert_eq!((ordered("SELECT g FROM p ORDER BY g;"), ordered("SELECT g FROM p ORDER BY g DESC;")), ("NULL 1 1 2".to_string(), "2 1 1 NULL".to_string()));
+}
+
+#[test]
+fn order_by_goes_on_to_the_next_key() {
+    assert_eq!(ordered("SELECT id, g FROM p ORDER BY 2 DESC, id DESC;"), "4|2 2|1 1|1 3|NULL");
+}
+
+#[test]
+fn order_by_an_expression_that_is_not_in_the_output() {
+    assert_eq!(ordered("SELECT id FROM p ORDER BY -id;"), "4 3 2 1");
+}
+
+#[test]
+fn order_by_an_aggregate() {
+    assert_eq!(ordered("SELECT k FROM q GROUP BY k ORDER BY SUM(v) DESC;"), "NULL 3 1");
+}
+
+#[test]
+fn order_by_sorts_a_set_operation() {
+    assert_eq!(ordered("SELECT k FROM q UNION SELECT id FROM p ORDER BY k DESC;"), "4 3 2 1 NULL");
+}
+
+#[test]
+fn limit_and_offset_cut_the_sorted_rows() {
+    assert_eq!((ordered("SELECT id FROM p ORDER BY id LIMIT 2;"), ordered("SELECT id FROM p ORDER BY id LIMIT 2 OFFSET 3;"), ordered("SELECT id FROM p LIMIT 0;")), ("1 2".to_string(), "4".to_string(), "".to_string()));
+}
+
+#[test]
+fn limit_without_order_gives_that_many_rows() {
+    assert_eq!(run_on(&catalog(), "SELECT id FROM p WHERE id > 1 LIMIT 2 OFFSET 1;").len(), 2);
+}
+
+// ---- WITH and views
+
+#[test]
+fn with_names_can_be_read_more_than_once() {
+    assert_eq!(rows("WITH w AS (SELECT id FROM p WHERE g = 1) SELECT a.id, b.id FROM w a, w b;"), "1|1 1|2 2|1 2|2");
+}
+
+#[test]
+fn a_with_name_reads_the_ones_before_it() {
+    assert_eq!(rows("WITH a AS (SELECT 1 AS x), b AS (SELECT x + 1 AS y FROM a) SELECT y FROM b;"), "2");
+}
+
+#[test]
+fn a_with_name_is_seen_in_subqueries() {
+    assert_eq!(rows("WITH w AS (SELECT 30 AS x) SELECT k FROM q WHERE v IN (SELECT x FROM w);"), "3");
+}
+
+#[test]
+fn recursion_runs_until_there_is_nothing_new() {
+    assert_eq!(rows("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 4) SELECT n FROM r;"), "1 2 3 4");
+}
+
+#[test]
+fn recursion_with_union_drops_rows_it_has() {
+    assert_eq!(rows("WITH RECURSIVE r (n) AS (SELECT 0 UNION SELECT (n + 1) % 3 FROM r) SELECT n FROM r;"), "0 1 2");
+}
+
+#[test]
+fn a_recursive_step_sees_only_the_new_rows() {
+    assert_eq!(rows("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n * 2 FROM r JOIN p ON p.id = 1 WHERE n < 8) SELECT COUNT(*), SUM(n) FROM r;"), "4|15");
+}
+
+#[test]
+fn recursive_may_stand_before_an_ordinary_list() {
+    assert_eq!(rows("WITH RECURSIVE w AS (SELECT 1 AS x UNION SELECT 2) SELECT x FROM w;"), "1 2");
+}
+
+#[test]
+fn a_view_sees_the_data_of_the_moment() {
+    let mut cat = catalog();
+    if let Ok(Statement::CreateView(v)) = Parser::new("CREATE VIEW w AS SELECT COUNT(*) AS n FROM q;").statement() {
+        cat.create_view("w", vec![], v.query);
+    }
+    let before = run_on(&cat, "SELECT n FROM w;").join(" ");
+    cat.insert(1, &row(vec![Value::Null, Value::Null]));
+    assert_eq!((before, run_on(&cat, "SELECT n FROM w;").join(" ")), ("4".to_string(), "5".to_string()));
+}
+
+// ---- UPDATE and DELETE
+
+fn slots(src: &str) -> Vec<int> {
+    let cat = catalog();
+    let mut b = Binder::new();
+    let plan = match Parser::new(src).statement() {
+        Ok(Statement::Delete(d)) => b.change(&cat, &d.table, &d.cond, &vec![]),
+        _ => Err("syntax".to_string()),
+    };
+    match plan {
+        Ok(p) => matching_slots(&mut Ctx::new(b.queries, b.sources, b.works), &cat, &p.select),
+        Err(_) => vec![-1],
+    }
+}
+
+#[test]
+fn a_change_finds_the_slots_of_its_rows() {
+    assert_eq!((slots("DELETE FROM p WHERE g = 1;"), slots("DELETE FROM p;")), (vec![0, 1], vec![0, 1, 2, 3]));
+}
+
+#[test]
+fn a_change_finds_a_row_by_its_unique_column() {
+    assert_eq!((slots("DELETE FROM p WHERE id = 3;"), slots("DELETE FROM p WHERE id = 3 AND g = 1;")), (vec![2], vec![]));
+}
+
+// ---- speed: 20,000 rows, far too many for work that grows with the square
+
+fn large() -> Catalog {
+    let mut c = Catalog::new();
+    c.create_table("a", vec![column("id", Ty::Int, true), column("x", Ty::Int, false)]);
+    c.create_table("b", vec![column("id", Ty::Int, true), column("y", Ty::Int, false)]);
+    for i in 0..20000 {
+        c.insert(0, &row(vec![Value::Int(i), Value::Int((i * 7) % 20000)]));
+        c.insert(1, &row(vec![Value::Int(i), Value::Int((i * 3) % 20000)]));
+    }
+    c
+}
+
+#[test]
+fn large_joins_hash() {
+    let c = large();
+    assert_eq!((run_on(&c, "SELECT COUNT(*) FROM a JOIN b ON x = y;"), run_on(&c, "SELECT COUNT(b.id) FROM a LEFT JOIN b ON x = y;"), run_on(&c, "SELECT COUNT(*) FROM a, b WHERE x = y;")), (vec!["20000".to_string()], vec!["20000".to_string()], vec!["20000".to_string()]));
+}
+
+#[test]
+fn large_correlated_subqueries_find_their_rows() {
+    let c = large();
+    assert_eq!(run_on(&c, "SELECT COUNT(*) FROM a WHERE (SELECT y FROM b WHERE b.id = a.x) >= 0 AND EXISTS (SELECT 1 FROM b WHERE y = a.id);"), vec!["20000".to_string()]);
+}
+
+#[test]
+fn large_in_query_and_set_operations_hash() {
+    let c = large();
+    assert_eq!(run_on(&c, "SELECT COUNT(*) FROM (SELECT x FROM a WHERE x IN (SELECT y FROM b) EXCEPT SELECT 1) k;"), vec!["19999".to_string()]);
+}
+
+#[test]
+fn a_deep_recursion_reads_each_row_once() {
+    let c = large();
+    assert_eq!(run_on(&c, "WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT a.id + 1 FROM a JOIN r ON a.id + 0 = r.n) SELECT COUNT(*) FROM r;"), vec!["20000".to_string()]);
+}

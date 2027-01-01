@@ -1,0 +1,45 @@
+namespace taulu
+
+priv fn calc(f: fn(Value, Value) -> Value, a: str, b: str) -> str { show_value(f(val(a), val(b))) }
+
+priv fn is_like(t: str, p: str) -> bool { like_text(t, p) }
+
+test "functions: addition" { assert calc(add, "2", "-5") == "-3" }
+test "functions: subtraction" { assert calc(subtract, "2", "5") == "-3" }
+test "functions: multiplication" { assert calc(multiply, "-4", "5") == "-20" }
+test "functions: division truncates toward zero" { assert calc(divide, "-7", "2") == "-3" }
+test "functions: division by 0 is NULL" { assert calc(divide, "1", "0") == "NULL" }
+test "functions: the remainder has the sign of the left operand" { assert calc(remainder, "-7", "2") == "-1" }
+test "functions: a negative divisor does not change the sign" { assert calc(remainder, "7", "-2") == "1" }
+test "functions: the remainder by 0 is NULL" { assert calc(remainder, "1", "0") == "NULL" }
+test "functions: NULL in arithmetic gives NULL" {
+    let all: Vec<str> = [calc(add, "NULL", "1"), calc(subtract, "1", "NULL"), calc(multiply, "NULL", "0"), calc(divide, "NULL", "0"), calc(remainder, "1", "NULL")]
+    assert std.text.join(all, " ") == "NULL NULL NULL NULL NULL"
+}
+test "functions: negation" { assert show_value(negate(val("-5"))) == "5" }
+test "functions: negation of NULL" { assert is_null(negate(.Null)) }
+test "functions: || joins texts" { assert calc(concat, "ab", "c") == "abc" }
+test "functions: || writes integers in decimal" { assert calc(concat, "-1", "2") == "-12" }
+test "functions: || with NULL is NULL" { assert calc(concat, "a", "NULL") == "NULL" }
+test "functions: LENGTH" { assert show_value(length(.Text("abc"))) == "3" }
+test "functions: LENGTH of the empty text" { assert show_value(length(.Text(""))) == "0" }
+test "functions: UPPER" { assert show_value(upper(.Text("aB1z"))) == "AB1Z" }
+test "functions: LOWER" { assert show_value(lower(.Text("aB1Z"))) == "ab1z" }
+test "functions: ABS" { assert show_value(absolute(.Int(-4))) == "4" }
+test "functions: SUBSTR counts from 1" { assert show_value(substr(.Text("hello"), .Int(2), .Int(3))) == "ell" }
+test "functions: SUBSTR stops at the end" { assert show_value(substr(.Text("hello"), .Int(4), .Int(9))) == "lo" }
+test "functions: SUBSTR past the end is empty" { assert show_value(substr(.Text("hi"), .Int(7), .Int(1))) == "" }
+test "functions: SUBSTR of length 0 is empty" { assert show_value(substr(.Text("hi"), .Int(1), .Int(0))) == "" }
+test "functions: NULL in a function gives NULL" {
+    assert is_null(length(.Null)) && is_null(upper(.Null)) && is_null(lower(.Null)) && is_null(absolute(.Null))
+}
+test "functions: NULL anywhere in SUBSTR gives NULL" {
+    assert is_null(substr(.Null, .Int(1), .Int(1))) && is_null(substr(.Text("a"), .Null, .Int(1))) && is_null(substr(.Text("a"), .Int(1), .Null))
+}
+test "functions: LIKE without wildcards is the whole text" { assert is_like("abc", "abc") && !is_like("abcd", "abc") }
+test "functions: LIKE matches letters in either case" { assert is_like("aBc", "AbC") }
+test "functions: LIKE _ is exactly one character" { assert is_like("abc", "a_c") && !is_like("ac", "a_c") }
+test "functions: LIKE % is any run" { assert is_like("abc", "%") && is_like("", "%") && is_like("abc", "a%c") && is_like("ac", "a%c") }
+test "functions: LIKE % goes back when needed" { assert is_like("abab", "%ab") && is_like("xaybaz", "%a_") && !is_like("aba", "%ab") }
+test "functions: LIKE of the empty pattern" { assert is_like("", "") && !is_like("a", "") }
+test "functions: LIKE with NULL is NULL" { assert calc(like, "NULL", "%") == "NULL" && calc(like, "a", "NULL") == "NULL" }

@@ -3,7 +3,15 @@ name = "taulu"
 version = "0.1.0"
 edition = "2021"
 publish = false
+# tests/*_test.rs are unit tests, included from the module tree in src/main.rs.
+autotests = false
 
 [dependencies]
+
+[profile.release]
+debug = false
+panic = "abort"
+codegen-units = 1
+lto = true
 
 [workspace]

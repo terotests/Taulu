@@ -1,0 +1,163 @@
+use ranger::prelude::*;
+
+use crate::value::*;
+
+fn ints(list: Vec<int>) -> Row {
+    let mut v: Vec<Value> = Vec::new();
+    for n in list {
+        v.push(Value::Int(n));
+    }
+    row(v)
+}
+
+#[test]
+fn null_prints_as_null() {
+    assert_eq!(show(&Value::Null), "NULL");
+}
+
+#[test]
+fn integers_print_in_decimal() {
+    assert_eq!(show(&Value::Int(-120)), "-120");
+}
+
+#[test]
+fn text_prints_as_it_is() {
+    assert_eq!(show(&text("O'Neil")), "O'Neil");
+}
+
+#[test]
+fn null_sorts_below_integers() {
+    assert_eq!(compare(&Value::Null, &Value::Int(-5)), -1);
+}
+
+#[test]
+fn null_sorts_below_the_empty_text() {
+    assert_eq!(compare(&text(""), &Value::Null), 1);
+}
+
+#[test]
+fn nulls_are_equal_in_sorting() {
+    assert_eq!(compare(&Value::Null, &Value::Null), 0);
+}
+
+#[test]
+fn integers_compare_by_value() {
+    assert_eq!(compare(&Value::Int(9), &Value::Int(10)), -1);
+}
+
+#[test]
+fn texts_compare_by_character_code() {
+    assert_eq!(compare(&text("Z"), &text("a")), -1);
+}
+
+#[test]
+fn numeric_texts_compare_as_texts() {
+    assert_eq!(compare(&text("10"), &text("9")), -1);
+}
+
+#[test]
+fn a_prefix_is_below_the_longer_text() {
+    assert_eq!(compare(&text("ab"), &text("abc")), -1);
+}
+
+#[test]
+fn zero_and_null_do_not_pass_a_condition() {
+    assert_eq!((is_true(&Value::Int(0)), is_true(&Value::Null), is_true(&Value::Int(-3))), (false, false, true));
+}
+
+#[test]
+fn and_follows_three_valued_logic() {
+    let v = vec![Value::Int(0), Value::Null, Value::Int(1)];
+    let mut got = String::new();
+    for a in v.iter() {
+        for b in v.iter() {
+            got.push_str(&show(&and(a, b)));
+            got.push(' ');
+        }
+    }
+    assert_eq!(got, "0 0 0 0 NULL NULL 0 NULL 1 ");
+}
+
+#[test]
+fn or_follows_three_valued_logic() {
+    let v = vec![Value::Int(0), Value::Null, Value::Int(1)];
+    let mut got = String::new();
+    for a in v.iter() {
+        for b in v.iter() {
+            got.push_str(&show(&or(a, b)));
+            got.push(' ');
+        }
+    }
+    assert_eq!(got, "0 NULL 1 NULL NULL 1 1 1 1 ");
+}
+
+#[test]
+fn not_turns_truth_and_keeps_null() {
+    assert_eq!((show(&not(&Value::Int(7))), show(&not(&Value::Int(0))), show(&not(&Value::Null))), ("0".to_string(), "1".to_string(), "NULL".to_string()));
+}
+
+#[test]
+fn equal_rows_have_equal_hashes() {
+    let a = row(vec![text("abc"), Value::Null, Value::Int(-7)]);
+    let b = row(vec![text("abc"), Value::Null, Value::Int(-7)]);
+    assert_eq!(hash_row(&a), hash_row(&b));
+}
+
+#[test]
+fn hashes_are_never_negative() {
+    assert!(hash(&Value::Int(-2147483648)) >= 0);
+}
+
+#[test]
+fn a_key_table_gives_equal_rows_one_number() {
+    let mut t = KeyTable::new();
+    t.add(&ints(vec![1, 2]));
+    t.add(&ints(vec![2, 1]));
+    assert_eq!((t.add(&ints(vec![1, 2])), t.len()), (0, 2));
+}
+
+#[test]
+fn a_key_table_treats_nulls_as_equal() {
+    let mut t = KeyTable::new();
+    t.add(&row(vec![Value::Null]));
+    assert!(!t.insert(&row(vec![Value::Null])));
+}
+
+#[test]
+fn a_key_table_does_not_find_what_is_not_there() {
+    let mut t = KeyTable::new();
+    t.add(&ints(vec![1]));
+    assert_eq!(t.find(&ints(vec![2])), -1);
+}
+
+#[test]
+fn a_key_table_finds_every_key_after_growing() {
+    let mut t = KeyTable::new();
+    for i in 0..1000 {
+        t.add(&ints(vec![i * 64]));
+    }
+    let mut wrong = 0;
+    for i in 0..1000 {
+        if t.find(&ints(vec![i * 64])) != i {
+            wrong += 1;
+        }
+    }
+    assert_eq!(wrong, 0);
+}
+
+#[test]
+fn sorting_keeps_the_order_of_equal_keys() {
+    let keys = vec![ints(vec![2]), ints(vec![1]), ints(vec![2]), ints(vec![1]), ints(vec![0])];
+    assert_eq!(sort_order(&keys, &vec![false]), vec![4, 1, 3, 0, 2]);
+}
+
+#[test]
+fn a_descending_key_turns_only_its_own_order() {
+    let keys = vec![ints(vec![1, 1]), ints(vec![2, 2]), ints(vec![2, 1])];
+    assert_eq!(sort_order(&keys, &vec![true, false]), vec![2, 1, 0]);
+}
+
+#[test]
+fn has_null_sees_a_null_in_any_place() {
+    assert_eq!((has_null(&row(vec![Value::Int(1), Value::Null])), has_null(&ints(vec![1]))), (true, false));
+}

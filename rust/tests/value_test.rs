@@ -1,0 +1,60 @@
+use super::*;
+
+fn int(i: i64) -> Value {
+    Value::Int(i)
+}
+
+const T: Option<bool> = Some(true);
+const F: Option<bool> = Some(false);
+
+case!(comparing_with_null_is_unknown, compare(&Value::Null, &int(1)), None);
+case!(comparing_two_nulls_is_unknown, compare(&Value::Null, &Value::Null), None);
+case!(ints_compare_by_number, compare(&int(9), &int(10)), Some(Ordering::Less));
+case!(texts_compare_by_character_code, compare(&Value::text("Z"), &Value::text("a")), Some(Ordering::Less));
+case!(a_prefix_is_below_the_longer_text, compare(&Value::text("ab"), &Value::text("abc")), Some(Ordering::Less));
+case!(null_sorts_below_everything, Value::Null < int(-5) && Value::Null < Value::text(""), true);
+case!(false_and_unknown_is_false, (and(F, None), and(None, F)), (F, F));
+case!(true_and_unknown_is_unknown, (and(T, None), and(None, T)), (None, None));
+case!(true_or_unknown_is_true, (or(T, None), or(None, T)), (T, T));
+case!(false_or_unknown_is_unknown, (or(F, None), or(None, F)), (None, None));
+case!(and_or_of_known_values, (and(T, T), and(T, F), or(F, F), or(F, T)), (T, F, F, T));
+case!(not_of_unknown_is_unknown, (not(None), not(T), not(F)), (None, F, T));
+case!(a_condition_holds_unless_zero_or_null, (int(-3).truth(), int(0).truth(), Value::Null.truth()), (T, F, None));
+case!(logic_gives_one_zero_and_null, [T, F, None].map(Value::from_truth), [int(1), int(0), Value::Null]);
+case!(text_form_of_values, format!("{} {} {}", Value::Null, int(-12), Value::text("a b")), "NULL -12 a b");
+case!(error_kinds_print_their_names, format!("{} {}", Error::Syntax, Error::Cardinality), "syntax cardinality");
+
+#[test]
+fn key_table_numbers_keys_in_order_and_finds_them() {
+    let mut keys = KeyTable::new(2);
+    let got = [[int(1), int(2)], [int(2), int(1)], [int(1), int(2)]].map(|k| keys.insert(&k));
+    assert_eq!(got, [(0, true), (1, true), (0, false)]);
+}
+
+#[test]
+fn key_table_holds_two_nulls_equal() {
+    let mut keys = KeyTable::new(1);
+    keys.insert(&[Value::Null]);
+    assert_eq!((keys.insert(&[Value::Null]), keys.find(&[Value::Null])), ((0, false), Some(0)));
+}
+
+#[test]
+fn key_table_keeps_int_and_text_apart() {
+    let mut keys = KeyTable::new(1);
+    keys.insert(&[int(1)]);
+    assert_eq!(keys.find(&[Value::text("1")]), None);
+}
+
+#[test]
+fn key_table_finds_all_keys_after_growing() {
+    let mut keys = KeyTable::new(1);
+    (0..5000).for_each(|i| assert_eq!(keys.insert(&[int(i * 64)]), (i as usize, true)));
+    assert!((0..5000).all(|i| keys.find(&[int(i * 64)]) == Some(i as usize)));
+    assert_eq!((keys.find(&[int(1)]), keys.len()), (None, 5000));
+}
+
+#[test]
+fn key_table_of_width_zero_has_one_key() {
+    let mut keys = KeyTable::new(0);
+    assert_eq!((keys.insert(&[]), keys.insert(&[])), ((0, true), (0, false)));
+}

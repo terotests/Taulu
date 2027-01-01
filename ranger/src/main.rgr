@@ -1,0 +1,14 @@
+; Runs input.sql of the current directory.
+Import "engine.rgr"
+
+class Main {
+  sfn main:void () {
+    def script@(optional):string (read_file "." "input.sql")
+    if (null? script) {
+      print "input.sql cannot be read"
+      return
+    }
+    def out:string (Engine.run((unwrap script)))
+    if (out != "") { print out }
+  }
+}

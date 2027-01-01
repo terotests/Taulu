@@ -1,0 +1,276 @@
+Import "../src/binder.rgr"
+
+class BinderTest {
+  sfn fixture:Fixture () {
+    def f:Fixture (new Fixture)
+    f.view("CREATE VIEW w (p, q) AS SELECT id, s FROM t")
+    f.view("CREATE VIEW broken AS SELECT a FROM dropped")
+    return f
+  }
+
+  ; The error of a statement, "ok" when there is none.
+  sfn error:string (sql:string) {
+    def f:Fixture (BinderTest.fixture())
+    def c:Catalog (unwrap f.cat)
+    def b:Binder (new Binder(c))
+    def st:Stmt (Fixture.parse(sql))
+    def none@(optional):Scope
+    def noCtes@(optional):CteDef
+    switch st.kind {
+      case SK.Bad { return "the test does not parse" }
+      case SK.Select {
+        def q:Query (unwrap st.query)
+        b.query(q none noCtes)
+      }
+      case SK.Insert { b.insert(st) }
+      case SK.Update { b.change(st) }
+      case SK.Delete { b.change(st) }
+      case SK.CreateTable { b.createTable(st) }
+      case SK.CreateView { b.createView(st) }
+      case SK.DropTable { b.drop(st) }
+      case SK.DropView { b.drop(st) }
+    }
+    if (b.error == "") { return "ok" }
+    return b.error
+  }
+  sfn is:void (t:Check sql:string expected:string) {
+    t.equal((sql + " gives " + expected) BinderTest.error(sql) expected)
+  }
+  sfn names:string (sql:string) {
+    def f:Fixture (BinderTest.fixture())
+    def p:QueryPlan (f.plan(sql))
+    return (join p.names "|")
+  }
+  sfn types:string (sql:string) {
+    def f:Fixture (BinderTest.fixture())
+    def p:QueryPlan (f.plan(sql))
+    def out:[string]
+    for p.types n:int i {
+      push out (to_string n)
+    }
+    return (join out "|")
+  }
+
+  sfn all:void (t:Check) {
+    BinderTest.outputs(t)
+    BinderTest.tables(t)
+    BinderTest.columns(t)
+    BinderTest.typeErrors(t)
+    BinderTest.aggregates(t)
+    BinderTest.arities(t)
+    BinderTest.windows(t)
+    BinderTest.plans(t)
+  }
+
+  sfn outputs:void (t:Check) {
+    t.equal("a column gives its name, other expressions ?" BinderTest.names("SELECT ID, t.g, id + 1, 'x' FROM t") "id|g|?|?")
+    t.equal("an alias names its column in lower case" BinderTest.names("SELECT id + 1 AS Next, g H FROM t") "next|h")
+    t.equal("* gives all columns in the order of FROM" BinderTest.names("SELECT * FROM t, u") "id|g|s|k|v")
+    t.equal("name.* gives the columns of one source" BinderTest.names("SELECT x.*, 1 FROM t, u x") "k|v|?")
+    t.equal("a set operation is named by the first SELECT" BinderTest.names("SELECT id FROM t UNION SELECT k AS z FROM u") "id")
+    t.equal("the columns of a view have its names" BinderTest.names("SELECT * FROM w") "p|q")
+    t.equal("the columns of WITH have the names of the list" BinderTest.names("WITH a (m) AS (SELECT 1) SELECT * FROM a") "m")
+    t.equal("the columns of WITH have the names of the query" BinderTest.names("WITH a AS (SELECT 1, 2 b) SELECT * FROM a") "?|b")
+    t.equal("a window function is named ?" BinderTest.names("SELECT COUNT(*) OVER () FROM t") "?")
+    t.equal("NULL and what can only be NULL is untyped" BinderTest.types("SELECT NULL, CASE WHEN 1 THEN NULL END, COALESCE(NULL, NULL), (SELECT NULL), NULLIF(NULL, 1)") "0|0|0|0|0")
+    t.equal("a known result gives the type" BinderTest.types("SELECT CASE WHEN 1 THEN NULL ELSE 'a' END, COALESCE(NULL, 1), 1 || 2, -NULL, MIN(s) FROM t") "2|1|2|1|2")
+    t.equal("set operations take the type that is known" BinderTest.types("SELECT NULL UNION SELECT 'a'") "2")
+  }
+
+  sfn tables:void (t:Check) {
+    BinderTest.is(t "SELECT 1 FROM nope" "table")
+    BinderTest.is(t "SELECT nope.* FROM t" "table")
+    BinderTest.is(t "SELECT nope.id FROM t" "table")
+    BinderTest.is(t "SELECT t.id FROM t x" "table")
+    BinderTest.is(t "CREATE TABLE T (a INT)" "table")
+    BinderTest.is(t "CREATE TABLE w (a INT)" "table")
+    BinderTest.is(t "CREATE VIEW t AS SELECT 1" "table")
+    BinderTest.is(t "CREATE VIEW w AS SELECT 1" "table")
+    BinderTest.is(t "CREATE VIEW x AS SELECT 1 FROM nope" "table")
+    BinderTest.is(t "DROP TABLE nope" "table")
+    BinderTest.is(t "DROP TABLE w" "table")
+    BinderTest.is(t "DROP VIEW t" "table")
+    BinderTest.is(t "DROP VIEW w" "ok")
+    BinderTest.is(t "INSERT INTO nope VALUES (1)" "table")
+    BinderTest.is(t "INSERT INTO w VALUES (1, 'a')" "table")
+    BinderTest.is(t "UPDATE w SET p = 1" "table")
+    BinderTest.is(t "DELETE FROM w" "table")
+    BinderTest.is(t "SELECT 1 FROM broken" "table")
+    BinderTest.is(t "SELECT 1 FROM (SELECT 1 FROM nope) x" "table")
+    BinderTest.is(t "SELECT 1 FROM t x, (SELECT x.id) y" "table")
+    BinderTest.is(t "WITH a AS (SELECT 1), a AS (SELECT 2) SELECT 1" "table")
+    BinderTest.is(t "WITH a AS (SELECT * FROM a) SELECT 1" "table")
+    BinderTest.is(t "WITH a AS (SELECT * FROM b), b AS (SELECT 1) SELECT 1" "table")
+    BinderTest.is(t "WITH t AS (SELECT * FROM t) SELECT id FROM t" "ok")
+    BinderTest.is(t "WITH t AS (SELECT 1 z) SELECT p FROM w" "ok")
+    BinderTest.is(t "SELECT (WITH a AS (SELECT t.id) SELECT * FROM a) FROM t" "table")
+    BinderTest.is(t "WITH a AS (SELECT 1 z) SELECT (WITH b AS (SELECT z FROM a) SELECT z FROM b)" "ok")
+  }
+
+  sfn columns:void (t:Check) {
+    BinderTest.is(t "SELECT nope FROM t" "column")
+    BinderTest.is(t "SELECT t.nope FROM t" "column")
+    BinderTest.is(t "SELECT id" "column")
+    BinderTest.is(t "SELECT id FROM t, t x" "column")
+    BinderTest.is(t "SELECT x.id FROM t, t x" "ok")
+    BinderTest.is(t "SELECT 1 FROM t WHERE (SELECT id FROM u)" "ok")
+    BinderTest.is(t "SELECT 1 FROM t, t x WHERE EXISTS (SELECT id FROM u)" "column")
+    BinderTest.is(t "SELECT 1 FROM t WHERE EXISTS (SELECT t.v FROM u t)" "ok")
+    BinderTest.is(t "SELECT 1 FROM t WHERE EXISTS (SELECT t.id FROM u t)" "column")
+    BinderTest.is(t "SELECT 1 FROM t JOIN u ON v = g JOIN w ON p = v" "ok")
+    BinderTest.is(t "SELECT 1 FROM t JOIN u ON p = g JOIN w ON p = v" "column")
+    BinderTest.is(t "SELECT id + 1 AS z FROM t WHERE z = 1" "column")
+    BinderTest.is(t "SELECT id + 1 AS z FROM t ORDER BY z" "ok")
+    BinderTest.is(t "SELECT id + 1 AS z FROM t ORDER BY z + 1" "column")
+    BinderTest.is(t "SELECT id AS z FROM t ORDER BY g, id" "ok")
+    BinderTest.is(t "INSERT INTO t (id, nope) VALUES (1, 2)" "column")
+    BinderTest.is(t "INSERT INTO t (id) VALUES (g)" "column")
+    BinderTest.is(t "UPDATE t SET nope = 1" "column")
+    BinderTest.is(t "UPDATE t SET g = nope" "column")
+    BinderTest.is(t "DELETE FROM t WHERE nope" "column")
+    BinderTest.is(t "WITH a AS (SELECT nope FROM t) SELECT 1" "column")
+    BinderTest.is(t "CREATE VIEW x AS SELECT nope FROM t" "column")
+  }
+
+  sfn typeErrors:void (t:Check) {
+    BinderTest.is(t "SELECT s + 1 FROM t" "type")
+    BinderTest.is(t "SELECT -s FROM t" "type")
+    BinderTest.is(t "SELECT NULL + 1, s || 1 FROM t" "ok")
+    BinderTest.is(t "SELECT s = 1 FROM t" "type")
+    BinderTest.is(t "SELECT s = NULL FROM t" "ok")
+    BinderTest.is(t "SELECT id BETWEEN 1 AND 'a' FROM t" "type")
+    BinderTest.is(t "SELECT id IN (1, 'a') FROM t" "type")
+    BinderTest.is(t "SELECT id IN (SELECT s FROM t) FROM t" "type")
+    BinderTest.is(t "SELECT id LIKE 'a' FROM t" "type")
+    BinderTest.is(t "SELECT NOT s FROM t" "type")
+    BinderTest.is(t "SELECT 1 AND s FROM t" "type")
+    BinderTest.is(t "SELECT CASE WHEN s THEN 1 END FROM t" "type")
+    BinderTest.is(t "SELECT CASE WHEN 1 THEN 1 ELSE 'a' END" "type")
+    BinderTest.is(t "SELECT CASE id WHEN 'a' THEN 1 END FROM t" "type")
+    BinderTest.is(t "SELECT LENGTH(1)" "type")
+    BinderTest.is(t "SELECT ABS('a')" "type")
+    BinderTest.is(t "SELECT SUBSTR('a', 'b', 1)" "type")
+    BinderTest.is(t "SELECT COALESCE(1, 'a')" "type")
+    BinderTest.is(t "SELECT NULLIF(1, 'a')" "type")
+    BinderTest.is(t "SELECT SUM(s) FROM t" "type")
+    BinderTest.is(t "SELECT AVG(s) FROM t" "type")
+    BinderTest.is(t "SELECT 1 FROM t WHERE s" "type")
+    BinderTest.is(t "SELECT 1 FROM t JOIN u ON s" "type")
+    BinderTest.is(t "SELECT 1 FROM t JOIN u ON s = k" "type")
+    BinderTest.is(t "SELECT 1 FROM t HAVING 'a'" "type")
+    BinderTest.is(t "SELECT 1 UNION SELECT 'a'" "type")
+    BinderTest.is(t "SELECT 1 UNION SELECT NULL UNION SELECT 'a'" "type")
+    BinderTest.is(t "INSERT INTO t VALUES ('a', 1, 'b')" "type")
+    BinderTest.is(t "INSERT INTO t (id) SELECT s FROM t" "type")
+    BinderTest.is(t "UPDATE t SET s = 1" "type")
+    BinderTest.is(t "UPDATE t SET s = NULL" "ok")
+    BinderTest.is(t "DELETE FROM t WHERE s" "type")
+    BinderTest.is(t "CREATE TABLE x (a INT DEFAULT 'a')" "type")
+    BinderTest.is(t "WITH RECURSIVE r AS (SELECT 1 UNION ALL SELECT 'a' FROM r) SELECT 1" "type")
+  }
+
+  sfn aggregates:void (t:Check) {
+    BinderTest.is(t "SELECT 1 FROM t WHERE COUNT(*) > 1" "aggregate")
+    BinderTest.is(t "SELECT 1 FROM t JOIN u ON SUM(k) = 1" "aggregate")
+    BinderTest.is(t "SELECT 1 FROM t GROUP BY SUM(id)" "aggregate")
+    BinderTest.is(t "SELECT SUM(COUNT(*)) FROM t" "aggregate")
+    BinderTest.is(t "SELECT SUM((SELECT COUNT(*) FROM u WHERE k = id)) FROM t" "ok")
+    BinderTest.is(t "SELECT id, COUNT(*) FROM t" "aggregate")
+    BinderTest.is(t "SELECT s FROM t GROUP BY g" "aggregate")
+    BinderTest.is(t "SELECT g + 1, t.g FROM t GROUP BY g" "ok")
+    BinderTest.is(t "SELECT * FROM t GROUP BY id" "aggregate")
+    BinderTest.is(t "SELECT g FROM t GROUP BY g HAVING s = 'a'" "aggregate")
+    BinderTest.is(t "SELECT id FROM t HAVING 1" "aggregate")
+    BinderTest.is(t "SELECT id FROM t ORDER BY COUNT(*)" "aggregate")
+    BinderTest.is(t "SELECT g FROM t GROUP BY g ORDER BY SUM(id), g" "ok")
+    BinderTest.is(t "SELECT (SELECT MAX(v) FROM u WHERE k = g) FROM t GROUP BY g" "ok")
+    BinderTest.is(t "SELECT (SELECT MAX(v) FROM u WHERE k = id) FROM t GROUP BY g" "aggregate")
+    BinderTest.is(t "UPDATE t SET g = MAX(id)" "aggregate")
+    BinderTest.is(t "DELETE FROM t WHERE MAX(id) = id" "aggregate")
+    BinderTest.is(t "INSERT INTO t VALUES (COUNT(*), 1, 'a')" "aggregate")
+  }
+
+  sfn arities:void (t:Check) {
+    BinderTest.is(t "INSERT INTO t VALUES (1)" "arity")
+    BinderTest.is(t "INSERT INTO t VALUES (1, 2, 'a'), (1, 2)" "arity")
+    BinderTest.is(t "INSERT INTO t (id) SELECT 1, 2" "arity")
+    BinderTest.is(t "SELECT 1 UNION SELECT 1, 2" "arity")
+    BinderTest.is(t "SELECT (SELECT 1, 2)" "arity")
+    BinderTest.is(t "SELECT 1 IN (SELECT 1, 2)" "arity")
+    BinderTest.is(t "SELECT EXISTS (SELECT 1, 2)" "ok")
+    BinderTest.is(t "SELECT LENGTH()" "arity")
+    BinderTest.is(t "SELECT UPPER('a', 'b')" "arity")
+    BinderTest.is(t "SELECT SUBSTR('a', 1)" "arity")
+    BinderTest.is(t "SELECT COALESCE(1)" "arity")
+    BinderTest.is(t "SELECT NULLIF(1)" "arity")
+    BinderTest.is(t "SELECT COUNT(id, g) FROM t" "arity")
+    BinderTest.is(t "SELECT MAX() FROM t" "arity")
+    BinderTest.is(t "SELECT id FROM t ORDER BY 2" "arity")
+    BinderTest.is(t "SELECT id FROM t ORDER BY 0" "arity")
+    BinderTest.is(t "SELECT id FROM t UNION SELECT 1 ORDER BY 2" "arity")
+    BinderTest.is(t "SELECT id FROM t ORDER BY 1 + 1" "ok")
+    BinderTest.is(t "WITH a (x, y) AS (SELECT 1) SELECT 1" "arity")
+    BinderTest.is(t "CREATE VIEW x (a) AS SELECT 1, 2" "arity")
+    BinderTest.is(t "WITH RECURSIVE r AS (SELECT 1 UNION ALL SELECT 1, 2 FROM r) SELECT 1" "arity")
+  }
+
+  sfn windows:void (t:Check) {
+    BinderTest.is(t "SELECT 1 FROM t WHERE RANK() OVER () = 1" "aggregate")
+    BinderTest.is(t "SELECT 1 FROM t JOIN u ON RANK() OVER () = 1" "aggregate")
+    BinderTest.is(t "SELECT 1 FROM t GROUP BY RANK() OVER ()" "aggregate")
+    BinderTest.is(t "SELECT 1 FROM t HAVING RANK() OVER () = 1" "aggregate")
+    BinderTest.is(t "UPDATE t SET g = RANK() OVER ()" "aggregate")
+    BinderTest.is(t "INSERT INTO t VALUES (RANK() OVER (), 1, 'a')" "aggregate")
+    BinderTest.is(t "SELECT SUM(RANK() OVER ()) FROM t" "aggregate")
+    BinderTest.is(t "SELECT SUM(RANK() OVER ()) OVER () FROM t" "aggregate")
+    BinderTest.is(t "SELECT RANK() OVER (ORDER BY RANK() OVER ()) FROM t" "aggregate")
+    BinderTest.is(t "SELECT RANK() OVER (ORDER BY SUM(id)) FROM t GROUP BY g" "ok")
+    BinderTest.is(t "SELECT RANK() OVER (ORDER BY id) FROM t GROUP BY g" "aggregate")
+    BinderTest.is(t "SELECT id, SUM(id) OVER () FROM t" "ok")
+    BinderTest.is(t "SELECT id z, RANK() OVER (ORDER BY z) FROM t" "column")
+    BinderTest.is(t "SELECT RANK() OVER (ORDER BY 9) FROM t" "ok")
+    BinderTest.is(t "SELECT id FROM t ORDER BY RANK() OVER (ORDER BY s)" "ok")
+    BinderTest.is(t "SELECT RANK(1) OVER () FROM t" "arity")
+    BinderTest.is(t "SELECT NTILE() OVER () FROM t" "arity")
+    BinderTest.is(t "SELECT LAG() OVER () FROM t" "arity")
+    BinderTest.is(t "SELECT LEAD(id, 1, 2, 3) OVER () FROM t" "arity")
+    BinderTest.is(t "SELECT FIRST_VALUE(id, 1) OVER () FROM t" "arity")
+    BinderTest.is(t "SELECT SUM(id, 1) OVER () FROM t" "arity")
+    BinderTest.is(t "SELECT SUM(s) OVER () FROM t" "type")
+    BinderTest.is(t "SELECT LAG(id, 1, 'a') OVER () FROM t" "type")
+    BinderTest.is(t "SELECT MAX(s) OVER (PARTITION BY s ORDER BY id) FROM t" "ok")
+  }
+
+  ; How the sources are found: "u" by a UNIQUE column, "h" by hashing, "-" read.
+  sfn access:string (sql:string) {
+    def f:Fixture (BinderTest.fixture())
+    def p:QueryPlan (f.plan(sql))
+    def s:SelectPlan (itemAt p.selects 0)
+    def out:string ""
+    for s.sources sp:SourcePlan i {
+      def how:string "-"
+      if ((array_length sp.probe) > 0) { how = "h" }
+      if (sp.uniqueKey >= 0) { how = "u" }
+      out = (out + how)
+    }
+    return out
+  }
+  sfn plans:void (t:Check) {
+    t.equal("a key equal to a value is looked up" BinderTest.access("SELECT 1 FROM t WHERE 3 = id AND g > 1") "u")
+    t.equal("an equality in ON hashes" BinderTest.access("SELECT 1 FROM u JOIN u x ON u.k = x.v") "-h")
+    t.equal("an equality in WHERE hashes" BinderTest.access("SELECT 1 FROM u, u x WHERE u.k = x.v") "-h")
+    t.equal("an equality of LEFT JOIN hashes" BinderTest.access("SELECT 1 FROM u LEFT JOIN u x ON u.k = x.v AND x.k > 1") "-h")
+    t.equal("WHERE after LEFT JOIN is no key of it" BinderTest.access("SELECT 1 FROM u LEFT JOIN u x ON 1 WHERE u.k = x.v") "--")
+    t.equal("sources are put in an order that joins by keys" BinderTest.access("SELECT 1 FROM u a, u b, u c WHERE a.k = c.k AND c.v = b.v") "-hh")
+    t.equal("other comparisons read" BinderTest.access("SELECT 1 FROM t WHERE id >= 3") "-")
+    def f:Fixture (BinderTest.fixture())
+    def p:QueryPlan (f.plan("SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE k = id) AND EXISTS (SELECT 1 FROM u)"))
+    def s:SelectPlan (itemAt p.selects 0)
+    def a:PExpr (itemAt s.filters 0)
+    def b:PExpr (itemAt s.filters 1)
+    def qa:QueryPlan (unwrap a.query)
+    def qb:QueryPlan (unwrap b.query)
+    t.yes("a subquery with an outer column is correlated" qa.correlated)
+    t.no("a subquery without one is not" qb.correlated)
+  }
+}

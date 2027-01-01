@@ -1,0 +1,58 @@
+namespace taulu
+
+/// The printed result with `/` between its lines.
+priv fn printed(script: str) -> str { std.text.join(run(script).trim().split("\n"), "/") }
+
+/// What the statements after `CREATE TABLE t (id INT PRIMARY KEY, a INT DEFAULT 7, b TEXT UNIQUE)` with two rows print.
+priv fn after_setup(script: str) -> str {
+    let all = printed("CREATE TABLE t (id INT PRIMARY KEY, a INT DEFAULT 7, b TEXT UNIQUE); INSERT INTO t VALUES (1, 10, 'x'), (2, NULL, NULL); $script")
+    all.replace("ok/inserted 2/", "")
+}
+
+priv const DUMP: str = "SELECT * FROM t ORDER BY id;"
+
+test "engine: an empty script prints nothing" { assert run(" ; -- x\n;") == "" }
+test "engine: a query prints header, rows and count" { assert run("SELECT 1 AS a, NULL, 'x|y';") == "a|?|?\n1|NULL|x|y\n(1 rows)\n" }
+test "engine: no rows" { assert after_setup("SELECT id FROM t WHERE 0;") == "id/(0 rows)" }
+test "engine: INSERT names its columns in any order" { assert after_setup("INSERT INTO t (b, id) VALUES ('q', 3); SELECT * FROM t WHERE id = 3;") == "inserted 1/id|a|b/3|7|q/(1 rows)" }
+test "engine: a column without default gets NULL" { assert after_setup("INSERT INTO t (id) VALUES (3); SELECT b FROM t WHERE id = 3;") == "inserted 1/b/NULL/(1 rows)" }
+test "engine: INSERT SELECT reads the table as it was" { assert after_setup("INSERT INTO t (id) SELECT id + 2 FROM t; SELECT COUNT(*) FROM t;") == "inserted 2/?/4/(1 rows)" }
+test "engine: INSERT takes a query with WITH" { assert after_setup("INSERT INTO t (id) WITH w AS (SELECT 5 n) SELECT n FROM w;") == "inserted 1" }
+test "engine: UPDATE counts the rows that matched" { assert after_setup("UPDATE t SET a = a WHERE id > 0;") == "updated 2" }
+test "engine: UPDATE may shift a key" { assert after_setup("UPDATE t SET id = id + 1; SELECT id FROM t ORDER BY id;") == "updated 2/id/2/3/(2 rows)" }
+test "engine: UPDATE reads the old values" { assert after_setup("UPDATE t SET id = a, a = id WHERE id = 1; $DUMP") == "updated 1/id|a|b/2|NULL|NULL/10|1|x/(2 rows)" }
+test "engine: UPDATE subqueries see the old data" { assert after_setup("UPDATE t SET a = (SELECT MAX(id) FROM t), id = id + 5; $DUMP") == "updated 2/id|a|b/6|2|x/7|2|NULL/(2 rows)" }
+test "engine: DELETE sees the old data" { assert after_setup("DELETE FROM t WHERE id >= (SELECT MAX(id) FROM t) OR id = 1; $DUMP") == "deleted 2/id|a|b/(0 rows)" }
+test "engine: a correlated DELETE" { assert after_setup("DELETE FROM t WHERE EXISTS (SELECT 1 FROM t x WHERE x.id = t.id + 1);") == "deleted 1" }
+test "engine: a failed statement changes nothing" { assert after_setup("INSERT INTO t VALUES (3, 1, 'n'), (1, 1, 'm'); UPDATE t SET id = 1; $DUMP") == "error: constraint/error: constraint/id|a|b/1|10|x/2|NULL|NULL/(2 rows)" }
+test "engine: cardinality in UPDATE changes nothing" { assert after_setup("UPDATE t SET a = (SELECT id FROM t); SELECT a FROM t WHERE id = 1;") == "error: cardinality/a/10/(1 rows)" }
+test "engine: ROLLBACK undoes everything since BEGIN" {
+    assert after_setup("BEGIN; DELETE FROM t; CREATE TABLE n (a INT); DROP TABLE t; ROLLBACK; $DUMP SELECT 1 FROM n;") == "ok/deleted 2/ok/ok/ok/id|a|b/1|10|x/2|NULL|NULL/(2 rows)/error: table"
+}
+test "engine: a failed statement does not end the transaction" { assert after_setup("BEGIN; SELECT nope; DELETE FROM t; ROLLBACK; SELECT COUNT(*) FROM t;") == "ok/error: column/deleted 2/ok/?/2/(1 rows)" }
+test "engine: COMMIT ends the transaction" { assert after_setup("BEGIN; DELETE FROM t; COMMIT; ROLLBACK; SELECT COUNT(*) FROM t;") == "ok/deleted 2/ok/error: transaction/?/0/(1 rows)" }
+test "engine: transaction errors" { assert printed("COMMIT; ROLLBACK; BEGIN; BEGIN;") == "error: transaction/error: transaction/ok/error: transaction" }
+test "engine: a syntax error skips to the next statement" { assert printed("SELECT 'a;b' FROM; SELECT 1;") == "error: syntax/?/1/(1 rows)" }
+test "engine: errors are found without rows" { assert printed("CREATE TABLE e (a INT); SELECT a + 'x' FROM e;") == "ok/error: type" }
+test "engine: a view sees the data of the moment" { assert after_setup("CREATE VIEW v AS SELECT COUNT(*) n FROM t; DELETE FROM t WHERE id = 1; SELECT * FROM v;") == "ok/deleted 1/n/1/(1 rows)" }
+test "engine: a view may use a view" { assert after_setup("CREATE VIEW v AS SELECT id FROM t; CREATE VIEW w (z) AS SELECT id * 2 FROM v; SELECT * FROM w ORDER BY z;") == "ok/ok/z/2/4/(2 rows)" }
+test "engine: a view is checked when it is created" { assert after_setup("CREATE VIEW v AS SELECT nope FROM t; SELECT * FROM v;") == "error: column/error: table" }
+test "engine: a dropped view comes back with ROLLBACK" { assert after_setup("CREATE VIEW v AS SELECT 1 x; BEGIN; DROP VIEW v; SELECT * FROM v; ROLLBACK; SELECT * FROM v;") == "ok/ok/ok/error: table/ok/x/1/(1 rows)" }
+test "engine: names are case-insensitive" { assert printed("CREATE TABLE Tab (Col INT); insert into TAB values (1); Select cOL From tAB Where TAB.COL = 1;") == "ok/inserted 1/col/1/(1 rows)" }
+test "engine: a chain of 1000 operators" {
+    let s = "SELECT 1"
+    for _ in 0..1000 { s.push(" + 1") }
+    assert printed(s) == "?/1001/(1 rows)"
+}
+test "engine: expressions nested 300 deep" {
+    let s = "SELECT "
+    for _ in 0..300 { s.push("(1 + ") }
+    s.push("0")
+    for _ in 0..300 { s.push(")") }
+    assert printed(s) == "?/300/(1 rows)"
+}
+test "engine: a join and a correlated lookup over 20000 rows are not quadratic" {
+    let s = "CREATE TABLE b (id INT PRIMARY KEY, x INT); INSERT INTO b WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 20000) SELECT n, 20001 - n FROM r;"
+    s.push("SELECT COUNT(*) FROM b JOIN b c ON b.x = c.x; SELECT SUM((SELECT c.x FROM b c WHERE c.id = b.x)) FROM b;")
+    assert printed(s) == "ok/inserted 20000/?/20000/(1 rows)/?/200010000/(1 rows)"
+}

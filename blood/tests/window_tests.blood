@@ -1,0 +1,70 @@
+namespace taulu
+
+/// What a window function gives for the rows of `w (k, g, x)` in order of `k`:
+/// (1, 1, 10) (2, 1, NULL) (3, 1, 10) (4, 2, 5) (5, 1, 20).
+priv fn win(call: str) -> str fails { SqlError } {
+    let db = Catalog.new()
+    make_table(mut db, "CREATE TABLE w (k INT, g INT, x INT)", "1|1|10;2|1|NULL;3|1|10;4|2|5;5|1|20")?
+    let b = Binder.new()
+    let plan = bind_query(mut b, db, parse_query("SELECT $call FROM w")?)?
+    let rows = db.tables[0].rows.clone()
+    let run = Run.new(b.common)
+    add_window(plan.first.wins[0], mut rows, db, mut run)?
+    std.text.join(rows.map { r => show_value(r[3]) }, " ")
+}
+
+test "window: ROW_NUMBER" { assert win("ROW_NUMBER() OVER (ORDER BY k DESC)")? == "5 4 3 2 1" }
+test "window: ROW_NUMBER starts again in each partition" { assert win("ROW_NUMBER() OVER (PARTITION BY g ORDER BY k)")? == "1 2 3 1 4" }
+test "window: RANK leaves gaps" { assert win("RANK() OVER (ORDER BY x)")? == "3 1 3 2 5" }
+test "window: DENSE_RANK leaves none" { assert win("DENSE_RANK() OVER (ORDER BY x)")? == "3 1 3 2 4" }
+test "window: NULL sorts last with DESC" { assert win("RANK() OVER (ORDER BY x DESC)")? == "2 5 2 4 1" }
+test "window: RANK without ORDER BY is 1" { assert win("RANK() OVER ()")? == "1 1 1 1 1" }
+test "window: ORDER BY an integer is a constant" { assert win("RANK() OVER (ORDER BY 1)")? == "1 1 1 1 1" }
+test "window: ORDER BY two keys" { assert win("ROW_NUMBER() OVER (ORDER BY g DESC, x DESC, k)")? == "3 5 4 1 2" }
+test "window: NULLs are one partition" { assert win("COUNT(*) OVER (PARTITION BY NULLIF(x, 10))")? == "3 3 3 1 1" }
+test "window: NTILE makes the first groups larger" { assert win("NTILE(3) OVER (ORDER BY k)")? == "1 1 2 2 3" }
+test "window: NTILE with more groups than rows" { assert win("NTILE(9) OVER (ORDER BY k)")? == "1 2 3 4 5" }
+test "window: NTILE(1)" { assert win("NTILE(1) OVER (ORDER BY k)")? == "1 1 1 1 1" }
+test "window: LAG" { assert win("LAG(k) OVER (ORDER BY k)")? == "NULL 1 2 3 4" }
+test "window: LAG by more than one" { assert win("LAG(k, 2) OVER (ORDER BY k)")? == "NULL NULL 1 2 3" }
+test "window: LAG by 0 is the row itself" { assert win("LAG(k, 0) OVER (ORDER BY k)")? == "1 2 3 4 5" }
+test "window: the default of LAG is of the current row" { assert win("LAG(k, 1, 0 - k) OVER (PARTITION BY g ORDER BY k)")? == "-1 1 2 -4 3" }
+test "window: LAG gives NULL of a row, not the default" { assert win("LAG(x, 1, 0) OVER (ORDER BY k)")? == "0 10 NULL 10 5" }
+test "window: LEAD" { assert win("LEAD(k) OVER (ORDER BY k)")? == "2 3 4 5 NULL" }
+test "window: LEAD stays in its partition" { assert win("LEAD(k, 1, 0) OVER (PARTITION BY g ORDER BY k)")? == "2 3 5 0 0" }
+
+test "window: without ORDER BY the frame is the partition" { assert win("SUM(x) OVER (PARTITION BY g)")? == "40 40 40 5 40" }
+test "window: with ORDER BY the frame ends at the last peer" { assert win("SUM(x) OVER (ORDER BY x)")? == "25 NULL 25 5 45" }
+test "window: COUNT(*) counts all rows" { assert win("COUNT(*) OVER (ORDER BY k)")? == "1 2 3 4 5" }
+test "window: COUNT of a value skips NULL" { assert win("COUNT(x) OVER (ORDER BY k)")? == "1 1 2 3 4" }
+test "window: AVG skips NULL and truncates" { assert win("AVG(x) OVER (ORDER BY k)")? == "10 10 10 8 11" }
+test "window: MIN" { assert win("MIN(x) OVER (ORDER BY k)")? == "10 10 10 5 5" }
+test "window: MAX" { assert win("MAX(x) OVER (ORDER BY k)")? == "10 10 10 10 20" }
+test "window: FIRST_VALUE does not skip NULL" { assert win("FIRST_VALUE(x) OVER (ORDER BY x)")? == "NULL NULL NULL NULL NULL" }
+test "window: LAST_VALUE ends at the current row" { assert win("LAST_VALUE(x) OVER (ORDER BY k)")? == "10 NULL 10 5 20" }
+test "window: LAST_VALUE of the whole partition" { assert win("LAST_VALUE(k) OVER (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)")? == "5 5 5 5 5" }
+
+test "window: ROWS do not include later peers" { assert win("COUNT(*) OVER (ORDER BY g ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)")? == "1 2 3 5 4" }
+test "window: a frame around the current row" { assert win("SUM(k) OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING)")? == "3 6 9 12 9" }
+test "window: a frame to the end" { assert win("SUM(k) OVER (ORDER BY k ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)")? == "15 14 12 9 5" }
+test "window: a frame before the current row" { assert win("SUM(k) OVER (ORDER BY k ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING)")? == "NULL 1 3 5 7" }
+test "window: a frame after the current row" { assert win("MIN(k) OVER (ORDER BY k ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING)")? == "2 3 4 5 NULL" }
+test "window: a frame of the current row" { assert win("MAX(x) OVER (ORDER BY k ROWS BETWEEN CURRENT ROW AND CURRENT ROW)")? == "10 NULL 10 5 20" }
+test "window: a moving MAX forgets what left the frame" { assert win("MAX(0 - k) OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)")? == "-1 -1 -2 -3 -4" }
+test "window: an empty frame gives COUNT 0" { assert win("COUNT(*) OVER (ORDER BY k ROWS BETWEEN 2 PRECEDING AND 5 PRECEDING)")? == "0 0 0 0 0" }
+test "window: an empty frame gives NULL to the others" {
+    for f in ["SUM", "AVG", "MIN", "MAX", "FIRST_VALUE", "LAST_VALUE"] {
+        assert win("$f(k) OVER (ORDER BY k ROWS BETWEEN 2 PRECEDING AND 5 PRECEDING)")? == "NULL NULL NULL NULL NULL"
+    }
+}
+test "window: a frame changes nothing for RANK" { assert win("RANK() OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING)")? == "3 1 3 2 5" }
+test "window: a frame changes nothing for LAG" { assert win("LAG(k) OVER (ORDER BY k ROWS BETWEEN CURRENT ROW AND CURRENT ROW)")? == "NULL 1 2 3 4" }
+test "window: no rows" {
+    let b = Binder.new()
+    let db = sample_db()?
+    let plan = bind_query(mut b, db, parse_query("SELECT SUM(a) OVER () FROM t")?)?
+    let rows: Vec<Vec<Value>> = []
+    let run = Run.new(b.common)
+    add_window(plan.first.wins[0], mut rows, db, mut run)?
+    assert rows.is_empty()
+}

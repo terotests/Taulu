@@ -1,0 +1,116 @@
+Import "../src/eval.rgr"
+
+class EvalTest {
+  ; The value of an expression for the row (x 5, y NULL, s 'b') of a table r.
+  sfn value:string (sql:string) {
+    def f:Fixture (new Fixture)
+    def c:Catalog (unwrap f.cat)
+    def r:Table (Fixture.table("CREATE TABLE r (x INT, y INT, s TEXT)"))
+    c.addTable(r)
+    Fixture.fill(c r "5,,b")
+    def q:QueryPlan (f.plan(("SELECT " + sql + " FROM r")))
+    def s:SelectPlan (itemAt q.selects 0)
+    def none@(optional):Env
+    def rn:Run (new Run)
+    def v:Value (Evaluator.value(rn (itemAt s.items 0) Exec.envFor((itemAt r.rows 0) none)))
+    if (rn.error != "") { return rn.error }
+    return Val.show(v)
+  }
+  sfn is:void (t:Check sql:string expected:string) {
+    t.equal((sql + " is " + expected) EvalTest.value(sql) expected)
+  }
+
+  sfn all:void (t:Check) {
+    EvalTest.is(t "x" "5")
+    EvalTest.is(t "x * 2 - 1" "9")
+    EvalTest.is(t "-x" "-5")
+    EvalTest.is(t "s || x" "b5")
+    EvalTest.is(t "x = 5" "1")
+    EvalTest.is(t "x < 5" "0")
+
+    EvalTest.is(t "y + 1" "NULL")
+    EvalTest.is(t "1 - y" "NULL")
+    EvalTest.is(t "y * 0" "NULL")
+    EvalTest.is(t "y / 2" "NULL")
+    EvalTest.is(t "y % 2" "NULL")
+    EvalTest.is(t "-y" "NULL")
+    EvalTest.is(t "s || y" "NULL")
+    EvalTest.is(t "y = y" "NULL")
+    EvalTest.is(t "y <> 1" "NULL")
+    EvalTest.is(t "y < 1" "NULL")
+    EvalTest.is(t "1 >= y" "NULL")
+    EvalTest.is(t "NOT y" "NULL")
+    EvalTest.is(t "y AND 1" "NULL")
+    EvalTest.is(t "y AND 0" "0")
+    EvalTest.is(t "0 AND y" "0")
+    EvalTest.is(t "y OR 1" "1")
+    EvalTest.is(t "1 OR y" "1")
+    EvalTest.is(t "y OR 0" "NULL")
+    EvalTest.is(t "NULL LIKE s" "NULL")
+    EvalTest.is(t "s LIKE NULL" "NULL")
+    EvalTest.is(t "y IS NULL" "1")
+    EvalTest.is(t "x IS NULL" "0")
+    EvalTest.is(t "y IS NOT NULL" "0")
+    EvalTest.is(t "7 AND -1" "1")
+    EvalTest.is(t "NOT 7" "0")
+
+    EvalTest.is(t "x BETWEEN 5 AND 5" "1")
+    EvalTest.is(t "x BETWEEN 6 AND 9" "0")
+    EvalTest.is(t "x NOT BETWEEN 6 AND 9" "1")
+    EvalTest.is(t "x BETWEEN y AND 9" "NULL")
+    EvalTest.is(t "x BETWEEN y AND 4" "0")
+    EvalTest.is(t "y BETWEEN 1 AND 2" "NULL")
+    EvalTest.is(t "s LIKE '_'" "1")
+    EvalTest.is(t "s NOT LIKE 'b%'" "0")
+
+    EvalTest.is(t "x IN (1, 5)" "1")
+    EvalTest.is(t "x IN (y, 5)" "1")
+    EvalTest.is(t "x IN (1, y)" "NULL")
+    EvalTest.is(t "x IN (1, 2)" "0")
+    EvalTest.is(t "x NOT IN (1, NULL)" "NULL")
+    EvalTest.is(t "y IN (1)" "NULL")
+
+    EvalTest.is(t "CASE WHEN y THEN 1 WHEN x THEN 2 END" "2")
+    EvalTest.is(t "CASE WHEN 0 THEN 1 END" "NULL")
+    EvalTest.is(t "CASE WHEN 0 THEN 1 ELSE 3 END" "3")
+    EvalTest.is(t "CASE x WHEN 4 THEN 'a' WHEN 5 THEN 'b' ELSE 'c' END" "b")
+    EvalTest.is(t "CASE y WHEN NULL THEN 1 ELSE 2 END" "2")
+    EvalTest.is(t "CASE x WHEN NULL THEN 1 END" "NULL")
+
+    EvalTest.is(t "LENGTH(s)" "1")
+    EvalTest.is(t "UPPER(s)" "B")
+    EvalTest.is(t "SUBSTR('abc', 2, 1)" "b")
+    EvalTest.is(t "ABS(y)" "NULL")
+    EvalTest.is(t "COALESCE(y, NULL, x, 1)" "5")
+    EvalTest.is(t "COALESCE(y, NULL)" "NULL")
+    EvalTest.is(t "NULLIF(x, 5)" "NULL")
+    EvalTest.is(t "NULLIF(x, 4)" "5")
+    EvalTest.is(t "NULLIF(x, y)" "5")
+    EvalTest.is(t "NULLIF(y, 1)" "NULL")
+
+    EvalTest.is(t "(SELECT v FROM u WHERE k = 3)" "30")
+    EvalTest.is(t "(SELECT v FROM u WHERE k = 99)" "NULL")
+    EvalTest.is(t "(SELECT v FROM u)" "cardinality")
+    EvalTest.is(t "(SELECT MAX(v) + x FROM u)" "45")
+    EvalTest.is(t "(SELECT (SELECT x + k) FROM u WHERE v = 30)" "8")
+    EvalTest.is(t "EXISTS (SELECT 1 FROM u WHERE k < x)" "1")
+    EvalTest.is(t "EXISTS (SELECT 1 FROM u WHERE k > x)" "0")
+    EvalTest.is(t "EXISTS (SELECT NULL)" "1")
+    EvalTest.is(t "x IN (SELECT 5)" "1")
+    EvalTest.is(t "x IN (SELECT k FROM u)" "NULL")
+    EvalTest.is(t "x IN (SELECT v FROM u)" "0")
+    EvalTest.is(t "x NOT IN (SELECT v FROM u)" "1")
+    EvalTest.is(t "x IN (SELECT k + 2 FROM u WHERE k < x)" "1")
+    EvalTest.is(t "y IN (SELECT v FROM u)" "NULL")
+    EvalTest.is(t "y IN (SELECT v FROM u WHERE 0)" "0")
+    EvalTest.is(t "y NOT IN (SELECT v FROM u WHERE 0)" "1")
+
+    def chain:string "x"
+    def i:int 0
+    while (i < 1000) {
+      chain = (chain + " + 1")
+      i = (i + 1)
+    }
+    t.equal("a chain of 1000 operators works" EvalTest.value(chain) "1005")
+  }
+}

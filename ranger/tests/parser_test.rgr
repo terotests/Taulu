@@ -1,0 +1,299 @@
+Import "../src/parser.rgr"
+
+class ParserTest {
+  ; An expression with all its parentheses.
+  sfn show:string (e:Expr) {
+    def a:[string]
+    for e.args x:Expr i {
+      push a (ParserTest.show(x))
+    }
+    def list:string (join a " ")
+    switch e.kind {
+      case EK.Const {
+        def v:Value (unwrap e.value)
+        return Val.show(v)
+      }
+      case EK.Col {
+        if (e.qual != "") { return (e.qual + "." + e.name) }
+        return e.name
+      }
+      case EK.Arith { return ("(" + (join a (ParserTest.symbol(e.op))) + ")") }
+      case EK.Cmp { return ("(" + (join a (ParserTest.symbol(e.op))) + ")") }
+      case EK.Neg { return ("(-" + list + ")") }
+      case EK.Not { return ("(not " + list + ")") }
+      case EK.And { return ("(" + (join a " and ") + ")") }
+      case EK.Or { return ("(" + (join a " or ") + ")") }
+      case EK.IsNull { return ("(null? " + list + ")") }
+      case EK.InList { return ("(in " + list + ")") }
+      case EK.InQuery { return ("(inquery " + list + ")") }
+      case EK.Between { return ("(between " + list + ")") }
+      case EK.Like { return ("(like " + list + ")") }
+      case EK.Case { return ("(case " + list + ")") }
+      case EK.CaseOf { return ("(caseof " + list + ")") }
+      case EK.Scalar { return "(query)" }
+      case EK.Exists { return "(exists)" }
+      case EK.Call { return ("(call " + list + ")") }
+      case EK.Agg { return ("(agg " + list + ")") }
+    }
+    return ("(win " + list + ")")
+  }
+  sfn symbol:string (op:Op) {
+    switch op {
+      case Op.Add { return "+" }
+      case Op.Sub { return "-" }
+      case Op.Mul { return "*" }
+      case Op.Div { return "/" }
+      case Op.Mod { return "%" }
+      case Op.Concat { return "||" }
+      case Op.Eq { return "=" }
+      case Op.Ne { return "<>" }
+      case Op.Lt { return "<" }
+      case Op.Le { return "<=" }
+      case Op.Gt { return ">" }
+    }
+    return ">="
+  }
+
+  sfn parse:Stmt (sql:string) {
+    def p:Parser (new Parser(sql))
+    return (p.nextStmt())
+  }
+  sfn query:Query (sql:string) {
+    def st:Stmt (ParserTest.parse(sql))
+    return (unwrap st.query)
+  }
+  sfn first:Select (sql:string) {
+    def q:Query (ParserTest.query(sql))
+    return (itemAt q.selects 0)
+  }
+  sfn item:Expr (sql:string) {
+    def s:Select (ParserTest.first(("SELECT " + sql)))
+    def it:SelItem (itemAt s.items 0)
+    return (unwrap it.e)
+  }
+  sfn expr:string (sql:string) {
+    return ParserTest.show(ParserTest.item(sql))
+  }
+  ; The kinds of all statements of a script.
+  sfn kinds:string (script:string) {
+    def p:Parser (new Parser(script))
+    def out:[string]
+    def st:Stmt (p.nextStmt())
+    while (st.kind != SK.End) {
+      switch st.kind {
+        case SK.Bad { push out "bad" }
+        case SK.CreateTable { push out "create" }
+        case SK.DropTable { push out "drop" }
+        case SK.CreateView { push out "view" }
+        case SK.DropView { push out "dropview" }
+        case SK.Insert { push out "insert" }
+        case SK.Update { push out "update" }
+        case SK.Delete { push out "delete" }
+        case SK.Begin { push out "begin" }
+        case SK.Commit { push out "commit" }
+        case SK.Rollback { push out "rollback" }
+        case SK.Select { push out "select" }
+      }
+      def following:Stmt (p.nextStmt())
+      st = following
+    }
+    return (join out " ")
+  }
+  sfn bad:void (t:Check name:string sql:string) {
+    t.equal((name + " is a syntax error") ParserTest.kinds(sql) "bad")
+  }
+  sfn good:void (t:Check name:string sql:string) {
+    t.equal((name + " is accepted") ParserTest.kinds(sql) "select")
+  }
+
+  sfn all:void (t:Check) {
+    ParserTest.precedence(t)
+    ParserTest.expressions(t)
+    ParserTest.statements(t)
+    ParserTest.queries(t)
+    ParserTest.windows(t)
+    ParserTest.errors(t)
+  }
+
+  sfn precedence:void (t:Check) {
+    t.equal("* binds stronger than +" ParserTest.expr("1 + 2 * 3") "(1+(2*3))")
+    t.equal("- is left-associative" ParserTest.expr("1 - 2 - 3") "((1-2)-3)")
+    t.equal("/ and % are left-associative" ParserTest.expr("8 / 4 % 3") "((8/4)%3)")
+    t.equal("|| binds stronger than *" ParserTest.expr("2 * 3 || 4") "(2*(3||4))")
+    t.equal("unary - binds stronger than ||" ParserTest.expr("-1 || 2") "((-1)||2)")
+    t.equal("unary - repeats" ParserTest.expr("- - 1") "(-(-1))")
+    t.equal("+ binds stronger than a comparison" ParserTest.expr("a + 1 < b - 2") "((a+1)<(b-2))")
+    t.equal("a comparison binds stronger than NOT" ParserTest.expr("NOT a = b") "(not (a=b))")
+    t.equal("NOT binds stronger than AND" ParserTest.expr("NOT a AND b") "((not a) and b)")
+    t.equal("AND binds stronger than OR" ParserTest.expr("a OR b AND c") "(a or (b and c))")
+    t.equal("NOT stands on the right of AND" ParserTest.expr("a AND NOT b OR c") "((a and (not b)) or c)")
+    t.equal("parentheses come first" ParserTest.expr("(1 + 2) * 3") "((1+2)*3)")
+    t.equal("IS NULL takes the whole sum" ParserTest.expr("a + 1 IS NULL") "(null? (a+1))")
+    t.equal("the AND of BETWEEN is not the operator" ParserTest.expr("a BETWEEN 1 AND 2 AND b") "((between a 1 2) and b)")
+  }
+
+  sfn expressions:void (t:Check) {
+    t.equal("!= is <>" ParserTest.expr("a != b") "(a<>b)")
+    t.equal("IS NOT NULL" ParserTest.expr("a IS NOT NULL") "(not (null? a))")
+    t.equal("IN with a list" ParserTest.expr("a IN (1, b)") "(in a 1 b)")
+    t.equal("NOT IN with a query" ParserTest.expr("a NOT IN (SELECT 1)") "(not (inquery a))")
+    t.equal("NOT BETWEEN" ParserTest.expr("a NOT BETWEEN 1 AND 2") "(not (between a 1 2))")
+    t.equal("NOT LIKE" ParserTest.expr("a NOT LIKE 'x'") "(not (like a x))")
+    t.equal("CASE with conditions" ParserTest.expr("CASE WHEN a THEN 1 WHEN b THEN 2 ELSE 3 END") "(case a 1 b 2 3)")
+    t.equal("CASE with a value" ParserTest.expr("CASE a WHEN 1 THEN 2 END") "(caseof a 1 2)")
+    t.equal("a query as a value" ParserTest.expr("(SELECT 1)") "(query)")
+    t.equal("a query as a value may start with WITH" ParserTest.expr("(WITH a AS (SELECT 1) SELECT 1)") "(query)")
+    t.equal("EXISTS" ParserTest.expr("EXISTS (SELECT 1)") "(exists)")
+    t.equal("a column with its table" ParserTest.expr("T.Col") "t.col")
+    t.equal("a function" ParserTest.expr("SUBSTR(a, 1, 2)") "(call a 1 2)")
+    t.equal("COUNT(*) has no argument" ParserTest.expr("COUNT(*)") "(agg )")
+    def d:Expr (ParserTest.item("COUNT(DISTINCT a)"))
+    t.yes("COUNT(DISTINCT x) is distinct" d.distinct)
+    def g:Expr (ParserTest.item("1 + SUM(a)"))
+    t.yes("an aggregate is noticed inside an expression" g.hasAgg)
+    def h:Expr (ParserTest.item("(SELECT SUM(a) FROM t)"))
+    t.no("an aggregate of a subquery is not one of the query" h.hasAgg)
+    def deep:string "1"
+    def i:int 0
+    while (i < 300) {
+      deep = ("(" + deep + ")")
+      i = (i + 1)
+    }
+    t.equal("300 nested parentheses work" ParserTest.expr(deep) "1")
+  }
+
+  sfn statements:void (t:Check) {
+    t.equal("empty statements are skipped" ParserTest.kinds(" ;; BEGIN ; ; COMMIT;") "begin commit")
+    t.equal("an error skips to after the next ;" ParserTest.kinds("SELECT 1 + ; ROLLBACK; FOO BAR; BEGIN;") "bad rollback bad begin")
+    t.equal("a ; in a text does not end an error" ParserTest.kinds("FOO 'a;b' x; BEGIN;") "bad begin")
+    t.equal("the DROP statements" ParserTest.kinds("DROP TABLE t; DROP VIEW v;") "drop dropview")
+    t.equal("the DELETE statements" ParserTest.kinds("DELETE FROM t; DELETE FROM t WHERE a = 1;") "delete delete")
+    def c:Stmt (ParserTest.parse("CREATE TABLE t (a INT DEFAULT -3 UNIQUE NOT NULL, b TEXT PRIMARY KEY, c TEXT);"))
+    def a:ColDef (itemAt c.defs 0)
+    def b:ColDef (itemAt c.defs 1)
+    def c2:ColDef (itemAt c.defs 2)
+    def dv:Value (unwrap a.dflt)
+    def dv2:Value (unwrap c2.dflt)
+    t.int("a default may be negative" dv.i -3)
+    t.yes("constraints come in any order" (a.unique && a.notNull))
+    t.yes("PRIMARY KEY implies NOT NULL and UNIQUE" (b.primary && (b.unique && b.notNull)))
+    t.int("a TEXT column has its type" b.ty 2)
+    t.equal("without DEFAULT the default is NULL" Val.show(dv2) "NULL")
+    def i:Stmt (ParserTest.parse("INSERT INTO t (a, b) VALUES (1, 2), (3, 4);"))
+    t.equal("INSERT has its columns" (join i.cols ",") "a,b")
+    t.int("INSERT has all its rows" (array_length i.rows) 2)
+    t.equal("INSERT takes queries" ParserTest.kinds("INSERT INTO t SELECT 1; INSERT INTO t (a) WITH x AS (SELECT 1) SELECT 1;") "insert insert")
+    def u:Stmt (ParserTest.parse("UPDATE t SET a = 1, b = a + 1 WHERE c;"))
+    t.equal("UPDATE has its columns" (join u.cols ",") "a,b")
+    t.equal("UPDATE has its expressions" ParserTest.show((itemAt u.sets 1)) "(a+1)")
+    t.yes("UPDATE has its condition" (!null? u.cond))
+    def v:Stmt (ParserTest.parse("CREATE VIEW v (x, y) AS SELECT 1, 2;"))
+    t.equal("CREATE VIEW has its columns" (join v.cols ",") "x,y")
+    t.equal("CREATE VIEW works without columns" ParserTest.kinds("CREATE VIEW v AS SELECT 1;") "view")
+  }
+
+  sfn queries:void (t:Check) {
+    def s:Select (ParserTest.first("SELECT DISTINCT a AS x, b y, *, t.* FROM t"))
+    t.yes("DISTINCT is noticed" s.distinct)
+    def x:SelItem (itemAt s.items 0)
+    def y:SelItem (itemAt s.items 1)
+    def all:SelItem (itemAt s.items 2)
+    def star:SelItem (itemAt s.items 3)
+    t.equal("an alias with AS" x.alias "x")
+    t.equal("an alias without AS" y.alias "y")
+    t.yes("* is an item" (all.star && (all.qual == "")))
+    t.yes("name.* is an item" (star.star && (star.qual == "t")))
+    def j:Select (ParserTest.first("SELECT 1 FROM a, b z CROSS JOIN c INNER JOIN d ON 1 JOIN (SELECT 1) AS e ON 1 LEFT JOIN f ON 1 LEFT OUTER JOIN g ON 1"))
+    def names:[string]
+    for j.sources r:Source k {
+      def n:string r.alias
+      if r.left { n = (n + "+") }
+      if (!null? r.on) { n = (n + "!") }
+      push names n
+    }
+    t.equal("all kinds of joins in order, left ones and ON marked" (join names " ") "a z c d! e! f+! g+!")
+    def g:Select (ParserTest.first("SELECT a FROM t GROUP BY a, t.b HAVING COUNT(*) > 1"))
+    t.int("GROUP BY takes several columns" (array_length g.groups) 2)
+    t.yes("HAVING is kept" (!null? g.having))
+    def q:Query (ParserTest.query("SELECT 1 UNION SELECT 2 UNION ALL SELECT 3 EXCEPT SELECT 4 INTERSECT SELECT 5 ORDER BY 1 DESC, 2 ASC, 3 LIMIT 7 OFFSET 8"))
+    t.int("set operations join any number of selects" (array_length q.selects) 5)
+    def o:SetOpRef (itemAt q.ops 1)
+    t.yes("UNION ALL is not UNION" (o.op == SetOp.UnionAll))
+    def k1:OrderItem (itemAt q.order 0)
+    def k2:OrderItem (itemAt q.order 1)
+    t.yes("DESC is noticed and ASC is the default" (k1.desc && (k2.desc == false)))
+    t.int("LIMIT is read" q.limit 7)
+    t.int("OFFSET is read" q.offset 8)
+    def w:Query (ParserTest.query("WITH RECURSIVE a (x, y) AS (SELECT 1, 2), b AS (SELECT 3) SELECT 1"))
+    t.yes("RECURSIVE is noticed" w.recursive)
+    def wa:WithItem (itemAt w.withs 0)
+    t.equal("a WITH name has its columns" (join wa.cols ",") "x,y")
+    t.int("WITH has several names" (array_length w.withs) 2)
+    def rq:Query (ParserTest.query("SELECT 1 UNION SELECT a FROM r"))
+    t.yes("a step that reads the name makes a query recursive" rq.readsItself("r"))
+    t.no("another name does not" rq.readsItself("s"))
+  }
+
+  sfn over:string (spec:string) {
+    def e:Expr (ParserTest.item(("SUM(a) OVER (" + spec + ") FROM t")))
+    def o:Over (unwrap e.over)
+    return ((to_string (array_length o.parts)) + " " + (to_string (array_length o.order)) + " " + (to_string o.loKind) + "/" + (to_string o.loN) + " " + (to_string o.hiKind) + "/" + (to_string o.hiN))
+  }
+  sfn windows:void (t:Check) {
+    t.equal("OVER with partitions and order" ParserTest.over("PARTITION BY a, b ORDER BY c DESC") "2 1 0/0 2/0")
+    t.equal("a frame of unbounded bounds" ParserTest.over("ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING") "0 0 0/0 4/0")
+    t.equal("a frame of numbered bounds" ParserTest.over("ROWS BETWEEN 2 PRECEDING AND 3 FOLLOWING") "0 0 1/2 3/3")
+    t.equal("a frame of CURRENT ROW" ParserTest.over("ROWS BETWEEN CURRENT ROW AND CURRENT ROW") "0 0 2/0 2/0")
+    def e:Expr (ParserTest.item("SUM(a) OVER () FROM t"))
+    t.no("a window function is no aggregate" e.hasAgg)
+    def f:Expr (ParserTest.item("RANK() OVER (ORDER BY SUM(a)) FROM t"))
+    t.yes("an aggregate inside OVER is noticed" f.hasAgg)
+    ParserTest.good(t "LAG with a literal and any default" "SELECT LAG(a, 0, b + 1) OVER (ORDER BY a) FROM t;")
+    ParserTest.bad(t "ROW_NUMBER without OVER" "SELECT ROW_NUMBER() FROM t;")
+    ParserTest.bad(t "LAST_VALUE without OVER" "SELECT LAST_VALUE(a) FROM t;")
+    ParserTest.bad(t "OVER after a scalar function" "SELECT ABS(a) OVER () FROM t;")
+    ParserTest.bad(t "COUNT(DISTINCT x) OVER" "SELECT COUNT(DISTINCT a) OVER () FROM t;")
+    ParserTest.bad(t "NTILE of a column" "SELECT NTILE(a) OVER () FROM t;")
+    ParserTest.bad(t "NTILE(0)" "SELECT NTILE(0) OVER () FROM t;")
+    ParserTest.bad(t "LEAD with an expression for n" "SELECT LEAD(a, 1 + 1) OVER () FROM t;")
+    ParserTest.bad(t "LAG with a negative n" "SELECT LAG(a, -1) OVER () FROM t;")
+    ParserTest.bad(t "a frame without BETWEEN" "SELECT SUM(a) OVER (ROWS 1 PRECEDING) FROM t;")
+    ParserTest.bad(t "a frame with an expression" "SELECT SUM(a) OVER (ROWS BETWEEN a PRECEDING AND CURRENT ROW) FROM t;")
+  }
+
+  sfn errors:void (t:Check) {
+    ParserTest.good(t "a query without FROM" "SELECT 1 WHERE 1;")
+    ParserTest.bad(t "a chained comparison" "SELECT a = b = c;")
+    ParserTest.bad(t "a chained IS NULL" "SELECT a IS NULL IS NULL;")
+    ParserTest.bad(t "NOT below a comparison" "SELECT 1 = NOT 1;")
+    ParserTest.bad(t "an empty list after IN" "SELECT 1 IN ();")
+    ParserTest.bad(t "CASE without WHEN" "SELECT CASE 1 END;")
+    ParserTest.bad(t "CASE without END" "SELECT CASE WHEN 1 THEN 2;")
+    ParserTest.bad(t "a missing parenthesis" "SELECT (1;")
+    ParserTest.bad(t "a select without items" "SELECT FROM t;")
+    ParserTest.bad(t "a comma too many" "SELECT 1, FROM t;")
+    ParserTest.bad(t "a keyword as a name" "SELECT a FROM order;")
+    ParserTest.bad(t "a function name as a name" "SELECT count FROM t;")
+    ParserTest.bad(t "an unknown function" "SELECT foo(1);")
+    ParserTest.bad(t "SUM(*)" "SELECT SUM(*) FROM t;")
+    ParserTest.bad(t "SUM(DISTINCT x)" "SELECT SUM(DISTINCT a) FROM t;")
+    ParserTest.bad(t "a subquery in FROM without alias" "SELECT 1 FROM (SELECT 1);")
+    ParserTest.bad(t "JOIN without ON" "SELECT 1 FROM a JOIN b;")
+    ParserTest.bad(t "CROSS JOIN with ON" "SELECT 1 FROM a CROSS JOIN b ON 1;")
+    ParserTest.bad(t "GROUP BY of an expression" "SELECT 1 FROM t GROUP BY a + 1;")
+    ParserTest.bad(t "LIMIT of an expression" "SELECT 1 LIMIT 1 + 1;")
+    ParserTest.bad(t "OFFSET without LIMIT" "SELECT 1 OFFSET 1;")
+    ParserTest.bad(t "ORDER BY before UNION" "SELECT 1 ORDER BY 1 UNION SELECT 2;")
+    ParserTest.bad(t "EXCEPT ALL" "SELECT 1 EXCEPT ALL SELECT 2;")
+    ParserTest.bad(t "a second WITH" "WITH a AS (SELECT 1) WITH b AS (SELECT 2) SELECT 1;")
+    ParserTest.bad(t "a WITH name without query" "WITH a AS SELECT 1 SELECT 1;")
+    ParserTest.bad(t "a column without type" "CREATE TABLE t (a);")
+    ParserTest.bad(t "a table without columns" "CREATE TABLE t ();")
+    ParserTest.bad(t "a second PRIMARY KEY" "CREATE TABLE t (a INT PRIMARY KEY, b INT PRIMARY KEY);")
+    ParserTest.bad(t "a default that is no literal" "CREATE TABLE t (a INT DEFAULT 1 + 1);")
+    ParserTest.bad(t "VALUES without parentheses" "INSERT INTO t VALUES 1;")
+    ParserTest.bad(t "UPDATE without SET" "UPDATE t WHERE a = 1;")
+    ParserTest.bad(t "tokens after a statement" "COMMIT now;")
+    ParserTest.bad(t "an unfinished text" "SELECT 'a;")
+  }
+}

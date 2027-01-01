@@ -1,0 +1,102 @@
+use ranger::prelude::*;
+
+use crate::lexer::*;
+
+/// The tokens as `Kind:text`, an integer with its value, without the end.
+fn show(src: &str) -> string {
+    let mut out = String::new();
+    for t in tokenize(src).iter() {
+        if t.kind == Tok::End {
+            break;
+        }
+        if out != "" {
+            out.push(' ');
+        }
+        if t.kind == Tok::Int {
+            out.push_str(&format!("Int:{}", t.num));
+        } else {
+            out.push_str(&format!("{:?}:{}", t.kind, t.text));
+        }
+    }
+    out
+}
+
+#[test]
+fn keywords_are_case_insensitive() {
+    assert_eq!(show("SELECT select SeLeCt"), "Keyword:select Keyword:select Keyword:select");
+}
+
+#[test]
+fn names_become_lower_case() {
+    assert_eq!(show("Users _a1"), "Name:users Name:_a1");
+}
+
+#[test]
+fn function_names_are_not_names() {
+    assert_eq!(show("Count row_number"), "Function:count Function:row_number");
+}
+
+#[test]
+fn a_keyword_inside_a_name_is_part_of_the_name() {
+    assert_eq!(show("selected order_by"), "Name:selected Name:order_by");
+}
+
+#[test]
+fn newlines_and_tabs_separate_tokens() {
+    assert_eq!(show("a\n\tb\r\nc"), "Name:a Name:b Name:c");
+}
+
+#[test]
+fn a_comment_runs_to_the_end_of_the_line() {
+    assert_eq!(show("a -- b ; 'c\nd"), "Name:a Name:d");
+}
+
+#[test]
+fn a_single_minus_is_an_operator() {
+    assert_eq!(show("1-2 - 3"), "Int:1 Symbol:- Int:2 Symbol:- Int:3");
+}
+
+#[test]
+fn integers_have_their_value() {
+    assert_eq!(show("0 007 2147483647"), "Int:0 Int:7 Int:2147483647");
+}
+
+#[test]
+fn text_keeps_case_semicolons_and_dashes() {
+    assert_eq!(show("'A;b -- c'"), "Text:A;b -- c");
+}
+
+#[test]
+fn two_quotes_inside_a_text_are_one() {
+    assert_eq!(show("'O''Neil' ''''"), "Text:O'Neil Text:'");
+}
+
+#[test]
+fn the_empty_text_is_a_text() {
+    assert_eq!(show("''"), "Text:");
+}
+
+#[test]
+fn an_unfinished_text_is_bad() {
+    assert_eq!(show("'abc; d"), "Bad:abc; d");
+}
+
+#[test]
+fn two_character_operators_are_one_token() {
+    assert_eq!(show("<= >= <> != ||"), "Symbol:<= Symbol:>= Symbol:<> Symbol:!= Symbol:||");
+}
+
+#[test]
+fn one_character_symbols_are_tokens() {
+    assert_eq!(show("(a.b),c;*/%+=<>"), "Symbol:( Name:a Symbol:. Name:b Symbol:) Symbol:, Name:c Symbol:; Symbol:* Symbol:/ Symbol:% Symbol:+ Symbol:= Symbol:<>");
+}
+
+#[test]
+fn characters_of_no_statement_are_bad() {
+    assert_eq!(show("@ | !"), "Bad:@ Bad:| Bad:!");
+}
+
+#[test]
+fn an_empty_script_has_only_the_end() {
+    assert_eq!(tokenize(" -- nothing").len(), 1);
+}

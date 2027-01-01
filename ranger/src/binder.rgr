@@ -1,0 +1,786 @@
+; Parsed statements to plans: names, types and grouping. Finds every error that
+; does not depend on the rows.
+Import "value.rgr"
+Import "ast.rgr"
+Import "catalog.rgr"
+Import "plan.rgr"
+
+class Binder {
+  def cat:Catalog
+  ; the first error found
+  def error:string ""
+
+  Constructor (c:Catalog) {
+    cat = c
+  }
+
+  fn fail:void (kind:string) {
+    if (error == "") { error = kind }
+  }
+  fn want:void (e:PExpr ty:int) {
+    if ((e.ty != 0) && (e.ty != ty)) { this.fail("type") }
+  }
+  ; The common type of two that have to agree.
+  fn unify:int (a:int b:int) {
+    if (a == 0) { return b }
+    if ((b != 0) && (a != b)) { this.fail("type") }
+    return a
+  }
+
+  ; Takes over what a lookup in a scope found wrong.
+  fn scopeError:void (s:Scope) {
+    if (s.error != "") { this.fail(s.error) }
+  }
+
+  ; ---- expressions ----
+
+  fn node:PExpr (e:Expr ty:int) {
+    def p:PExpr (new PExpr)
+    p.kind = e.kind
+    p.op = e.op
+    p.ty = ty
+    p.hasElse = e.hasElse
+    return p
+  }
+
+  fn expr:PExpr (e:Expr s:Scope) {
+    if (error != "") { return (new PExpr) }
+    switch e.kind {
+      case EK.Const { return this.constant(e) }
+      case EK.Col {
+        def c:PExpr (s.column(e))
+        this.scopeError(s)
+        return c
+      }
+      case EK.Scalar { return this.subquery(e s) }
+      case EK.Exists { return this.subquery(e s) }
+      case EK.InQuery { return this.subquery(e s) }
+      case EK.Agg { return this.aggregate(e s) }
+      case EK.Win { return this.window(e s) }
+    }
+    return this.operation(e s)
+  }
+
+  fn constant:PExpr (e:Expr) {
+    def p:PExpr (new PExpr)
+    def v:Value (unwrap e.value)
+    p.value = v
+    p.ty = v.kind
+    return p
+  }
+
+  fn operation:PExpr (e:Expr s:Scope) {
+    def p:PExpr (this.node(e 1))
+    def n:int (array_length e.args)
+    def i:int 0
+    while (i < n) {
+      def a:Expr (itemAt e.args i)
+      push p.args (this.expr(a s))
+      i = (i + 1)
+    }
+    if (error == "") { this.check(p) }
+    return p
+  }
+
+  ; The types of the operands, and the type of the result.
+  fn check:void (p:PExpr) {
+    switch p.kind {
+      case EK.Arith {
+        if (p.op == Op.Concat) { p.ty = 2 } { this.wantAll(p 1) }
+      }
+      case EK.Neg { this.wantAll(p 1) }
+      case EK.Not { this.wantAll(p 1) }
+      case EK.And { this.wantAll(p 1) }
+      case EK.Or { this.wantAll(p 1) }
+      case EK.Cmp { this.agree(p) }
+      case EK.InList { this.agree(p) }
+      case EK.Between { this.agree(p) }
+      case EK.Like { this.wantAll(p 2) }
+      case EK.Case { this.checkCase(p 0) }
+      case EK.CaseOf { this.checkCase(p 1) }
+      case EK.Call { this.checkCall(p) }
+    }
+  }
+  fn wantAll:void (p:PExpr ty:int) {
+    for p.args a:PExpr i {
+      this.want(a ty)
+    }
+  }
+  fn agree:int (p:PExpr) {
+    def ty:int 0
+    for p.args a:PExpr i {
+      ty = (this.unify(ty a.ty))
+    }
+    return ty
+  }
+
+  ; WHEN and THEN alternate from args[base].
+  fn checkCase:void (p:PExpr base:int) {
+    def n:int (array_length p.args)
+    def whens:int 0
+    if (base == 1) {
+      def x:PExpr (itemAt p.args 0)
+      whens = x.ty
+    }
+    def ty:int 0
+    def i:int base
+    while (i < n) {
+      def a:PExpr (itemAt p.args i)
+      if ((i + 1) < n) {
+        if (base == 1) { whens = (this.unify(whens a.ty)) } { this.want(a 1) }
+        def r:PExpr (itemAt p.args (i + 1))
+        ty = (this.unify(ty r.ty))
+      } {
+        ty = (this.unify(ty a.ty))
+      }
+      i = (i + 2)
+    }
+    p.ty = ty
+  }
+
+  fn arity:boolean (n:int least:int most:int) {
+    if ((n < least) || (n > most)) {
+      this.fail("arity")
+      return false
+    }
+    return true
+  }
+
+  fn checkCall:void (p:PExpr) {
+    def n:int (array_length p.args)
+    switch p.op {
+      case Op.Coalesce {
+        if (this.arity(n 2 n)) { p.ty = (this.agree(p)) }
+        return
+      }
+      case Op.Nullif {
+        if (this.arity(n 2 2)) {
+          this.agree(p)
+          def f:PExpr (itemAt p.args 0)
+          p.ty = f.ty
+        }
+        return
+      }
+      case Op.Substr {
+        if (this.arity(n 3 3)) {
+          this.want((itemAt p.args 0) 2)
+          this.want((itemAt p.args 1) 1)
+          this.want((itemAt p.args 2) 1)
+          p.ty = 2
+        }
+        return
+      }
+    }
+    if (false == this.arity(n 1 1)) { return }
+    def a:PExpr (itemAt p.args 0)
+    if (p.op == Op.Abs) {
+      this.want(a 1)
+      return
+    }
+    this.want(a 2)
+    if (p.op != Op.Length) { p.ty = 2 }
+  }
+
+  fn subquery:PExpr (e:Expr s:Scope) {
+    def p:PExpr (this.node(e 1))
+    def left:int 0
+    if (e.kind == EK.InQuery) {
+      def x:PExpr (this.expr((itemAt e.args 0) s))
+      push p.args x
+      left = x.ty
+    }
+    s.subqueries = (s.subqueries + 1)
+    def ast:Query (unwrap e.query)
+    def around@(optional):Scope s
+    def q:QueryPlan (this.query(ast around s.ctes))
+    p.query = q
+    if ((e.kind == EK.Exists) || (error != "")) { return p }
+    if ((array_length q.types) != 1) {
+      this.fail("arity")
+      return p
+    }
+    def ty:int (itemAt q.types 0)
+    if (e.kind == EK.Scalar) { p.ty = ty } { this.unify(left ty) }
+    return p
+  }
+
+  ; The type of COUNT, SUM, AVG, MIN and MAX after checking the argument.
+  fn aggType:int (op:Op args:[PExpr]) {
+    if (op == Op.CountStar) { return 1 }
+    if (false == this.arity((array_length args) 1 1)) { return 1 }
+    def a:PExpr (itemAt args 0)
+    if (op == Op.Count) { return 1 }
+    if ((op == Op.Min) || (op == Op.Max)) { return a.ty }
+    this.want(a 1)
+    return 1
+  }
+
+  fn aggregate:PExpr (e:Expr s:Scope) {
+    if (false == s.allowAgg) {
+      this.fail("aggregate")
+      return (new PExpr)
+    }
+    def win:boolean s.allowWin
+    s.allowAgg = false
+    s.allowWin = false
+    s.grouped = false
+    def a:AggPlan (new AggPlan)
+    a.op = e.op
+    a.distinct = e.distinct
+    def args:[PExpr]
+    for e.args x:Expr i {
+      push args (this.expr(x s))
+    }
+    def ty:int 0
+    if (error == "") {
+      ty = (this.aggType(e.op args))
+      if ((array_length args) > 0) { a.arg = (itemAt args 0) }
+    }
+    s.allowAgg = true
+    s.allowWin = win
+    s.grouped = true
+    def p:PExpr (Scope.place(-1 -1 ty))
+    p.idx = ((array_length s.keys) + (array_length s.aggs))
+    push s.aggs a
+    return p
+  }
+
+  fn window:PExpr (e:Expr s:Scope) {
+    if (false == s.allowWin) {
+      this.fail("aggregate")
+      return (new PExpr)
+    }
+    s.allowWin = false
+    def w:WinPlan (new WinPlan)
+    w.op = e.op
+    for e.args x:Expr i {
+      push w.args (this.expr(x s))
+    }
+    def o:Over (unwrap e.over)
+    for o.parts y:Expr i2 {
+      push w.parts (this.expr(y s))
+    }
+    for o.order z:OrderItem i3 {
+      def k:OrderPlan (new OrderPlan)
+      def ze:Expr (unwrap z.e)
+      k.e = (this.expr(ze s))
+      k.desc = z.desc
+      push w.order k
+    }
+    s.allowWin = true
+    if o.hasFrame {
+      w.loKind = o.loKind
+      w.loN = o.loN
+      w.hiKind = o.hiKind
+      w.hiN = o.hiN
+    } {
+      w.toPeers = ((array_length w.order) > 0)
+    }
+    def ty:int 0
+    if (error == "") { ty = (this.windowType(w)) }
+    def p:PExpr (Scope.place(-1 -1 ty))
+    push s.wins w
+    push s.winRefs p
+    return p
+  }
+
+  fn windowType:int (w:WinPlan) {
+    def n:int (array_length w.args)
+    switch w.op {
+      case Op.RowNumber {
+        this.arity(n 0 0)
+        return 1
+      }
+      case Op.Rank {
+        this.arity(n 0 0)
+        return 1
+      }
+      case Op.DenseRank {
+        this.arity(n 0 0)
+        return 1
+      }
+      case Op.Ntile {
+        this.arity(n 1 1)
+        return 1
+      }
+      case Op.Lag { return this.offsetType(w n) }
+      case Op.Lead { return this.offsetType(w n) }
+      case Op.FirstValue { return this.offsetType(w (n * 3)) }
+      case Op.LastValue { return this.offsetType(w (n * 3)) }
+    }
+    return this.aggType(w.op w.args)
+  }
+  ; The type of x, with the default of LAG and LEAD when it is there.
+  fn offsetType:int (w:WinPlan n:int) {
+    if (false == this.arity(n 1 3)) { return 0 }
+    def x:PExpr (itemAt w.args 0)
+    if ((array_length w.args) < 3) { return x.ty }
+    def d:PExpr (itemAt w.args 2)
+    return this.unify(x.ty d.ty)
+  }
+
+  ; ---- conditions of WHERE and ON ----
+
+  fn condition:void (e:Expr s:Scope on:int jp:JoinPlanner) {
+    def parts:ExprList (new ExprList)
+    parts.addConjuncts(e)
+    for parts.items x:Expr i {
+      push jp.conjuncts (this.conjunct(x s on))
+    }
+  }
+
+  fn conjunct:Conjunct (x:Expr s:Scope on:int) {
+    def c:Conjunct (new Conjunct)
+    def outer0:int s.outerUses
+    def sub0:int s.subqueries
+    c.on = on
+    c.start = (array_length s.refs)
+    if ((x.kind == EK.Cmp) && (x.op == Op.Eq)) {
+      c.equal = true
+      def p:PExpr (this.node(x 1))
+      push p.args (this.expr((itemAt x.args 0) s))
+      c.mid = (array_length s.refs)
+      c.leftFree = ((s.outerUses == outer0) && (s.subqueries == sub0))
+      def outer1:int s.outerUses
+      def sub1:int s.subqueries
+      push p.args (this.expr((itemAt x.args 1) s))
+      c.rightFree = ((s.outerUses == outer1) && (s.subqueries == sub1))
+      this.agree(p)
+      c.e = p
+    } {
+      def q:PExpr (this.expr(x s))
+      this.want(q 1)
+      c.e = q
+    }
+    c.stop = (array_length s.refs)
+    c.hasOuter = (s.outerUses > outer0)
+    c.hasSub = (s.subqueries > sub0)
+    return c
+  }
+
+  ; ---- sources ----
+
+  fn findCte@(optional):CteDef (name:string ctes@(optional):CteDef) {
+    def cur@(optional):CteDef ctes
+    while (!null? cur) {
+      def d:CteDef (unwrap cur)
+      if (d.name == name) { return cur }
+      cur = d.outer
+    }
+    return cur
+  }
+
+  fn source:Bound (src:Source s:Scope) {
+    def b:Bound (new Bound)
+    def sp:SourcePlan (new SourcePlan)
+    b.name = src.alias
+    b.plan = sp
+    sp.left = src.left
+    if (!null? src.query) {
+      def sub:Query (unwrap src.query)
+      def q:QueryPlan (this.query(sub s.parent s.ctes))
+      if q.correlated { s.outerUses = (s.outerUses + 1) }
+      this.derived(b sp q q.names)
+      return b
+    }
+    def cte@(optional):CteDef (this.findCte(src.name s.ctes))
+    if (!null? cte) {
+      def d:CteDef (unwrap cte)
+      b.cols = d.cols
+      b.types = d.types
+      sp.kind = 2
+      sp.cte = d.plan
+      sp.stable = (d.working == false)
+      if d.working { sp.kind = 3 }
+      sp.width = (array_length d.types)
+      return b
+    }
+    def e:Entry (cat.find(src.name))
+    if (!null? e.table) {
+      def t:Table (unwrap e.table)
+      sp.table = t
+      sp.width = (array_length t.cols)
+      for t.cols c:ColDef i {
+        push b.cols c.name
+        push b.types c.ty
+      }
+      return b
+    }
+    if (null? e.view) {
+      this.fail("table")
+      return b
+    }
+    def v:View (unwrap e.view)
+    def noScope@(optional):Scope
+    def noCtes@(optional):CteDef
+    def vq:Query (unwrap v.query)
+    def q2:QueryPlan (this.query(vq noScope noCtes))
+    this.derived(b sp q2 (this.columnNames(v.cols q2)))
+    return b
+  }
+
+  fn derived:void (b:Bound sp:SourcePlan q:QueryPlan names:[string]) {
+    b.cols = names
+    b.types = q.types
+    sp.kind = 1
+    sp.query = q
+    sp.stable = (q.correlated == false)
+    sp.width = (array_length q.types)
+  }
+
+  ; The column list of a view or a WITH name, or the names of its query.
+  fn columnNames:[string] (given:[string] q:QueryPlan) {
+    if ((array_length given) == 0) { return q.names }
+    if ((array_length given) != (array_length q.types)) { this.fail("arity") }
+    return given
+  }
+
+  ; ---- queries ----
+
+  fn query:QueryPlan (q:Query parent@(optional):Scope outerCtes@(optional):CteDef) {
+    def plan:QueryPlan (new QueryPlan)
+    plan.limit = q.limit
+    plan.offset = q.offset
+    plan.ops = q.ops
+    def ctes@(optional):CteDef outerCtes
+    def seen:[string:boolean]
+    for q.withs w:WithItem i {
+      if (has seen ("n:" + w.name)) { this.fail("table") }
+      set seen ("n:" + w.name) true
+      ctes = (this.withItem(w q.recursive ctes))
+    }
+    def single:boolean ((array_length q.selects) == 1)
+    for q.selects s:Select i2 {
+      if (error == "") { this.select(s parent ctes q single plan) }
+    }
+    if ((false == single) && (error == "")) {
+      for q.order o:OrderItem i3 {
+        def k:OrderPlan (new OrderPlan)
+        def oe:Expr (unwrap o.e)
+        k.desc = o.desc
+        k.out = (this.outputColumn(oe plan))
+        if (k.out < 0) { this.fail("column") }
+        push plan.order k
+      }
+    }
+    return plan
+  }
+
+  ; The output column that an ORDER BY key names by number or name, or -1.
+  fn outputColumn:int (e:Expr plan:QueryPlan) {
+    if (e.kind == EK.Const) {
+      def v:Value (unwrap e.value)
+      if (v.kind != 1) { return -1 }
+      if ((v.i < 1) || (v.i > (array_length plan.types))) {
+        this.fail("arity")
+        return 0
+      }
+      return (v.i - 1)
+    }
+    if ((e.kind != EK.Col) || (e.qual != "")) { return -1 }
+    def at:int -1
+    for plan.names n:string i {
+      if ((at < 0) && (n == e.name)) { at = i }
+    }
+    return at
+  }
+
+  fn withItem:CteDef (w:WithItem recursive:boolean ctes@(optional):CteDef) {
+    def d:CteDef (new CteDef)
+    def cp:CtePlan (new CtePlan)
+    def noScope@(optional):Scope
+    def q:Query (unwrap w.query)
+    d.name = w.name
+    d.plan = cp
+    d.outer = ctes
+    if (false == (recursive && q.readsItself(w.name))) {
+      def p:QueryPlan (this.query(q noScope ctes))
+      cp.first = p
+      d.types = p.types
+      d.cols = (this.columnNames(w.cols p))
+      return d
+    }
+    def first:Query (new Query)
+    push first.selects (itemAt q.selects 0)
+    def fp:QueryPlan (this.query(first noScope ctes))
+    cp.first = fp
+    d.types = fp.types
+    d.cols = (this.columnNames(w.cols fp))
+    def op:SetOpRef (itemAt q.ops 0)
+    cp.all = (op.op == SetOp.UnionAll)
+    if (error != "") { return d }
+    def step:Query (new Query)
+    push step.selects (itemAt q.selects 1)
+    d.working = true
+    def withSelf@(optional):CteDef d
+    def sp:QueryPlan (this.query(step noScope withSelf))
+    d.working = false
+    cp.step = sp
+    if (error == "") { d.types = (this.unifyColumns(fp.types sp.types)) }
+    return d
+  }
+
+  fn unifyColumns:[int] (a:[int] b:[int]) {
+    def out:[int]
+    if ((array_length a) != (array_length b)) {
+      this.fail("arity")
+      return a
+    }
+    for a x:int i {
+      push out (this.unify(x (itemAt b i)))
+    }
+    return out
+  }
+
+  ; One SELECT of a query; a single one takes the ORDER BY as well.
+  fn select:void (sel:Select parent@(optional):Scope ctes@(optional):CteDef q:Query single:boolean plan:QueryPlan) {
+    def s:Scope (new Scope)
+    s.parent = parent
+    s.ctes = ctes
+    def sp:SelectPlan (new SelectPlan)
+    sp.distinct = sel.distinct
+    def jp:JoinPlanner (new JoinPlanner)
+    jp.scope = s
+    for sel.sources src:Source i {
+      push s.sources (this.source(src s))
+      if (!null? src.on) {
+        def on:Expr (unwrap src.on)
+        def home:int -1
+        if src.left { home = i }
+        this.condition(on s home jp)
+      }
+    }
+    if (!null? sel.cond) {
+      def cond:Expr (unwrap sel.cond)
+      this.condition(cond s -1 jp)
+    }
+    if (error != "") { return }
+    this.grouping(sel q single s sp)
+    for sel.items it:SelItem i2 {
+      if it.star {
+        this.star(it s sp)
+      } {
+        def ie:Expr (unwrap it.e)
+        def pe:PExpr (this.expr(ie s))
+        push sp.items pe
+      }
+    }
+    if (error != "") { return }
+    def names:[string] (s.outputNames(sel))
+    def types:[int]
+    for sp.items item:PExpr i3 {
+      push types item.ty
+    }
+    if ((array_length plan.selects) == 0) {
+      plan.names = names
+      plan.types = types
+    } {
+      plan.types = (this.unifyColumns(plan.types types))
+    }
+    if (single && (error == "")) { this.ordering(q s plan) }
+    sp.aggs = s.aggs
+    sp.wins = s.wins
+    if (error == "") { jp.run(sp) }
+    if (s.outerUses > 0) { plan.correlated = true }
+    push plan.selects sp
+  }
+
+  ; Is the query grouped, by what, and HAVING.
+  fn grouping:void (sel:Select q:Query single:boolean s:Scope sp:SelectPlan) {
+    def grouped:boolean (((array_length sel.groups) > 0) || (!null? sel.having))
+    for sel.items it:SelItem i {
+      if (false == it.star) {
+        def ie:Expr (unwrap it.e)
+        if ie.hasAgg { grouped = true }
+      }
+    }
+    if single {
+      for q.order o:OrderItem i2 {
+        def oe:Expr (unwrap o.e)
+        if oe.hasAgg { grouped = true }
+      }
+    }
+    def keys:[PExpr]
+    for sel.groups g:Expr i3 {
+      push keys (this.expr(g s))
+    }
+    s.keys = keys
+    sp.keys = keys
+    sp.grouped = grouped
+    s.grouped = grouped
+    s.allowAgg = grouped
+    if (!null? sel.having) {
+      def h:Expr (unwrap sel.having)
+      def hp:PExpr (this.expr(h s))
+      this.want(hp 1)
+      sp.having = hp
+    }
+    s.allowWin = true
+  }
+
+  fn star:void (it:SelItem s:Scope sp:SelectPlan) {
+    def found:boolean (it.qual == "")
+    for s.sources b:Bound i {
+      if ((it.qual == "") || (it.qual == b.name)) {
+        found = true
+        for b.cols c:string j {
+          push sp.items (s.ref(i j 0))
+        }
+      }
+    }
+    if (false == found) { this.fail("table") }
+    this.scopeError(s)
+  }
+
+  fn ordering:void (q:Query s:Scope plan:QueryPlan) {
+    for q.order o:OrderItem i {
+      def k:OrderPlan (new OrderPlan)
+      def oe:Expr (unwrap o.e)
+      k.desc = o.desc
+      k.out = (this.outputColumn(oe plan))
+      if (k.out < 0) { k.e = (this.expr(oe s)) }
+      push plan.order k
+    }
+  }
+
+  ; ---- statements ----
+
+  fn createTable:Table (st:Stmt) {
+    def t:Table (new Table)
+    t.name = st.name
+    if (cat.exists(st.name)) { this.fail("table") }
+    for st.defs d:ColDef i {
+      for st.defs d2:ColDef j {
+        if ((j < i) && (d2.name == d.name)) { this.fail("column") }
+      }
+      def v:Value (unwrap d.dflt)
+      if ((v.kind != 0) && (v.kind != d.ty)) { this.fail("type") }
+    }
+    t.setup(st.defs)
+    return t
+  }
+
+  fn createView:View (st:Stmt) {
+    def v:View (new View)
+    def noScope@(optional):Scope
+    def noCtes@(optional):CteDef
+    def q:Query (unwrap st.query)
+    v.name = st.name
+    v.cols = st.cols
+    v.query = q
+    if (cat.exists(st.name)) { this.fail("table") }
+    def p:QueryPlan (this.query(q noScope noCtes))
+    this.columnNames(st.cols p)
+    return v
+  }
+
+  fn drop:void (st:Stmt) {
+    def e:Entry (cat.find(st.name))
+    if (st.kind == SK.DropTable) {
+      if (null? e.table) { this.fail("table") }
+    } {
+      if (null? e.view) { this.fail("table") }
+    }
+  }
+
+  fn target:Table (name:string) {
+    def e:Entry (cat.find(name))
+    if (null? e.table) {
+      this.fail("table")
+      return (new Table)
+    }
+    return (unwrap e.table)
+  }
+
+  ; The places of named columns in a table.
+  fn places:[int] (t:Table cols:[string]) {
+    def out:[int]
+    def seen:[string:boolean]
+    for cols c:string i {
+      def at:int (t.column(c))
+      if ((at < 0) || (has seen ("n:" + c))) { this.fail("column") }
+      set seen ("n:" + c) true
+      push out at
+    }
+    return out
+  }
+
+  fn insert:InsertPlan (st:Stmt) {
+    def ip:InsertPlan (new InsertPlan)
+    def t:Table (this.target(st.name))
+    ip.table = t
+    def at:[int] (this.places(t st.cols))
+    if ((array_length st.cols) == 0) {
+      for t.cols c:ColDef i {
+        push at i
+      }
+    }
+    ip.places = at
+    if (!null? st.query) {
+      def noScope@(optional):Scope
+      def noCtes@(optional):CteDef
+      def q:Query (unwrap st.query)
+      def p:QueryPlan (this.query(q noScope noCtes))
+      ip.query = p
+      this.assignable(t at p.types)
+      return ip
+    }
+    def s:Scope (new Scope)
+    for st.rows r:ExprList i2 {
+      def row:PExprList (new PExprList)
+      def types:[int]
+      for r.items x:Expr j {
+        def px:PExpr (this.expr(x s))
+        push row.items px
+        push types px.ty
+      }
+      this.assignable(t at types)
+      push ip.rows row
+    }
+    return ip
+  }
+
+  ; Can values of these types go to these columns?
+  fn assignable:void (t:Table places:[int] types:[int]) {
+    if (error != "") { return }
+    if ((array_length places) != (array_length types)) {
+      this.fail("arity")
+      return
+    }
+    for places at:int i {
+      def c:ColDef (itemAt t.cols at)
+      this.unify(c.ty (itemAt types i))
+    }
+  }
+
+  ; UPDATE and DELETE
+  fn change:ChangePlan (st:Stmt) {
+    def cp:ChangePlan (new ChangePlan)
+    def sp:SelectPlan (new SelectPlan)
+    cp.rows = sp
+    def t:Table (this.target(st.name))
+    cp.table = t
+    if (error != "") { return cp }
+    def s:Scope (new Scope)
+    def src:Source (new Source)
+    src.name = st.name
+    src.alias = st.name
+    push s.sources (this.source(src s))
+    def jp:JoinPlanner (new JoinPlanner)
+    jp.scope = s
+    if (!null? st.cond) {
+      def cond:Expr (unwrap st.cond)
+      this.condition(cond s -1 jp)
+    }
+    cp.cols = (this.places(t st.cols))
+    def types:[int]
+    for st.sets x:Expr i {
+      def px:PExpr (this.expr(x s))
+      push cp.sets px
+      push types px.ty
+    }
+    this.assignable(t cp.cols types)
+    if (error == "") { jp.run(sp) }
+    return cp
+  }
+}

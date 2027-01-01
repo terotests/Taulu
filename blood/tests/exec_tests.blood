@@ -1,0 +1,107 @@
+namespace taulu
+
+priv fn query_rows(sql: str) -> Vec<Vec<Value>> fails { SqlError } {
+    let db = sample_db()?
+    let b = Binder.new()
+    let plan = bind_query(mut b, db, parse_query(sql)?)?
+    let run = Run.new(b.common)
+    run_temps(b.common.temps, mut db, mut run)
+    run_query(plan, db, mut run, std.u64.MAX)?
+}
+
+/// The rows in the order they come.
+priv fn ordered(sql: str) -> str fails { SqlError } { show_rows(query_rows(sql)?) }
+
+/// The rows sorted as texts, for queries without ORDER BY.
+priv fn unordered(sql: str) -> str fails { SqlError } {
+    let lines = query_rows(sql)?.map { r => show_rows([r.clone()]) }
+    lines.sort()
+    std.text.join(lines, ";")
+}
+
+test "exec: a query without FROM has one row" { assert ordered("SELECT 1, 'a'")? == "1|a" }
+test "exec: WHERE without FROM" { assert ordered("SELECT 1 WHERE 0")? == "" }
+test "exec: WHERE keeps rows that are neither 0 nor NULL" { assert unordered("SELECT id FROM t WHERE a - 10")? == "2" }
+test "exec: a unique key finds its row" { assert ordered("SELECT b FROM t WHERE id = 1 + 1")? == "y" }
+test "exec: a NULL key finds nothing" { assert ordered("SELECT b FROM t WHERE id = NULL")? == "" }
+test "exec: CROSS JOIN gives all pairs" { assert query_rows("SELECT 1 FROM t CROSS JOIN u")?.len() == 16 }
+test "exec: a comma is a CROSS JOIN" { assert query_rows("SELECT 1 FROM t, u")?.len() == 16 }
+test "exec: a comma with an equality in WHERE" { assert unordered("SELECT t.id, c FROM t, u WHERE u.id = t.id")? == "1|one;1|uno;3|three" }
+test "exec: JOIN keeps the pairs that pass ON" { assert unordered("SELECT t.id, c FROM t JOIN u ON t.id = u.id AND c <> 'uno'")? == "1|one;3|three" }
+test "exec: JOIN without an equality" { assert unordered("SELECT t.id, u.id FROM t JOIN u ON t.id < u.id")? == "1|3;2|3" }
+test "exec: NULL keys do not join" { assert query_rows("SELECT 1 FROM u x JOIN u y ON x.id = y.id")?.len() == 5 }
+test "exec: LEFT JOIN fills up with NULL" { assert unordered("SELECT t.id, c FROM t LEFT JOIN u ON t.id = u.id")? == "1|one;1|uno;2|NULL;3|three;4|NULL" }
+test "exec: LEFT JOIN keeps rows that fail ON" { assert unordered("SELECT t.id, c FROM t LEFT JOIN u ON t.id = u.id AND t.id > 2")? == "1|NULL;2|NULL;3|three;4|NULL" }
+test "exec: WHERE after a LEFT JOIN sees the NULLs" { assert unordered("SELECT t.id FROM t LEFT JOIN u ON t.id = u.id WHERE u.id IS NULL")? == "2;4" }
+test "exec: LEFT JOIN with nothing on the right" { assert unordered("SELECT t.id, x.id FROM t LEFT JOIN (SELECT id FROM u WHERE 0) x ON 1")? == "1|NULL;2|NULL;3|NULL;4|NULL" }
+test "exec: joins are left-associative" { assert unordered("SELECT t.id, u.c, w.id FROM t LEFT JOIN u ON u.id = t.id JOIN t w ON w.id = u.id + 1")? == "1|one|2;1|uno|2;3|three|4" }
+test "exec: a source may come twice" { assert unordered("SELECT x.id, y.id FROM t x JOIN t y ON x.a = y.a AND x.id < y.id")? == "1|4" }
+test "exec: the order of sources does not matter to the result" { assert unordered("SELECT t.id, w.id FROM t, t w, u WHERE t.id = u.id AND u.id = w.id AND c = 'three'")? == "3|3" }
+test "exec: a subquery in FROM" { assert ordered("SELECT x.m + 1 FROM (SELECT MAX(id) m FROM t) x")? == "5" }
+test "exec: a correlated subquery in FROM" { assert ordered("SELECT (SELECT x.m FROM (SELECT MAX(c) m FROM u WHERE u.id = t.id) x) FROM t ORDER BY id")? == "uno;NULL;three;NULL" }
+
+test "exec: GROUP BY puts NULLs in one group" { assert unordered("SELECT a, COUNT(*) FROM t GROUP BY a")? == "10|2;20|1;NULL|1" }
+test "exec: GROUP BY two columns" { assert unordered("SELECT a, b, COUNT(*) FROM t GROUP BY a, b")? == "10|x|2;20|y|1;NULL|NULL|1" }
+test "exec: no rows give no groups" { assert ordered("SELECT a FROM t WHERE 0 GROUP BY a")? == "" }
+test "exec: without GROUP BY there is one group even for no rows" { assert ordered("SELECT COUNT(*), COUNT(a), SUM(a), AVG(a), MIN(a), MAX(b) FROM t WHERE 0")? == "0|0|NULL|NULL|NULL|NULL" }
+test "exec: aggregates skip NULL" { assert ordered("SELECT COUNT(*), COUNT(a), SUM(a), AVG(a), MIN(a), MAX(a) FROM t")? == "4|3|40|13|10|20" }
+test "exec: AVG truncates toward zero" { assert ordered("SELECT AVG(0 - a) FROM t")? == "-13" }
+test "exec: COUNT DISTINCT" { assert ordered("SELECT COUNT(DISTINCT a), COUNT(DISTINCT b) FROM t")? == "2|2" }
+test "exec: COUNT DISTINCT counts in each group" { assert unordered("SELECT c IS NULL, COUNT(DISTINCT t.a) FROM t LEFT JOIN u ON t.id = u.id GROUP BY c")? == "0|0;0|1;0|1;1|2" }
+test "exec: MIN and MAX of texts" { assert ordered("SELECT MIN(c), MAX(c) FROM u")? == "nil|uno" }
+test "exec: HAVING filters groups" { assert ordered("SELECT a FROM t GROUP BY a HAVING COUNT(*) > 1")? == "10" }
+test "exec: HAVING alone makes one group" { assert ordered("SELECT 7 FROM t HAVING 1")? == "7" }
+test "exec: DISTINCT drops equal rows" { assert unordered("SELECT DISTINCT a, b FROM t")? == "10|x;20|y;NULL|NULL" }
+
+test "exec: UNION removes duplicates" { assert unordered("SELECT a FROM t UNION SELECT 20 UNION SELECT NULL")? == "10;20;NULL" }
+test "exec: UNION ALL keeps them" { assert unordered("SELECT a FROM t UNION ALL SELECT 20")? == "10;10;20;20;NULL" }
+test "exec: EXCEPT removes the rows of the right and duplicates" { assert unordered("SELECT a FROM t EXCEPT SELECT 20")? == "10;NULL" }
+test "exec: INTERSECT keeps the common rows once" { assert unordered("SELECT a FROM t INTERSECT SELECT a FROM t WHERE id <> 2")? == "10;NULL" }
+test "exec: set operations go from left to right" { assert unordered("SELECT 1 UNION SELECT 2 EXCEPT SELECT 1 UNION ALL SELECT 2")? == "2;2" }
+test "exec: UNION after UNION ALL removes duplicates" { assert unordered("SELECT 1 UNION ALL SELECT 1 UNION SELECT 2")? == "1;2" }
+
+test "exec: ORDER BY puts NULL first" { assert ordered("SELECT a, id FROM t ORDER BY a, id")? == "NULL|3;10|1;10|4;20|2" }
+test "exec: ORDER BY DESC puts NULL last" { assert ordered("SELECT a, id FROM t ORDER BY a DESC, id DESC")? == "20|2;10|4;10|1;NULL|3" }
+test "exec: ORDER BY a position" { assert ordered("SELECT b, id FROM t ORDER BY 2 DESC")? == "x|4;NULL|3;y|2;x|1" }
+test "exec: ORDER BY an output name before a column" { assert ordered("SELECT 0 - id AS id FROM t ORDER BY id")? == "-4;-3;-2;-1" }
+test "exec: ORDER BY an expression over the input" { assert ordered("SELECT b FROM t ORDER BY 0 - id")? == "x;NULL;y;x" }
+test "exec: ORDER BY an aggregate" { assert ordered("SELECT a FROM t WHERE a > 0 GROUP BY a ORDER BY COUNT(*)")? == "20;10" }
+test "exec: ORDER BY of a set operation" { assert ordered("SELECT id FROM t UNION SELECT 9 ORDER BY id DESC")? == "9;4;3;2;1" }
+test "exec: LIMIT and OFFSET" { assert ordered("SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 1")? == "2;3" }
+test "exec: LIMIT 0" { assert ordered("SELECT id FROM t LIMIT 0")? == "" }
+test "exec: OFFSET past the end" { assert ordered("SELECT id FROM t LIMIT 5 OFFSET 9")? == "" }
+
+test "exec: WITH names a query" { assert ordered("WITH w AS (SELECT MAX(id) m FROM t) SELECT x.m + y.m FROM w x, w y")? == "8" }
+test "exec: WITH sees the names before it" { assert ordered("WITH p AS (SELECT 1 n), q AS (SELECT n + 1 n FROM p) SELECT n FROM q")? == "2" }
+test "exec: WITH hides a table" { assert ordered("WITH t AS (SELECT 42 z) SELECT * FROM t")? == "42" }
+test "exec: an inner WITH hides an outer one" { assert ordered("WITH w AS (SELECT 1 n) SELECT (WITH w AS (SELECT 2 n) SELECT n FROM w), n FROM w")? == "2|1" }
+test "exec: a WITH name is known in subqueries" { assert ordered("WITH w AS (SELECT 2 n) SELECT id FROM t WHERE id IN (SELECT n FROM w)")? == "2" }
+test "exec: recursion with UNION ALL" { assert ordered("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT SUM(n), COUNT(*) FROM r")? == "15|5" }
+test "exec: recursion with UNION ends when nothing is new" { assert ordered("WITH RECURSIVE r (n) AS (SELECT 1 UNION SELECT n * 2 % 7 FROM r) SELECT n FROM r ORDER BY n")? == "1;2;4" }
+test "exec: recursion with UNION drops duplicates of the first rows" { assert ordered("WITH RECURSIVE r (n) AS (SELECT a FROM t UNION SELECT n FROM r) SELECT n FROM r ORDER BY n")? == "NULL;10;20" }
+test "exec: recursion may join the new rows from either side" {
+    assert ordered("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT t.id FROM r JOIN t ON t.id = n + 1) SELECT n FROM r ORDER BY n")? == "1;2;3;4"
+    assert ordered("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT t.id FROM t, r WHERE t.id = n + 1) SELECT n FROM r ORDER BY n")? == "1;2;3;4"
+}
+test "exec: RECURSIVE before a list without recursion" { assert ordered("WITH RECURSIVE w AS (SELECT 3 n) SELECT n FROM w")? == "3" }
+test "exec: a view runs its query" { assert ordered("SELECT x, y FROM v ORDER BY x")? == "1|x;2|y" }
+test "exec: a view joins like a table" { assert unordered("SELECT v.x, c FROM v LEFT JOIN u ON u.id = v.x")? == "1|one;1|uno;2|NULL" }
+
+test "exec: cardinality: a subquery that gives two rows for a row" {
+    assert (try query_rows("SELECT (SELECT c FROM u WHERE u.id = t.id) FROM t")) is .Err(e) && e.kind == .Cardinality
+}
+test "exec: cardinality: no error when nothing reads the subquery" {
+    assert ordered("SELECT (SELECT id FROM t) FROM t WHERE 0")? == ""
+}
+test "exec: rows of UPDATE and DELETE are found by key and by condition" {
+    let db = sample_db()?
+    let b = Binder.new()
+    let p = bind_change(mut b, db, "t", [], [parse_condition("a = 10 AND id > 1")?])?
+    let run = Run.new(b.common)
+    assert matching_rows(p.step, db, mut run)? == [3]
+}
+
+priv fn parse_condition(s: str) -> Ex fails { SqlError } {
+    let p = Parser.new(s)
+    expr(mut p, 0)?
+}

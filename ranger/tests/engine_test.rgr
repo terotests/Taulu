@@ -1,0 +1,52 @@
+Import "../src/engine.rgr"
+
+class EngineTest {
+  ; A script against its output, with / for the line ends of the output.
+  sfn is:void (t:Check name:string script:string expected:string) {
+    def lines:[string] (strsplit (Engine.run(script)) "\n")
+    t.equal(name (join lines "/") expected)
+  }
+  ; The same after CREATE TABLE and INSERT, whose output is left out.
+  sfn after:void (t:Check name:string script:string expected:string) {
+    def start:string "CREATE TABLE t (id INT PRIMARY KEY, n INT DEFAULT 7, s TEXT); INSERT INTO t VALUES (1, 10, 'a'), (2, 20, NULL); "
+    EngineTest.is(t name (start + script) ("ok/inserted 2/" + expected))
+  }
+
+  sfn all:void (t:Check) {
+    EngineTest.is(t "an empty script prints nothing" " ; -- nothing\n ;" "")
+    EngineTest.is(t "a query prints names, rows and their number" "SELECT 1 a, NULL, 'x y';" "a|?|?/1|NULL|x y/(1 rows)")
+    EngineTest.is(t "a query without rows prints its names" "SELECT 1 a WHERE 0;" "a/(0 rows)")
+    EngineTest.is(t "a syntax error does not stop the script" "SELEC 1; SELECT 2 b;" "error: syntax/b/2/(1 rows)")
+    EngineTest.is(t "a failed CREATE creates nothing" "CREATE TABLE x (a INT DEFAULT 'a'); SELECT 1 FROM x;" "error: type/error: table")
+
+    EngineTest.after(t "columns that are not listed get their default or NULL" "INSERT INTO t (id) VALUES (3); SELECT * FROM t WHERE id = 3;" "inserted 1/id|n|s/3|7|NULL/(1 rows)")
+    EngineTest.after(t "listed columns come in the order of the list" "INSERT INTO t (s, id) VALUES ('z', 3); SELECT s FROM t WHERE id = 3;" "inserted 1/s/z/(1 rows)")
+    EngineTest.after(t "a listed NULL is not the default" "INSERT INTO t (id, n) VALUES (3, NULL); SELECT n FROM t WHERE id = 3;" "inserted 1/n/NULL/(1 rows)")
+    EngineTest.after(t "INSERT SELECT sees the table as it was" "INSERT INTO t SELECT id + 2, n, s FROM t; SELECT COUNT(*) FROM t;" "inserted 2/?/4/(1 rows)")
+    EngineTest.after(t "INSERT takes a query with WITH" "INSERT INTO t (id) WITH a AS (SELECT 5 x) SELECT x FROM a; SELECT MAX(id) FROM t;" "inserted 1/?/5/(1 rows)")
+    EngineTest.after(t "a failed INSERT changes nothing" "INSERT INTO t VALUES (3, 1, 'x'), (1, 1, 'y'); SELECT COUNT(*) FROM t;" "error: constraint/?/2/(1 rows)")
+    EngineTest.after(t "a subquery with two rows fails the INSERT" "INSERT INTO t (id) VALUES ((SELECT id FROM t)); SELECT COUNT(*) FROM t;" "error: cardinality/?/2/(1 rows)")
+
+    EngineTest.after(t "UPDATE counts the rows that matched" "UPDATE t SET n = n WHERE id = 2;" "updated 1")
+    EngineTest.after(t "UPDATE may move keys over each other" "UPDATE t SET id = id + 1; SELECT id FROM t ORDER BY id;" "updated 2/id/2/3/(2 rows)")
+    EngineTest.after(t "UPDATE reads the values from before" "UPDATE t SET id = n, n = id; SELECT id, n FROM t ORDER BY id;" "updated 2/id|n/10|1/20|2/(2 rows)")
+    EngineTest.after(t "subqueries of UPDATE read the table from before" "UPDATE t SET n = (SELECT SUM(n) FROM t); SELECT n FROM t;" "updated 2/n/30/30/(2 rows)")
+    EngineTest.after(t "a failed UPDATE changes nothing" "UPDATE t SET id = 5; SELECT id FROM t ORDER BY id;" "error: constraint/id/1/2/(2 rows)")
+    EngineTest.after(t "DELETE counts the rows that went" "DELETE FROM t WHERE n > 10; SELECT id FROM t;" "deleted 1/id/1/(1 rows)")
+    EngineTest.after(t "DELETE without WHERE takes all" "DELETE FROM t; SELECT COUNT(*) FROM t;" "deleted 2/?/0/(1 rows)")
+    EngineTest.after(t "the condition of DELETE sees the table from before" "DELETE FROM t WHERE (SELECT COUNT(*) FROM t) = 2; SELECT COUNT(*) FROM t;" "deleted 2/?/0/(1 rows)")
+    EngineTest.after(t "a dropped table is unknown and can be made again" "DROP TABLE t; SELECT 1 FROM t; CREATE TABLE t (a INT);" "ok/error: table/ok")
+
+    EngineTest.after(t "ROLLBACK undoes everything since BEGIN" "BEGIN; DELETE FROM t; DROP TABLE t; CREATE TABLE t (z INT); CREATE TABLE q (z INT); ROLLBACK; SELECT id FROM t ORDER BY 1; SELECT 1 FROM q;" "ok/deleted 2/ok/ok/ok/ok/id/1/2/(2 rows)/error: table")
+    EngineTest.after(t "COMMIT keeps everything" "BEGIN; DELETE FROM t; COMMIT; SELECT COUNT(*) FROM t;" "ok/deleted 2/ok/?/0/(1 rows)")
+    EngineTest.after(t "a failed statement does not end the transaction" "BEGIN; DELETE FROM t; SELECT nope; ROLLBACK; SELECT COUNT(*) FROM t;" "ok/deleted 2/error: column/ok/?/2/(1 rows)")
+    EngineTest.is(t "BEGIN inside a transaction is an error" "BEGIN; BEGIN; COMMIT;" "ok/error: transaction/ok")
+    EngineTest.is(t "COMMIT outside a transaction is an error" "COMMIT;" "error: transaction")
+    EngineTest.is(t "ROLLBACK outside a transaction is an error" "BEGIN; ROLLBACK; ROLLBACK;" "ok/ok/error: transaction")
+
+    EngineTest.after(t "a view sees the data of the moment" "CREATE VIEW v AS SELECT id FROM t; DELETE FROM t WHERE id = 1; SELECT * FROM v;" "ok/deleted 1/id/2/(1 rows)")
+    EngineTest.after(t "a view of a dropped table is an error until it is back" "CREATE VIEW v AS SELECT id FROM t; BEGIN; DROP TABLE t; SELECT * FROM v; ROLLBACK; SELECT * FROM v WHERE id = 1;" "ok/ok/ok/error: table/ok/id/1/(1 rows)")
+    EngineTest.after(t "a dropped view is unknown" "CREATE VIEW v AS SELECT 1; DROP VIEW v; SELECT * FROM v;" "ok/ok/error: table")
+    EngineTest.after(t "a failed CREATE VIEW creates nothing" "CREATE VIEW v AS SELECT nope FROM t; DROP VIEW v;" "error: column/error: table")
+  }
+}

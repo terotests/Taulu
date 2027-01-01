@@ -1,0 +1,36 @@
+namespace taulu
+
+/// The tokens, each with the first letter of its kind.
+priv fn show_toks(s: str) -> str {
+    let out: Vec<str> = []
+    for t in tokenize(s) {
+        out.push(match t {
+            .Word(w) => "W:$w"
+            .Name(n) => "N:$n"
+            .Int(i) => "I:$i"
+            .Text(x) => "T:$x"
+            .Sym(x) => x.clone()
+            .Bad => "bad"
+            .End => "end"
+        })
+    }
+    std.text.join(out, " ")
+}
+
+test "lexer: keywords are in lower case whatever their case" { assert show_toks("SeLeCt FROM") == "W:select W:from end" }
+test "lexer: names are in lower case" { assert show_toks("Foo_1 _x") == "N:foo_1 N:_x end" }
+test "lexer: function names are reserved" { assert show_toks("Dense_Rank") == "W:dense_rank end" }
+test "lexer: numbers" { assert show_toks("0 42 2147483647") == "I:0 I:42 I:2147483647 end" }
+test "lexer: a minus is not part of a number" { assert show_toks("-7") == "- I:7 end" }
+test "lexer: two quotes in a text are one" { assert show_toks("'O''Neil' ''''") == "T:O'Neil T:' end" }
+test "lexer: the empty text" { assert show_toks("''") == "T: end" }
+test "lexer: a text may hold ; and --" { assert show_toks("'a;b--c'") == "T:a;b--c end" }
+test "lexer: a text keeps its case and newlines" { assert show_toks("'A\nb'") == "T:A\nb end" }
+test "lexer: a comment runs to the end of the line" { assert show_toks("1 -- x ; 'y\n2") == "I:1 I:2 end" }
+test "lexer: a comment may end the script" { assert show_toks("1 --") == "I:1 end" }
+test "lexer: white space only separates" { assert show_toks(" \t\r\n1\n,2") == "I:1 , I:2 end" }
+test "lexer: operators of two characters" { assert show_toks("<=>=<>!=||") == "<= >= <> != || end" }
+test "lexer: operators of one character" { assert show_toks("<>+-*/%=(.)") == "<> + - * / % = ( . ) end" }
+test "lexer: an unknown character is bad" { assert show_toks("a # b") == "N:a bad N:b end" }
+test "lexer: a lone | is bad" { assert show_toks("a|b") == "N:a bad N:b end" }
+test "lexer: a text without an end is bad" { assert show_toks("1 'abc; 2") == "I:1 bad end" }

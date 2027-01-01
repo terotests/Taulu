@@ -1,91 +1,135 @@
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Tok {
-    /// Keyword, lower case.
-    Kw(&'static str),
-    /// Name, lower case.
+//! The script to tokens.
+
+use std::rc::Rc;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Token {
+    /// A name or the name of a function, in lower case.
     Name(String),
+    /// A keyword, in upper case.
+    Key(&'static str),
     Int(i64),
-    Str(String),
+    Text(Rc<str>),
     Sym(&'static str),
-    Semi,
-    /// Anything that is no token of the language.
+    /// Something that is no token: a syntax error wherever it stands.
     Bad,
 }
 
-const KEYWORDS: &[&str] = &[
-    "create", "table", "primary", "key", "not", "null", "unique", "default", "drop", "insert",
-    "into", "values", "select", "update", "set", "where", "delete", "from", "begin", "commit",
-    "rollback", "distinct", "group", "by", "having", "union", "all", "except", "intersect",
-    "order", "asc", "desc", "limit", "offset", "as", "cross", "join", "inner", "on", "left",
-    "outer", "and", "or", "is", "in", "between", "like", "case", "when", "then", "else", "end",
-    "exists", "int", "text", "with", "recursive", "view", "over", "partition", "rows",
-    "unbounded", "preceding", "following", "current", "row",
+/// Sorted, for binary search.
+const KEYWORDS: [&str; 66] = [
+    "ALL", "AND", "AS", "ASC", "BEGIN", "BETWEEN", "BY", "CASE", "COMMIT", "CREATE", "CROSS",
+    "CURRENT", "DEFAULT", "DELETE", "DESC", "DISTINCT", "DROP", "ELSE", "END", "EXCEPT",
+    "EXISTS", "FOLLOWING", "FROM", "GROUP", "HAVING", "IN", "INNER", "INSERT", "INT",
+    "INTERSECT", "INTO", "IS", "JOIN", "KEY", "LEFT", "LIKE", "LIMIT", "NOT", "NULL", "OFFSET",
+    "ON", "OR", "ORDER", "OUTER", "OVER", "PARTITION", "PRECEDING", "PRIMARY", "RECURSIVE",
+    "ROLLBACK", "ROW", "ROWS", "SELECT", "SET", "TABLE", "TEXT", "THEN", "UNBOUNDED", "UNION",
+    "UNIQUE", "UPDATE", "VALUES", "VIEW", "WHEN", "WHERE", "WITH",
 ];
 
-const SYMBOLS: &[&str] = &[
-    "||", "<>", "!=", "<=", ">=", "(", ")", ",", ".", "*", "/", "%", "+", "-", "=", "<", ">",
-];
+fn keyword(word: &str) -> Option<&'static str> {
+    KEYWORDS
+        .binary_search_by(|k| k.bytes().cmp(word.bytes().map(|b| b.to_ascii_uppercase())))
+        .ok()
+        .map(|i| KEYWORDS[i])
+}
 
-pub fn lex(src: &[u8]) -> Vec<Tok> {
-    let mut toks = Vec::new();
-    let mut i = 0;
-    while i < src.len() {
-        let c = src[i];
-        if c.is_ascii_whitespace() || c == 0x0b {
-            i += 1;
-        } else if src[i..].starts_with(b"--") {
-            while i < src.len() && src[i] != b'\n' {
-                i += 1;
+fn is_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+pub fn tokenize(script: &str) -> Vec<Token> {
+    let src = script.as_bytes();
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < src.len() {
+        let b = src[at];
+        let start = at;
+        if b.is_ascii_whitespace() {
+            at += 1;
+        } else if b == b'-' && src.get(at + 1) == Some(&b'-') {
+            while at < src.len() && src[at] != b'\n' {
+                at += 1;
             }
-        } else if c == b';' {
-            toks.push(Tok::Semi);
-            i += 1;
-        } else if c.is_ascii_digit() {
-            let start = i;
-            while i < src.len() && src[i].is_ascii_digit() {
-                i += 1;
+        } else if is_word(b) {
+            while at < src.len() && is_word(src[at]) {
+                at += 1;
             }
-            let digits = std::str::from_utf8(&src[start..i]).unwrap_or("");
-            toks.push(digits.parse().map_or(Tok::Bad, Tok::Int));
-        } else if c.is_ascii_alphabetic() || c == b'_' {
-            let start = i;
-            while i < src.len() && (src[i].is_ascii_alphanumeric() || src[i] == b'_') {
-                i += 1;
-            }
-            let word = String::from_utf8_lossy(&src[start..i]).to_ascii_lowercase();
-            toks.push(match KEYWORDS.iter().find(|k| **k == word) {
-                Some(k) => Tok::Kw(k),
-                None => Tok::Name(word),
-            });
-        } else if c == b'\'' {
-            i += 1;
-            let mut text = Vec::new();
-            let mut closed = false;
-            while i < src.len() {
-                if src[i] == b'\'' {
-                    if src.get(i + 1) == Some(&b'\'') {
-                        i += 1;
-                    } else {
-                        i += 1;
-                        closed = true;
-                        break;
-                    }
-                }
-                text.push(src[i]);
-                i += 1;
-            }
-            toks.push(if closed {
-                Tok::Str(String::from_utf8_lossy(&text).into_owned())
+            let word = &script[start..at];
+            out.push(if b.is_ascii_digit() {
+                word.parse().map_or(Token::Bad, Token::Int)
             } else {
-                Tok::Bad
+                match keyword(word) {
+                    Some(k) => Token::Key(k),
+                    None => Token::Name(word.to_ascii_lowercase()),
+                }
             });
-        } else if let Some(s) = SYMBOLS.iter().find(|s| src[i..].starts_with(s.as_bytes())) {
-            toks.push(Tok::Sym(s));
-            i += s.len();
+        } else if b == b'\'' {
+            out.push(text(script, &mut at));
         } else {
-            toks.push(Tok::Bad);
-            i += 1;
+            let pair = src.get(at..at + 2).unwrap_or(b"");
+            let (symbol, len) = symbol(b, pair);
+            out.push(symbol);
+            at += len;
         }
     }
-    toks
+    out
 }
+
+/// A text literal that starts at `at`; moves `at` behind it.
+fn text(script: &str, at: &mut usize) -> Token {
+    let src = script.as_bytes();
+    let mut value = String::new();
+    let mut from = *at + 1;
+    loop {
+        match src[from..].iter().position(|&b| b == b'\'') {
+            None => {
+                *at = src.len();
+                return Token::Bad;
+            }
+            Some(n) => {
+                value.push_str(&script[from..from + n]);
+                from += n + 1;
+                if src.get(from) != Some(&b'\'') {
+                    *at = from;
+                    return Token::Text(Rc::from(value));
+                }
+                value.push('\'');
+                from += 1;
+            }
+        }
+    }
+}
+
+fn symbol(b: u8, pair: &[u8]) -> (Token, usize) {
+    let two = match pair {
+        b"<>" | b"!=" => "<>",
+        b"<=" => "<=",
+        b">=" => ">=",
+        b"||" => "||",
+        _ => "",
+    };
+    if !two.is_empty() {
+        return (Token::Sym(two), 2);
+    }
+    let one = match b {
+        b'(' => "(",
+        b')' => ")",
+        b',' => ",",
+        b';' => ";",
+        b'.' => ".",
+        b'*' => "*",
+        b'/' => "/",
+        b'%' => "%",
+        b'+' => "+",
+        b'-' => "-",
+        b'=' => "=",
+        b'<' => "<",
+        b'>' => ">",
+        _ => return (Token::Bad, 1),
+    };
+    (Token::Sym(one), 1)
+}
+
+#[cfg(test)]
+#[path = "../tests/lexer_test.rs"]
+mod tests;

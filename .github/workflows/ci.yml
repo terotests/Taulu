@@ -14,4 +14,8 @@ jobs:
       - run: npm install -g ranger-compiler@4.2.0 --omit=optional
       - run: scripts/build.sh
         env: { RGRC: rgrc }
+      - run: rust/unit.sh
+      - run: ranger-rs/unit.sh
+      - run: ranger/unit.sh
+        env: { RGRC: rgrc }
       - run: python3 tests/run.py -n 30

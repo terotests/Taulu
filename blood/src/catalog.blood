@@ -1,0 +1,240 @@
+/// The tables with their rows, constraints and key indexes, the views, and the log that
+/// ROLLBACK undoes: it costs what the transaction changed, not what the tables hold.
+namespace taulu
+
+/// The rows of a PRIMARY KEY or UNIQUE column by value, without the NULLs.
+pub struct KeyIndex { col: u32, map: Map<Value, u32> }
+
+pub struct TableData { cols: Vec<ColumnDef>, rows: Vec<Vec<Value>>, keys: Vec<KeyIndex> }
+
+pub struct View { cols: Vec<str>, q: Query }
+
+@derive(Copy, Eq)
+pub enum Entry { Table(u32), View(u32) }
+
+pub enum Undo {
+    Created(str)
+    Dropped { name: str, entry: Entry }
+    Inserted { table: u32, count: u64 }
+    Deleted { table: u32, row: u32, old: Vec<Value> }
+    Updated { table: u32, rows: Vec<u32>, old: Vec<Vec<Value>> }
+}
+
+/// The rows of a WITH query, a view or a subquery in FROM, for one statement.
+pub struct Temp { rows: Vec<Vec<Value>>, failed: Option<SqlError> }
+
+pub struct Catalog {
+    names: Map<str, Entry>
+    tables: Vec<TableData>
+    views: Vec<View>
+    undo: Vec<Undo>
+    open: bool
+    temps: Vec<Temp>
+    /// The new rows while a recursive query runs.
+    delta: Vec<Vec<Value>>
+}
+
+pub fn Catalog.new() -> Catalog {
+    Catalog { names: Map.new(), tables: [], views: [], undo: [], open: false, temps: [], delta: [] }
+}
+
+priv fn violated() -> SqlError { SqlError { kind: .Constraint } }
+
+priv fn no_table() -> SqlError { SqlError { kind: .Table } }
+
+pub fn Catalog.entry(c: Catalog, name: str) -> Option<Entry> { c.names.lookup(name) }
+
+/// The number of the table `name`; a view is not one.
+pub fn Catalog.table_id(c: Catalog, name: str) -> u32 fails { SqlError } {
+    if c.names.lookup(name) is .Some(e) && e is .Table(id) { return id }
+    fail no_table()
+}
+
+priv fn log(mut c: Catalog, move u: Undo) { if c.open { c.undo.push(move u) } }
+
+priv fn define(mut c: Catalog, name: str, entry: Entry) fails { SqlError } {
+    if c.names.contains(name) { fail no_table() }
+    c.names.insert(name.clone(), entry)
+    log(mut c, .Created(name.clone()))
+}
+
+pub fn Catalog.create_table(mut c: Catalog, name: str, cols: Vec<ColumnDef>) fails { SqlError } {
+    define(mut c, name, .Table(c.tables.len().to_u32()))?
+    let keys: Vec<KeyIndex> = []
+    for i in 0..cols.len() {
+        if cols[i].unique { keys.push(KeyIndex { col: i.to_u32(), map: Map.new() }) }
+    }
+    c.tables.push(TableData { cols: cols.clone(), rows: [], keys })
+}
+
+pub fn Catalog.create_view(mut c: Catalog, name: str, cols: Vec<str>, move q: Query) fails { SqlError } {
+    define(mut c, name, .View(c.views.len().to_u32()))?
+    c.views.push(View { cols: cols.clone(), q })
+}
+
+/// Frees the rows of a table that no name leads to any more.
+priv fn release(mut c: Catalog, entry: Entry) {
+    if entry is .Table(id) {
+        c.tables[id].rows = []
+        c.tables[id].keys = []
+    }
+}
+
+pub fn Catalog.drop_entry(mut c: Catalog, name: str, view_wanted: bool) fails { SqlError } {
+    let .Some(entry) = c.names.lookup(name) else { fail no_table() }
+    if (entry is .View(_)) != view_wanted { fail no_table() }
+    let _ = c.names.remove(name)
+    if c.open { c.undo.push(.Dropped { name: name.clone(), entry }) } else { release(mut c, entry) }
+}
+
+priv fn has_bad_null(t: TableData, row: Vec<Value>) -> bool {
+    for i in 0..t.cols.len() {
+        if t.cols[i].not_null && is_null(row[i]) { return true }
+    }
+    false
+}
+
+/// Points the keys of `row` to its place `id`.
+priv fn add_keys(mut t: TableData, id: u64) {
+    for i in 0..t.keys.len() {
+        let col = t.keys[i].col
+        let v = t.rows[id][col].clone()
+        if !is_null(v) { t.keys[i].map.insert(v, id.to_u32()) }
+    }
+}
+
+priv fn drop_keys(mut t: TableData, id: u64) {
+    for i in 0..t.keys.len() {
+        let col = t.keys[i].col
+        let _ = t.keys[i].map.remove(t.rows[id][col])
+    }
+}
+
+priv fn pop_rows(mut t: TableData, count: u64) {
+    for _ in 0..count {
+        let last = t.rows.len() - 1
+        drop_keys(mut t, last)
+        t.rows.truncate(last)
+    }
+}
+
+priv fn clashes(t: TableData, row: Vec<Value>) -> bool {
+    for k in t.keys {
+        if k.map.contains(row[k.col]) { return true }
+    }
+    false
+}
+
+/// Adds all of `rows` or, when one breaks a constraint, none.
+pub fn Catalog.insert_rows(mut c: Catalog, table: u32, move rows: Vec<Vec<Value>>) fails { SqlError } {
+    let count = rows.len()
+    let done: u64 = 0
+    for row in move rows {
+        if has_bad_null(c.tables[table], row) || clashes(c.tables[table], row) {
+            pop_rows(mut c.tables[table], done)
+            fail violated()
+        }
+        let id = c.tables[table].rows.len()
+        c.tables[table].rows.push(move row)
+        add_keys(mut c.tables[table], id)
+        done += 1
+    }
+    log(mut c, .Inserted { table, count })
+}
+
+/// Takes the row `id` out; the last row moves to its place.
+priv fn take_row(mut t: TableData, id: u64) -> Vec<Value> {
+    let last = t.rows.len() - 1
+    drop_keys(mut t, id)
+    if id != last { drop_keys(mut t, last) }
+    t.rows.swap(id, last)
+    let old = std.mem.take(mut t.rows[last])
+    t.rows.truncate(last)
+    if id != last { add_keys(mut t, id) }
+    old
+}
+
+/// Undoes `take_row`.
+priv fn put_row_back(mut t: TableData, id: u64, move old: Vec<Value>) {
+    let last = t.rows.len()
+    if id != last { drop_keys(mut t, id) }
+    t.rows.push(move old)
+    t.rows.swap(id, last)
+    add_keys(mut t, id)
+    if id != last { add_keys(mut t, last) }
+}
+
+/// Removes the rows `ids`, which are in ascending order.
+pub fn Catalog.delete_rows(mut c: Catalog, table: u32, ids: Vec<u32>) {
+    for i in 0..ids.len() {
+        let row = ids[ids.len() - 1 - i]
+        let old = take_row(mut c.tables[table], row.to_u64())
+        log(mut c, .Deleted { table, row, old })
+    }
+}
+
+/// Whether the column of `k` would hold a value twice once the rows `ids` are `rows`.
+priv fn key_breaks(t: TableData, k: KeyIndex, ids: Vec<u32>, rows: Vec<Vec<Value>>) -> bool {
+    let fresh: Set<Value> = Set.new()
+    for i in 0..ids.len() {
+        let v = rows[i][k.col].clone()
+        if is_null(v) { continue }
+        if k.map.lookup(v) is .Some(holder) {
+            if !(try ids.binary_search(holder)).is_ok() { return true }
+        }
+        if !fresh.insert(v) { return true }
+    }
+    false
+}
+
+/// Puts `rows` in the places `ids` (and what was there into `rows`), keys included.
+priv fn exchange(mut t: TableData, ids: Vec<u32>, mut rows: Vec<Vec<Value>>) {
+    for id in ids { drop_keys(mut t, id.to_u64()) }
+    for i in 0..ids.len() { std.mem.swap(mut t.rows[ids[i]], mut rows[i]) }
+    for id in ids { add_keys(mut t, id.to_u64()) }
+}
+
+/// Replaces the rows `ids` (ascending) by `rows`; UNIQUE is judged on the finished table.
+pub fn Catalog.update_rows(mut c: Catalog, table: u32, move ids: Vec<u32>, move rows: Vec<Vec<Value>>) fails { SqlError } {
+    for row in rows {
+        if has_bad_null(c.tables[table], row) { fail violated() }
+    }
+    for k in c.tables[table].keys {
+        if key_breaks(c.tables[table], k, ids, rows) { fail violated() }
+    }
+    exchange(mut c.tables[table], ids, mut rows)
+    log(mut c, .Updated { table, rows: ids, old: rows })
+}
+
+pub fn Catalog.begin(mut c: Catalog) fails { SqlError } {
+    if c.open { fail SqlError { kind: .Transaction } }
+    c.open = true
+}
+
+priv fn close(mut c: Catalog) -> Vec<Undo> fails { SqlError } {
+    if !c.open { fail SqlError { kind: .Transaction } }
+    c.open = false
+    std.mem.take(mut c.undo)
+}
+
+pub fn Catalog.commit(mut c: Catalog) fails { SqlError } {
+    for u in close(mut c)? {
+        if u is .Dropped { entry, .. } { release(mut c, entry) }
+    }
+}
+
+pub fn Catalog.rollback(mut c: Catalog) fails { SqlError } {
+    let log = close(mut c)?
+    log.reverse()
+    for u in move log { undo_one(mut c, move u) }
+}
+
+priv fn undo_one(mut c: Catalog, move u: Undo) {
+    match move u {
+        .Created(name) => if c.names.remove(name) is .Some(entry) { release(mut c, entry) }
+        .Dropped { name, entry } => c.names.insert(name, entry)
+        .Inserted { table, count } => pop_rows(mut c.tables[table], count)
+        .Deleted { table, row, old } => put_row_back(mut c.tables[table], row.to_u64(), move old)
+        .Updated { table, rows, old } => exchange(mut c.tables[table], rows, mut old)
+    }
+}

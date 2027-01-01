@@ -1,0 +1,78 @@
+namespace taulu
+
+/// The value of an expression for the row `id` = 1, `a` = 5, `b` = 'x', `n` = NULL.
+priv fn ev(s: str) -> str fails { SqlError } {
+    let db = Catalog.new()
+    make_table(mut db, "CREATE TABLE t (id INT, a INT, b TEXT, n INT)", "1|5|x|NULL;2|6|y|NULL")?
+    let p = Parser.new(s)
+    let e = expr(mut p, 0)?
+    let scope = Scope.new()
+    scope.sources.push(ScopeSource {
+        name: "o", offset: 0,
+        cols: [ColInfo { name: "id", ty: .Int }, ColInfo { name: "a", ty: .Int }, ColInfo { name: "b", ty: .Text }, ColInfo { name: "n", ty: .Int }],
+    })
+    scope.used = Vec.filled(4, false)
+    let b = Binder.new()
+    b.scopes.push(scope)
+    let (x, _) = bind_expr(mut b, db, e)?
+    let run = Run.new(b.common)
+    run_temps(b.common.temps, mut db, mut run)
+    match try eval(x, vals("1|5|x|NULL"), db, mut run) {
+        .Ok(v) => show_value(v)
+        .Err(err) => err.kind.word()
+    }
+}
+
+test "eval: a column" { assert ev("a")? == "5" }
+test "eval: arithmetic" { assert ev("a * 2 + id - 7 / 2 % 2")? == "10" }
+test "eval: NULL in each arithmetic operator" { assert ev("COALESCE(n + 1, n - 1, n * 0, n / 1, n % 1, -n, 'none' = 'x')")? == "0" }
+test "eval: division by 0" { assert ev("a / 0")? == "NULL" }
+test "eval: ||" { assert ev("a || b || -1")? == "5x-1" }
+test "eval: NULL in ||" { assert ev("b || n")? == "NULL" }
+test "eval: each comparison" { assert ev("(1 = 1) || (1 <> 1) || (1 < 2) || (2 <= 1) || (1 > 2) || (2 >= 2)")? == "101001" }
+test "eval: texts compare by character code" { assert ev("('B' < 'a') || ('a' > 'ab')")? == "10" }
+test "eval: NULL in each comparison" {
+    for op in ["=", "<>", "<", "<=", ">", ">="] { assert ev("n $op 1")? == "NULL" }
+}
+test "eval: NULL is not equal to NULL" { assert ev("n = NULL")? == "NULL" }
+test "eval: 0 AND NULL is 0 on both sides" { assert ev("(0 AND n) || (n AND 0)")? == "00" }
+test "eval: 1 AND NULL is NULL" { assert ev("1 AND n")? == "NULL" }
+test "eval: 1 OR NULL is 1 on both sides" { assert ev("(1 OR n) || (n OR 1)")? == "11" }
+test "eval: 0 OR NULL is NULL" { assert ev("0 OR n")? == "NULL" }
+test "eval: logic gives 1 for any true number" { assert ev("(5 AND 3) || (5 OR 0) || (NOT 5)")? == "110" }
+test "eval: NOT NULL is NULL" { assert ev("NOT n")? == "NULL" }
+test "eval: IS NULL is never NULL" { assert ev("(n IS NULL) || (a IS NULL) || (n IS NOT NULL) || (a IS NOT NULL)")? == "1001" }
+test "eval: BETWEEN includes both ends" { assert ev("(5 BETWEEN 5 AND 6) || (6 BETWEEN 5 AND 6) || (7 BETWEEN 5 AND 6)")? == "110" }
+test "eval: BETWEEN with a NULL end can be 0" { assert ev("5 BETWEEN n AND 3")? == "0" }
+test "eval: BETWEEN with a NULL end can be NULL" { assert ev("5 BETWEEN n AND 9")? == "NULL" }
+test "eval: NOT BETWEEN" { assert ev("a NOT BETWEEN 1 AND 3")? == "1" }
+test "eval: LIKE" { assert ev("'Hello' LIKE 'h%_O'")? == "1" }
+test "eval: LIKE with NULL" { assert ev("b LIKE NULL")? == "NULL" }
+test "eval: IN finds a member" { assert ev("a IN (1, n, 5)")? == "1" }
+test "eval: IN without a member but with NULL is NULL" { assert ev("a IN (1, n)")? == "NULL" }
+test "eval: IN without a member is 0" { assert ev("a IN (1, 2)")? == "0" }
+test "eval: NULL IN a list is NULL" { assert ev("n IN (1, 2)")? == "NULL" }
+test "eval: NOT IN negates" { assert ev("(a NOT IN (1)) || (a NOT IN (5))")? == "10" }
+test "eval: NOT IN with NULL is NULL" { assert ev("a NOT IN (1, n)")? == "NULL" }
+test "eval: CASE takes the first true condition" { assert ev("CASE WHEN n THEN 1 WHEN a > 1 THEN 2 WHEN 1 THEN 3 END")? == "2" }
+test "eval: CASE without a match takes ELSE" { assert ev("CASE WHEN 0 THEN 1 ELSE 4 END")? == "4" }
+test "eval: CASE without a match and ELSE is NULL" { assert ev("CASE WHEN 0 THEN 1 END")? == "NULL" }
+test "eval: CASE compares its value" { assert ev("CASE a WHEN 1 THEN 'one' WHEN 5 THEN 'five' END")? == "five" }
+test "eval: a NULL CASE value matches nothing" { assert ev("CASE n WHEN NULL THEN 1 ELSE 2 END")? == "2" }
+test "eval: functions" { assert ev("UPPER(b) || LOWER('Q') || LENGTH('abc') || ABS(-2) || SUBSTR('hello', 2, 2)")? == "Xq32el" }
+test "eval: NULL in functions" { assert ev("LENGTH(NULL) IS NULL AND UPPER(NULL) IS NULL AND ABS(n) IS NULL AND SUBSTR(b, n, 1) IS NULL")? == "1" }
+test "eval: COALESCE takes the first that is not NULL" { assert ev("COALESCE(n, n, a, 1)")? == "5" }
+test "eval: COALESCE of NULLs is NULL" { assert ev("COALESCE(n, NULL)")? == "NULL" }
+test "eval: NULLIF of equals is NULL" { assert ev("NULLIF(a, 5)")? == "NULL" }
+test "eval: NULLIF of others is the first" { assert ev("NULLIF(a, n)")? == "5" }
+test "eval: a scalar subquery" { assert ev("(SELECT MAX(a) FROM t)")? == "6" }
+test "eval: a scalar subquery without rows is NULL" { assert ev("(SELECT a FROM t WHERE id = 9)")? == "NULL" }
+test "eval: cardinality: a scalar subquery with two rows" { assert ev("(SELECT a FROM t)")? == "cardinality" }
+test "eval: a correlated subquery reads the outer row" { assert ev("(SELECT t.a FROM t WHERE t.id = o.id + 1)")? == "6" }
+test "eval: a subquery two levels down reads the outer row" { assert ev("(SELECT MAX((SELECT o.a + t.a)) FROM t)")? == "11" }
+test "eval: EXISTS" { assert ev("EXISTS (SELECT 1 FROM t WHERE t.id = o.id) || EXISTS (SELECT 1 FROM t WHERE t.id = o.a)")? == "10" }
+test "eval: IN a query" { assert ev("(a IN (SELECT a FROM t)) || (1 IN (SELECT a FROM t))")? == "10" }
+test "eval: IN a query with NULL" { assert ev("a + 9 IN (SELECT n FROM t)")? == "NULL" }
+test "eval: NULL IN an empty query is 0" { assert ev("n IN (SELECT a FROM t WHERE 0)")? == "0" }
+test "eval: NULL NOT IN an empty query is 1" { assert ev("n NOT IN (SELECT a FROM t WHERE 0)")? == "1" }
+test "eval: IN a correlated query" { assert ev("6 IN (SELECT t.a FROM t WHERE t.id > o.id)")? == "1" }

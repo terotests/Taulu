@@ -1,0 +1,45 @@
+Import "../src/lexer.rgr"
+
+class LexerTest {
+  ; The tokens as letters for the kinds and their texts.
+  sfn show:string (script:string) {
+    def lx:Lexer (new Lexer)
+    def out:[string]
+    def toks:[Token] (lx.scan(script))
+    for toks t:Token i {
+      switch t.kind {
+        case TK.End { push out "end" }
+        case TK.Name { push out ("n:" + t.text) }
+        case TK.Keyword { push out ("k:" + t.text) }
+        case TK.Func { push out ("f:" + t.text) }
+        case TK.Number { push out ("i:" + (to_string t.num)) }
+        case TK.Text { push out ("t:" + t.text) }
+        case TK.Sym { push out t.text }
+        case TK.Bad { push out "bad" }
+      }
+    }
+    return (join out " ")
+  }
+
+  sfn all:void (t:Check) {
+    t.equal("an empty script is only the end" LexerTest.show("") "end")
+    t.equal("keywords are known in any case" LexerTest.show("SeLeCT") "k:select end")
+    t.equal("names become lower case" LexerTest.show("User_1 _x") "n:user_1 n:_x end")
+    t.equal("function names are their own kind" LexerTest.show("Row_Number") "f:row_number end")
+    t.equal("integers are read" LexerTest.show("0 2147483647") "i:0 i:2147483647 end")
+    t.equal("a text keeps its case" LexerTest.show("'aB'") "t:aB end")
+    t.equal("an empty text is a text" LexerTest.show("''") "t: end")
+    t.equal("two quotes inside a text are one" LexerTest.show("'it''s' ''''") "t:it's t:' end")
+    t.equal("a text may contain ; and --" LexerTest.show("'a;--b'") "t:a;--b end")
+    t.equal("a comment runs to the end of its line" LexerTest.show("a -- b ; 'c\nd") "n:a n:d end")
+    t.equal("a comment may end the script" LexerTest.show("a --") "n:a end")
+    t.equal("a single minus is an operator" LexerTest.show("1-2 - 3") "i:1 - i:2 - i:3 end")
+    t.equal("white space is not needed around symbols" LexerTest.show("a<=b||c") "n:a <= n:b || n:c end")
+    t.equal("both spellings of not equal are one" LexerTest.show("<> !=") "<> <> end")
+    t.equal("the comparison symbols are told apart" LexerTest.show("< > >= =") "< > >= = end")
+    t.equal("tabs and line ends separate" LexerTest.show("a\tb\nc") "n:a n:b n:c end")
+    t.equal("an unfinished text is bad" LexerTest.show("'abc; d") "bad end")
+    t.equal("an unknown character is bad" LexerTest.show("a # b") "n:a bad n:b end")
+    t.equal("a single bar is bad" LexerTest.show("|") "bad end")
+  }
+}

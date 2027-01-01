@@ -1,0 +1,54 @@
+Import "../src/value.rgr"
+
+class ValueTest {
+  sfn sign:int (n:int) {
+    if (n < 0) { return -1 }
+    if (n > 0) { return 1 }
+    return 0
+  }
+  sfn keyOf:string (a:Value b:Value) {
+    def l:[Value]
+    push l a
+    push l b
+    return Val.rowKey(l)
+  }
+
+  sfn all:void (t:Check) {
+    def n:Value (Val.nul())
+    t.int("a smaller integer compares below" Val.cmp(Val.int(-5) Val.int(3)) -1)
+    t.int("equal integers compare equal" Val.cmp(Val.int(3) Val.int(3)) 0)
+    t.int("texts compare by character code" ValueTest.sign(Val.cmp(Val.text("Z") Val.text("a"))) -1)
+    t.int("a prefix compares below the longer text" ValueTest.sign(Val.cmp(Val.text("ab") Val.text("abc"))) -1)
+    t.int("texts of digits do not compare as numbers" ValueTest.sign(Val.cmp(Val.text("10") Val.text("9"))) -1)
+    t.int("NULL sorts below every integer" Val.order(n Val.int(-9)) -1)
+    t.int("every text sorts above NULL" Val.order(Val.text("") n) 1)
+    t.int("two NULLs sort as equal" Val.order(n Val.nul()) 0)
+    t.yes("two NULLs are the same" Val.same(n Val.nul()))
+    t.no("NULL is not the same as 0" Val.same(n Val.int(0)))
+    t.yes("equal texts are the same" Val.same(Val.text("a") Val.text("a")))
+    t.no("texts that differ in case are not the same" Val.same(Val.text("a") Val.text("A")))
+
+    t.no("an integer and its text have different keys" (Val.key(Val.int(1)) == Val.key(Val.text("1"))))
+    t.no("NULL and the text NULL have different keys" (Val.key(n) == Val.key(Val.text("NULL"))))
+    t.yes("two NULLs have one key" (Val.key(n) == Val.key(Val.nul())))
+    t.no("texts do not run together in a row key" (ValueTest.keyOf(Val.text("a") Val.text("bc")) == ValueTest.keyOf(Val.text("ab") Val.text("c"))))
+    t.no("integers do not run together in a row key" (ValueTest.keyOf(Val.int(1) Val.int(23)) == ValueTest.keyOf(Val.int(12) Val.int(3))))
+
+    t.equal("NULL prints NULL" Val.show(n) "NULL")
+    t.equal("a negative integer prints with its sign" Val.show(Val.int(-7)) "-7")
+    t.equal("a text prints as it is" Val.show(Val.text("it's")) "it's")
+
+    t.int("0 is false" Val.truth(Val.int(0)) 0)
+    t.int("a negative integer is true" Val.truth(Val.int(-2)) 1)
+    t.int("NULL is unknown" Val.truth(n) -1)
+    t.equal("unknown becomes NULL" Val.show(Val.logic(-1)) "NULL")
+    t.int("true AND unknown is unknown" Val.and3(1 -1) -1)
+    t.int("unknown AND false is false" Val.and3(-1 0) 0)
+    t.int("true AND true is true" Val.and3(1 1) 1)
+    t.int("unknown OR true is true" Val.or3(-1 1) 1)
+    t.int("false OR unknown is unknown" Val.or3(0 -1) -1)
+    t.int("false OR false is false" Val.or3(0 0) 0)
+    t.int("NOT unknown is unknown" Val.not3(-1) -1)
+    t.int("NOT true is false" Val.not3(1) 0)
+  }
+}

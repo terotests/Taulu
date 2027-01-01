@@ -1,0 +1,225 @@
+namespace taulu
+
+priv fn op_text(op: Op) -> str {
+    match op {
+        .Add => "+"
+        .Sub => "-"
+        .Mul => "*"
+        .Div => "/"
+        .Rem => "%"
+        .Concat => "||"
+        .Eq => "="
+        .Ne => "<>"
+        .Lt => "<"
+        .Le => "<="
+        .Gt => ">"
+        .Ge => ">="
+        .And => "and"
+        .Or => "or"
+        .Like => "like"
+    }
+}
+
+priv fn show_exs(list: Vec<Ex>) -> str { std.text.join(list.map { e => show_ex(e) }, " ") }
+
+/// The expression with parentheses around everything that has operands.
+priv fn show_ex(e: Ex) -> str {
+    match e {
+        .Lit(v) => if v is .Text(t) { "'$t'" } else { show_value(v) }
+        .Col { table, name } => if table.is_empty() { name.clone() } else { "$table.$name" }
+        .Neg(a) => "(neg ${show_ex(a)})"
+        .Not(a) => "(not ${show_ex(a)})"
+        .Bin { op, a, b } => "(${show_ex(a)} ${op_text(op)} ${show_ex(b)})"
+        .IsNull(a) => "(null? ${show_ex(a)})"
+        .InList { e: a, list } => "(${show_ex(a)} in ${show_exs(list)})"
+        .InQuery { e: a, .. } => "(${show_ex(a)} in query)"
+        .Between { e: a, lo, hi } => "(${show_ex(a)} between ${show_ex(lo)} ${show_ex(hi)})"
+        .Case { subject, whens, other } => {
+            let out = "(case ${show_exs(subject)}"
+            for w in whens { out.push(" [${show_ex(w.cond)} ${show_ex(w.result)}]") }
+            out.push(" ${show_exs(other)})")
+            out
+        }
+        .Scalar(_) => "(query)"
+        .Exists(_) => "(exists)"
+        .Call { args, .. } => "(call ${show_exs(args)})"
+        .Aggregate(c) => if c.star { "(agg *)" } else if c.distinct { "(agg distinct ${show_exs(c.args)})" } else { "(agg ${show_exs(c.args)})" }
+        .Window { call, over } => {
+            let out = "(window ${show_exs(call.args)} by ${show_exs(over.partition)} order"
+            for k in over.order { out.push(if k.desc { " ${show_ex(k.e)}-" } else { " ${show_ex(k.e)}" }) }
+            if over.frame is .Some(f) { out.push(" frame ${f.from} ${f.to}") }
+            out.push(")")
+            out
+        }
+    }
+}
+
+priv fn ex_text(s: str) -> str {
+    let p = Parser.new(s)
+    match try expr(mut p, 0) {
+        .Ok(e) => if p.toks[p.at] is .End { show_ex(e) } else { "rest" }
+        .Err(e) => e.kind.word()
+    }
+}
+
+priv fn parse_one(s: str) -> Statement fails { SqlError } {
+    let p = Parser.new(s)
+    let .Some(x) = next_statement(mut p)? else { fail SqlError { kind: .Syntax } }
+    x
+}
+
+priv fn parse_word(s: str) -> str {
+    match try parse_one(s) {
+        .Ok(_) => "ok"
+        .Err(e) => e.kind.word()
+    }
+}
+
+priv fn parse_query(s: str) -> Query fails { SqlError } {
+    let p = Parser.new(s)
+    query(mut p)?
+}
+
+test "parser: unary minus binds tighter than ||" { assert ex_text("-a || b") == "((neg a) || b)" }
+test "parser: || binds tighter than *" { assert ex_text("a * b || c") == "(a * (b || c))" }
+test "parser: * binds tighter than +" { assert ex_text("a + b * c") == "(a + (b * c))" }
+test "parser: + binds tighter than a comparison" { assert ex_text("a + 1 < b - 2") == "((a + 1) < (b - 2))" }
+test "parser: a comparison binds tighter than NOT" { assert ex_text("NOT a = b") == "(not (a = b))" }
+test "parser: NOT binds tighter than AND" { assert ex_text("NOT a AND b") == "((not a) and b)" }
+test "parser: AND binds tighter than OR" { assert ex_text("a OR b AND c") == "(a or (b and c))" }
+test "parser: minus is left-associative" { assert ex_text("a - b - c") == "((a - b) - c)" }
+test "parser: / and % are left-associative" { assert ex_text("a / b % c * d") == "(((a / b) % c) * d)" }
+test "parser: parentheses come first" { assert ex_text("(a + b) * c") == "((a + b) * c)" }
+test "parser: minus may be repeated" { assert ex_text("- - 3") == "(neg (neg 3))" }
+test "parser: != is <>" { assert ex_text("a != b") == "(a <> b)" }
+test "parser: IS NULL and IS NOT NULL" { assert ex_text("a IS NULL OR b IS NOT NULL") == "((null? a) or (not (null? b)))" }
+test "parser: IN a list" { assert ex_text("a + 1 IN (1, b)") == "((a + 1) in 1 b)" }
+test "parser: NOT IN negates IN" { assert ex_text("a NOT IN (1)") == "(not (a in 1))" }
+test "parser: IN a query" { assert ex_text("a IN (SELECT 1)") == "(a in query)" }
+test "parser: the AND of BETWEEN is its own" { assert ex_text("a BETWEEN 1 AND 2 AND b") == "((a between 1 2) and b)" }
+test "parser: NOT BETWEEN negates BETWEEN" { assert ex_text("a NOT BETWEEN 1 AND 2") == "(not (a between 1 2))" }
+test "parser: LIKE and NOT LIKE" { assert ex_text("a LIKE b AND a NOT LIKE 'x'") == "((a like b) and (not (a like 'x')))" }
+test "parser: comparisons do not chain" { assert ex_text("a = b = c") == "rest" }
+test "parser: IS NULL does not chain" { assert ex_text("a IS NULL IS NULL") == "rest" }
+test "parser: NOT is no operand of +" { assert ex_text("1 + NOT a") == "syntax" }
+test "parser: a comparison is no operand of + without parentheses" { assert ex_text("a IS NULL + 1") == "rest" }
+test "parser: CASE with conditions" { assert ex_text("CASE WHEN a THEN 1 WHEN b THEN 2 ELSE 3 END") == "(case  [a 1] [b 2] 3)" }
+test "parser: CASE with a value" { assert ex_text("CASE x WHEN 1 THEN 'a' END") == "(case x [1 'a'] )" }
+test "parser: CASE needs WHEN" { assert ex_text("CASE ELSE 1 END") == "syntax" }
+test "parser: a query as a value" { assert ex_text("(SELECT 1) + 1") == "((query) + 1)" }
+test "parser: a query in two pairs of parentheses" { assert ex_text("((SELECT 1))") == "(query)" }
+test "parser: EXISTS" { assert ex_text("NOT EXISTS (SELECT 1)") == "(not (exists))" }
+test "parser: qualified columns" { assert ex_text("T.A") == "t.a" }
+test "parser: functions take any number of arguments" { assert ex_text("COALESCE(a, 1, 'x') = LENGTH()") == "((call a 1 'x') = (call ))" }
+test "parser: an unknown function is an error" { assert ex_text("foo(1)") == "rest" }
+test "parser: aggregates" { assert ex_text("COUNT(*) + COUNT(DISTINCT a) + SUM(a)") == "(((agg *) + (agg distinct a)) + (agg a))" }
+test "parser: only COUNT takes *" { assert ex_text("SUM(*)") == "syntax" }
+test "parser: only COUNT takes DISTINCT" { assert ex_text("SUM(DISTINCT a)") == "syntax" }
+test "parser: 300 nested parentheses" {
+    let s = ""
+    for _ in 0..300 { s.push("(") }
+    s.push("a")
+    for _ in 0..300 { s.push(")") }
+    assert ex_text(s) == "a"
+}
+
+test "parser: OVER with partition and order" {
+    assert ex_text("SUM(a) OVER (PARTITION BY b, c ORDER BY d DESC, e ASC)") == "(window a by b c order d- e)"
+}
+test "parser: a frame with numbers" {
+    assert ex_text("SUM(a) OVER (ROWS BETWEEN 2 PRECEDING AND 3 FOLLOWING)") == "(window a by  order frame -2 3)"
+}
+test "parser: a frame from the current row" {
+    assert ex_text("SUM(a) OVER (ROWS BETWEEN CURRENT ROW AND CURRENT ROW)") == "(window a by  order frame 0 0)"
+}
+test "parser: an unbounded frame" {
+    assert ex_text("SUM(a) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)") == "(window a by  order frame -$FAR $FAR)"
+}
+test "parser: ROW_NUMBER needs OVER" { assert ex_text("ROW_NUMBER()") == "syntax" }
+test "parser: LAG needs OVER" { assert ex_text("LAG(a)") == "syntax" }
+test "parser: FIRST_VALUE needs OVER" { assert ex_text("FIRST_VALUE(a)") == "syntax" }
+test "parser: OVER after a scalar function is an error" { assert ex_text("ABS(a) OVER ()") == "rest" }
+test "parser: COUNT DISTINCT has no OVER" { assert ex_text("COUNT(DISTINCT a) OVER ()") == "syntax" }
+test "parser: NTILE takes a literal" { assert ex_text("NTILE(a) OVER ()") == "syntax" }
+test "parser: the distance of LAG is a literal" { assert ex_text("LAG(a, b) OVER ()") == "syntax" }
+test "parser: the distance of a frame is a literal" { assert ex_text("SUM(a) OVER (ROWS BETWEEN a PRECEDING AND CURRENT ROW)") == "syntax" }
+
+test "parser: CREATE TABLE takes constraints in any order" {
+    let s = parse_one("CREATE TABLE t (a INT DEFAULT -3 UNIQUE NOT NULL, b TEXT PRIMARY KEY, c TEXT DEFAULT 'x')")?
+    assert s is .CreateTable { cols, .. } && cols.len() == 3 && cols[0].unique && cols[0].not_null && !cols[0].primary && cols[0].default == val("-3") && cols[2].default == val("x")
+}
+test "parser: PRIMARY KEY implies NOT NULL and UNIQUE" {
+    let s = parse_one("CREATE TABLE t (a INT PRIMARY KEY)")?
+    assert s is .CreateTable { cols, .. } && cols[0].not_null && cols[0].unique
+}
+test "parser: at most one PRIMARY KEY" { assert parse_word("CREATE TABLE t (a INT PRIMARY KEY, b INT PRIMARY KEY)") == "syntax" }
+test "parser: a column needs a type" { assert parse_word("CREATE TABLE t (a)") == "syntax" }
+test "parser: a keyword is no name" { assert parse_word("CREATE TABLE select (a INT)") == "syntax" }
+test "parser: DROP TABLE" { assert parse_one("DROP TABLE T")? is .DropTable(n) && n == "t" }
+test "parser: DROP VIEW" { assert parse_one("DROP VIEW v")? is .DropView(_) }
+test "parser: CREATE VIEW with columns" {
+    assert parse_one("CREATE VIEW v (a, b) AS SELECT 1, 2")? is .CreateView { cols, .. } && cols.len() == 2
+}
+test "parser: INSERT of rows" {
+    assert parse_one("INSERT INTO t VALUES (1, 2), (3, 4)")? is .Insert { cols, rows, q, .. } && cols.is_empty() && rows.len() == 2 && q.is_empty()
+}
+test "parser: INSERT of a query" {
+    assert parse_one("INSERT INTO t (a) SELECT 1")? is .Insert { cols, rows, q, .. } && cols.len() == 1 && rows.is_empty() && q.len() == 1
+}
+test "parser: INSERT of a query that starts with WITH" { assert parse_word("INSERT INTO t WITH x AS (SELECT 1) SELECT * FROM x") == "ok" }
+test "parser: UPDATE" {
+    assert parse_one("UPDATE t SET a = 1, b = a WHERE c")? is .Update { sets, filter, .. } && sets.len() == 2 && filter.len() == 1
+}
+test "parser: DELETE without WHERE" { assert parse_one("DELETE FROM t")? is .Delete { filter, .. } && filter.is_empty() }
+test "parser: BEGIN" { assert parse_one("BEGIN")? is .Begin }
+test "parser: COMMIT" { assert parse_one("COMMIT")? is .Commit }
+test "parser: ROLLBACK" { assert parse_one("ROLLBACK")? is .Rollback }
+
+test "parser: every clause of a SELECT" {
+    let q = parse_query("SELECT DISTINCT a, t.*, * FROM t WHERE a GROUP BY a, t.b HAVING c ORDER BY 1, a DESC LIMIT 3 OFFSET 2")?
+    let s = q.first
+    assert s.distinct && s.items.len() == 3 && s.filter.len() == 1 && s.group.len() == 2 && s.having.len() == 1
+    assert q.order.len() == 2 && q.order[1].desc && q.limit == .Some(3) && q.offset == 2
+}
+test "parser: aliases with and without AS" {
+    let q = parse_query("SELECT a AS x, b y, c")?
+    let names = q.first.items.map { i => if i is .Expr { alias, .. } { alias.clone() } else { "*" } }
+    assert std.text.join(names, ",") == "x,y,"
+}
+test "parser: every kind of join" {
+    let q = parse_query("SELECT 1 FROM a, b x CROSS JOIN c JOIN d ON 1 INNER JOIN e ON 1 LEFT JOIN f ON 1 LEFT OUTER JOIN g AS h ON 1")?
+    let kinds = q.first.from.map { f => if f.join == .Cross { "c" } else if f.join == .Inner { "i" } else { "l" } }
+    assert std.text.join(kinds, "") == "ccciill"
+}
+test "parser: a join needs ON" { assert parse_word("SELECT 1 FROM a JOIN b") == "syntax" }
+test "parser: a query in FROM needs an alias" { assert parse_word("SELECT 1 FROM (SELECT 1)") == "syntax" }
+test "parser: a query in FROM with an alias" { assert parse_word("SELECT 1 FROM (SELECT 1) x, (SELECT 2) AS y") == "ok" }
+test "parser: set operations are in order" {
+    let q = parse_query("SELECT 1 UNION SELECT 2 UNION ALL SELECT 3 EXCEPT SELECT 4 INTERSECT SELECT 5")?
+    assert q.rest.len() == 4 && q.rest[0].op == .Union && q.rest[1].op == .UnionAll && q.rest[2].op == .Except && q.rest[3].op == .Intersect
+}
+test "parser: WITH gives names and columns" {
+    let q = parse_query("WITH RECURSIVE a (x, y) AS (SELECT 1, 2), b AS (SELECT 1) SELECT * FROM a")?
+    assert q.recursive && q.with.len() == 2 && q.with[0].cols.len() == 2 && q.with[1].name == "b"
+}
+test "parser: GROUP BY takes only columns" { assert parse_word("SELECT 1 FROM t GROUP BY a + 1") == "syntax" }
+test "parser: OFFSET needs LIMIT" { assert parse_word("SELECT 1 OFFSET 2") == "syntax" }
+test "parser: a SELECT needs an item" { assert parse_word("SELECT FROM t") == "syntax" }
+test "parser: nothing may follow a statement" { assert parse_word("SELECT 1 x y") == "syntax" }
+test "parser: an unknown statement" { assert parse_word("hello") == "syntax" }
+
+test "parser: after an error it goes on behind the next ;" {
+    let p = Parser.new("SELECT 'a;b' , ; ; BEGIN; COMMIT")
+    assert (try next_statement(mut p)).is_err()
+    assert next_statement(mut p)? is .Some(s) && s is .Begin
+    assert next_statement(mut p)? is .Some(s) && s is .Commit
+    assert next_statement(mut p)? is .None
+}
+test "parser: empty statements are nothing" {
+    let p = Parser.new(" ;; -- x\n ; ")
+    assert next_statement(mut p)? is .None
+}
+test "parser: aggregates are counted outside subqueries and windows" {
+    let p = Parser.new("SUM(a) + (SELECT SUM(b)) + SUM(COUNT(*)) OVER (ORDER BY MAX(c))")
+    assert count_aggregates(expr(mut p, 0)?, false) == 3
+}

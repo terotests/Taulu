@@ -1,0 +1,199 @@
+/// Values of the engine: NULL, INT and TEXT, how they compare, hash and print,
+/// three-valued logic, and the error every module fails with.
+namespace taulu
+
+/// Why a statement failed; prints as the word after `error: `.
+@derive(Copy, Eq, Show)
+pub enum Kind { Syntax, Table, Column, Type, Aggregate, Arity, Constraint, Cardinality, Transaction }
+
+@derive(Copy)
+pub struct SqlError { kind: Kind }
+
+pub fn Kind.word(k: Kind) -> str {
+    match k {
+        .Syntax => "syntax"
+        .Table => "table"
+        .Column => "column"
+        .Type => "type"
+        .Aggregate => "aggregate"
+        .Arity => "arity"
+        .Constraint => "constraint"
+        .Cardinality => "cardinality"
+        .Transaction => "transaction"
+    }
+}
+
+/// `==` is identity: two NULLs are equal, as DISTINCT and GROUP BY want.
+@derive(Eq, Hash)
+pub enum Value {
+    Null
+    Int(i64)
+    Text(str)
+}
+
+/// A static type. `Untyped` is the type of NULL and fits everywhere.
+@derive(Copy, Eq, Show)
+pub enum Ty { Int, Text, Untyped }
+
+/// The order of ORDER BY: NULL, then integers, then texts by character code.
+pub fn compare(a: Value, b: Value) -> Ordering {
+    match a {
+        .Int(x) => match b {
+            .Int(y) => x.cmp(y)
+            .Null => .Greater
+            .Text(_) => .Less
+        }
+        .Text(x) => match b {
+            .Text(y) => x.cmp(y)
+            _ => .Greater
+        }
+        .Null => if b is .Null { .Equal } else { .Less }
+    }
+}
+
+pub fn is_null(v: Value) -> bool { v is .Null }
+
+pub fn from_bool(b: bool) -> Value { if b { .Int(1) } else { .Int(0) } }
+
+/// Whether a condition lets a row through: neither 0 nor NULL.
+pub fn passes(v: Value) -> bool { v is .Int(i) && i != 0 }
+
+priv fn is_false(v: Value) -> bool { v is .Int(i) && i == 0 }
+
+pub fn logic_and(a: Value, b: Value) -> Value {
+    if is_false(a) || is_false(b) { return .Int(0) }
+    if is_null(a) || is_null(b) { return .Null }
+    .Int(1)
+}
+
+pub fn logic_or(a: Value, b: Value) -> Value {
+    if passes(a) || passes(b) { return .Int(1) }
+    if is_null(a) || is_null(b) { return .Null }
+    .Int(0)
+}
+
+pub fn logic_not(a: Value) -> Value {
+    if is_null(a) { .Null } else { from_bool(is_false(a)) }
+}
+
+/// The text a value prints as.
+pub fn write_value(v: Value, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_str("NULL")
+        .Int(i) => out.push_i64(i)
+        .Text(t) => out.push_str(t)
+    }
+}
+
+pub fn show_value(v: Value) -> str {
+    match v {
+        .Null => "NULL"
+        .Int(i) => "$i"
+        .Text(t) => t.clone()
+    }
+}
+
+const HASH_STEP: u64 = 0x9E3779B97F4A7C15
+
+priv fn mix(h: u64, x: u64) -> u64 {
+    let m = (h ^ x).wrapping_mul(HASH_STEP)
+    m ^ (m >> 32)
+}
+
+/// Adds `v` to the hash `h`; equal values give equal hashes.
+pub fn hash_value(h: u64, v: Value) -> u64 {
+    match v {
+        .Null => mix(h, 0x5bd1e995)
+        .Int(i) => mix(h, i.to_u64())
+        .Text(t) => {
+            let b: [u8] = t
+            let acc: u64 = h ^ 0x2545F491
+            for c in b { acc = (acc ^ c.to_u64()).wrapping_mul(0x100000001b3) }
+            mix(acc, b.len())
+        }
+    }
+}
+
+pub fn hash_row(row: [Value]) -> u64 {
+    let h: u64 = 7
+    for v in row { h = hash_value(h, v) }
+    h
+}
+
+pub fn same_row(a: [Value], b: [Value]) -> bool {
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub const NONE: u32 = 4_294_967_295
+
+/// A hash table over entries numbered 0, 1, 2, ... kept by the caller, who also
+/// compares the keys: walk `first(h)`, `after(e)`, ... until `NONE`.
+pub struct HashTable {
+    heads: Vec<u32>
+    next: Vec<u32>
+    hashes: Vec<u64>
+}
+
+pub fn HashTable.new() -> HashTable {
+    HashTable { heads: Vec.filled(16, NONE), next: [], hashes: [] }
+}
+
+/// Adds the next entry under the hash `h`.
+pub fn HashTable.add(mut t: HashTable, h: u64) {
+    let n = t.hashes.len()
+    if n >= t.heads.len() {
+        let size = t.heads.len() * 4
+        t.heads = Vec.filled(size, NONE)
+        for i in 0..n {
+            let b = t.hashes[i] & (size - 1)
+            t.next[i] = t.heads[b]
+            t.heads[b] = i.to_u32()
+        }
+    }
+    let b = h & (t.heads.len() - 1)
+    t.next.push(t.heads[b])
+    t.hashes.push(h)
+    t.heads[b] = n.to_u32()
+}
+
+priv fn skip_to(t: HashTable, from: u32, h: u64) -> u32 {
+    let e = from
+    while e != NONE && t.hashes[e] != h { e = t.next[e] }
+    e
+}
+
+pub fn HashTable.first(t: HashTable, h: u64) -> u32 {
+    skip_to(t, t.heads[h & (t.heads.len() - 1)], h)
+}
+
+pub fn HashTable.after(t: HashTable, e: u32) -> u32 { skip_to(t, t.next[e], t.hashes[e]) }
+
+/// Rows without duplicates, looked up by their first `width` values.
+pub struct RowSet {
+    rows: Vec<Vec<Value>>
+    table: HashTable
+    width: u64
+}
+
+pub fn RowSet.new(width: u64) -> RowSet { RowSet { rows: [], table: HashTable.new(), width } }
+
+pub fn RowSet.find(s: RowSet, row: [Value]) -> Option<u64> {
+    let key = row[0..s.width]
+    let e = s.table.first(hash_row(key))
+    while e != NONE {
+        if same_row(key, s.rows[e]) { return .Some(e.to_u64()) }
+        e = s.table.after(e)
+    }
+    .None
+}
+
+/// Adds `row` unless an equal one is there; says whether it did.
+pub fn RowSet.insert(mut s: RowSet, move row: Vec<Value>) -> bool {
+    if s.find(row).is_some() { return false }
+    s.table.add(hash_row(row.view_of()[0..s.width]))
+    s.rows.push(move row)
+    true
+}

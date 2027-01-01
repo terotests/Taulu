@@ -1,0 +1,228 @@
+namespace taulu
+
+/// Tables `t (id key, a INT, b TEXT)` and `u (id INT, c TEXT)` and the view `v (x, y)`.
+priv fn sample_db() -> Catalog fails { SqlError } {
+    let db = Catalog.new()
+    make_table(mut db, "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT)", "1|10|x;2|20|y;3|NULL|NULL;4|10|x")?
+    make_table(mut db, "CREATE TABLE u (id INT, c TEXT)", "1|one;1|uno;3|three;NULL|nil")?
+    db.create_view("v", ["x", "y"], parse_query("SELECT id, b FROM t WHERE id < 3")?)?
+    db
+}
+
+/// Checks any statement and changes nothing.
+priv fn bind_statement(s: Statement, db: Catalog) fails { SqlError } {
+    let b = Binder.new()
+    match s {
+        .CreateTable { cols, .. } => check_columns(cols)?
+        .CreateView { cols, q, .. } => {
+            let _ = bind_view(mut b, db, q, cols)?
+        }
+        .Insert { table, cols, rows, q } => {
+            let _ = bind_insert(mut b, db, table, cols, rows, q)?
+        }
+        .Update { table, sets, filter } => {
+            let _ = bind_change(mut b, db, table, sets, filter)?
+        }
+        .Delete { table, filter } => {
+            let _ = bind_change(mut b, db, table, [], filter)?
+        }
+        .Select(q) => {
+            let _ = bind_query(mut b, db, q)?
+        }
+        _ => {}
+    }
+}
+
+/// `ok`, or the kind of the error that binding `sql` gives.
+priv fn bind_word(sql: str) -> str fails { SqlError } {
+    let db = sample_db()?
+    let s = parse_one(sql)?
+    match try bind_statement(s, db) {
+        .Ok(_) => "ok"
+        .Err(e) => e.kind.word()
+    }
+}
+
+priv fn plan_of(sql: str) -> QueryPlan fails { SqlError } {
+    let db = sample_db()?
+    let b = Binder.new()
+    bind_query(mut b, db, parse_query(sql)?)?
+}
+
+/// The output names and types of a query.
+priv fn header(sql: str) -> str fails { SqlError } {
+    std.text.join(plan_of(sql)?.cols.map { c => "${c.name}:${c.ty}".replace("Ty.", "") }, " ")
+}
+
+test "binder: a column gives its name" { assert header("SELECT a, t.b FROM t")? == "a:Int b:Text" }
+test "binder: an alias names a column" { assert header("SELECT a AS Foo, 1 x FROM t")? == "foo:Int x:Int" }
+test "binder: an expression without alias is ?" { assert header("SELECT a + 1, 'x', COUNT(*) FROM t GROUP BY a")? == "?:Int ?:Text ?:Int" }
+test "binder: * gives all columns of all sources" { assert header("SELECT * FROM u, v")? == "id:Int c:Text x:Int y:Text" }
+test "binder: name.* gives the columns of one source" { assert header("SELECT w.*, a FROM t, u w")? == "id:Int c:Text a:Int" }
+test "binder: a set operation takes the names of the first SELECT" { assert header("SELECT a x FROM t UNION SELECT id y FROM u")? == "x:Int" }
+test "binder: NULL is untyped" { assert header("SELECT NULL, CASE WHEN 1 THEN NULL END, COALESCE(NULL, NULL), NULLIF(NULL, 1)")? == "?:Untyped ?:Untyped ?:Untyped ?:Untyped" }
+test "binder: NULL takes the type of what it meets" { assert header("SELECT NULL UNION SELECT 'a'")? == "?:Text" }
+test "binder: the types of functions" { assert header("SELECT LENGTH('a'), UPPER('a'), SUBSTR('a', 1, 1), ABS(1), 1 || 2, NULLIF('a', NULL)")? == "?:Int ?:Text ?:Text ?:Int ?:Text ?:Text" }
+test "binder: the types of aggregates" { assert header("SELECT COUNT(b), SUM(a), AVG(a), MIN(b), MAX(a) FROM t")? == "?:Int ?:Int ?:Int ?:Text ?:Int" }
+test "binder: the types of window functions" { assert header("SELECT RANK() OVER (), LAG(b) OVER (), FIRST_VALUE(b) OVER (), SUM(a) OVER () FROM t")? == "?:Int ?:Text ?:Text ?:Int" }
+test "binder: WITH columns are named by the list" { assert header("WITH w (p, q) AS (SELECT 1, 'a') SELECT * FROM w")? == "p:Int q:Text" }
+test "binder: WITH columns are otherwise named by the query" { assert header("WITH w AS (SELECT 1 k, a FROM t) SELECT * FROM w")? == "k:Int a:Int" }
+
+test "binder: table: unknown table" { assert bind_word("SELECT 1 FROM nope")? == "table" }
+test "binder: table: unknown name before a column" { assert bind_word("SELECT x.a FROM t")? == "table" }
+test "binder: table: an alias hides the table's name" { assert bind_word("SELECT t.a FROM t x")? == "table" }
+test "binder: table: unknown name before *" { assert bind_word("SELECT x.* FROM t")? == "table" }
+test "binder: table: INSERT, UPDATE and DELETE of an unknown table" {
+    assert bind_word("INSERT INTO nope VALUES (1)")? == "table"
+    assert bind_word("UPDATE nope SET a = 1")? == "table"
+    assert bind_word("DELETE FROM nope")? == "table"
+}
+test "binder: table: INSERT, UPDATE and DELETE on a view" {
+    assert bind_word("INSERT INTO v VALUES (1, 'a')")? == "table"
+    assert bind_word("UPDATE v SET x = 1")? == "table"
+    assert bind_word("DELETE FROM v")? == "table"
+}
+test "binder: table: a name given twice by WITH" { assert bind_word("WITH a AS (SELECT 1), a AS (SELECT 2) SELECT 1")? == "table" }
+test "binder: table: a WITH name is unknown outside its query" { assert bind_word("SELECT (WITH w AS (SELECT 1) SELECT 1 FROM w) FROM w")? == "table" }
+test "binder: table: without RECURSIVE a name in its own query is the outer one" {
+    assert bind_word("WITH w AS (SELECT 1 FROM w) SELECT 1")? == "table"
+    assert bind_word("WITH t AS (SELECT a FROM t) SELECT a FROM t")? == "ok"
+}
+test "binder: table: a view whose table is gone" {
+    let db = sample_db()?
+    db.drop_entry("t", false)?
+    assert (try bind_statement(parse_one("SELECT 1 FROM v")?, db)) is .Err(e) && e.kind == .Table
+}
+
+test "binder: column: unknown column" { assert bind_word("SELECT nope FROM t")? == "column" }
+test "binder: column: unknown column of a known table" { assert bind_word("SELECT t.nope FROM t")? == "column" }
+test "binder: column: a name that fits two sources" { assert bind_word("SELECT id FROM t, u")? == "column" }
+test "binder: column: a name that fits two sources may be qualified" { assert bind_word("SELECT t.id FROM t, u")? == "ok" }
+test "binder: column: an unknown column in INSERT and UPDATE" {
+    assert bind_word("INSERT INTO t (nope) VALUES (1)")? == "column"
+    assert bind_word("UPDATE t SET nope = 1")? == "column"
+}
+test "binder: column: VALUES sees no columns" { assert bind_word("INSERT INTO t (id) VALUES (a)")? == "column" }
+test "binder: column: ON does not see later sources" { assert bind_word("SELECT 1 FROM t JOIN u ON x = 1 JOIN v ON 1")? == "column" }
+test "binder: column: a subquery in FROM does not see the other sources" { assert bind_word("SELECT 1 FROM t, (SELECT a) x")? == "column" }
+test "binder: column: an alias is unknown in an ORDER BY expression" { assert bind_word("SELECT a z FROM t ORDER BY z + 1")? == "column" }
+test "binder: column: an alias is unknown in OVER" { assert bind_word("SELECT a z, RANK() OVER (ORDER BY z) FROM t")? == "column" }
+test "binder: column: WITH does not see enclosing columns" { assert bind_word("SELECT (WITH w AS (SELECT a) SELECT 1 FROM w) FROM t")? == "column" }
+test "binder: column: a WITH query is checked also when unused" { assert bind_word("WITH w AS (SELECT nope) SELECT 1")? == "column" }
+test "binder: column: a view does not see the WITH names around it" { assert bind_word("WITH t AS (SELECT 1 z) SELECT * FROM v")? == "ok" }
+test "binder: column: a subquery sees enclosing columns" { assert bind_word("SELECT (SELECT a FROM u WHERE u.id = t.id) FROM t")? == "ok" }
+test "binder: column: an inner name hides an outer one" { assert header("SELECT (SELECT c FROM (SELECT 1 c) x) FROM u")? == "?:Int" }
+
+test "binder: type: arithmetic takes INT" { assert bind_word("SELECT b + 1 FROM t")? == "type" }
+test "binder: type: unary minus takes INT" { assert bind_word("SELECT -b FROM t")? == "type" }
+test "binder: type: comparison takes one type" { assert bind_word("SELECT a = b FROM t")? == "type" }
+test "binder: type: IN takes one type" { assert bind_word("SELECT a IN (1, 'x') FROM t")? == "type" }
+test "binder: type: IN a query takes one type" { assert bind_word("SELECT a IN (SELECT b FROM t) FROM t")? == "type" }
+test "binder: type: BETWEEN takes one type" { assert bind_word("SELECT a BETWEEN 1 AND 'x' FROM t")? == "type" }
+test "binder: type: LIKE takes TEXT" { assert bind_word("SELECT a LIKE 'x' FROM t")? == "type" }
+test "binder: type: AND, OR and NOT take INT" {
+    assert bind_word("SELECT 1 AND 'x'")? == "type"
+    assert bind_word("SELECT 'x' OR 1")? == "type"
+    assert bind_word("SELECT NOT 'x'")? == "type"
+}
+test "binder: type: conditions are INT" {
+    assert bind_word("SELECT 1 FROM t WHERE b")? == "type"
+    assert bind_word("SELECT 1 FROM t JOIN u ON c")? == "type"
+    assert bind_word("SELECT 1 FROM t GROUP BY b HAVING b")? == "type"
+    assert bind_word("SELECT CASE WHEN 'x' THEN 1 END")? == "type"
+}
+test "binder: type: the results of CASE have one type" { assert bind_word("SELECT CASE WHEN 1 THEN 1 ELSE 'x' END")? == "type" }
+test "binder: type: CASE compares one type" { assert bind_word("SELECT CASE 1 WHEN 'x' THEN 1 END")? == "type" }
+test "binder: type: functions check their arguments" {
+    assert bind_word("SELECT LENGTH(1)")? == "type"
+    assert bind_word("SELECT ABS('x')")? == "type"
+    assert bind_word("SELECT SUBSTR('x', 'y', 1)")? == "type"
+    assert bind_word("SELECT COALESCE(1, 'x')")? == "type"
+    assert bind_word("SELECT NULLIF(1, 'x')")? == "type"
+}
+test "binder: type: SUM and AVG take INT" { assert bind_word("SELECT SUM(b) FROM t")? == "type" }
+test "binder: type: SUM OVER takes INT" { assert bind_word("SELECT SUM(b) OVER () FROM t")? == "type" }
+test "binder: type: the default of LAG has the type of its value" { assert bind_word("SELECT LAG(a, 1, 'x') OVER () FROM t")? == "type" }
+test "binder: type: set operations need equal types" { assert bind_word("SELECT 1 UNION SELECT 'x'")? == "type" }
+test "binder: type: inserted and assigned values" {
+    assert bind_word("INSERT INTO t VALUES (1, 'x', 'y')")? == "type"
+    assert bind_word("INSERT INTO t (id) SELECT b FROM t")? == "type"
+    assert bind_word("UPDATE t SET a = 'x'")? == "type"
+}
+test "binder: type: a default of another type" { assert bind_word("CREATE TABLE z (a INT DEFAULT 'x')")? == "type" }
+test "binder: type: NULL fits everywhere" { assert bind_word("SELECT NULL + 1, NULL LIKE 'a', NULL = 'a', LENGTH(NULL), SUM(NULL)")? == "ok" }
+
+test "binder: aggregate: in WHERE" { assert bind_word("SELECT 1 FROM t WHERE COUNT(*) > 1")? == "aggregate" }
+test "binder: aggregate: in ON" { assert bind_word("SELECT 1 FROM t JOIN u ON COUNT(*) > 1")? == "aggregate" }
+test "binder: aggregate: in GROUP BY" { assert bind_word("SELECT 1 FROM t GROUP BY COUNT(*)")? == "aggregate" }
+test "binder: aggregate: inside another" { assert bind_word("SELECT SUM(COUNT(*)) FROM t")? == "aggregate" }
+test "binder: aggregate: a column that is not grouped" { assert bind_word("SELECT a, b FROM t GROUP BY a")? == "aggregate" }
+test "binder: aggregate: a column beside an aggregate" { assert bind_word("SELECT a, COUNT(*) FROM t")? == "aggregate" }
+test "binder: aggregate: * in a grouped query" { assert bind_word("SELECT * FROM t GROUP BY a")? == "aggregate" }
+test "binder: aggregate: one in ORDER BY groups the query" { assert bind_word("SELECT a FROM t ORDER BY COUNT(*)")? == "aggregate" }
+test "binder: aggregate: a subquery uses a column that is not grouped" { assert bind_word("SELECT (SELECT t.b) FROM t GROUP BY a")? == "aggregate" }
+test "binder: aggregate: expressions of grouped columns are fine" { assert bind_word("SELECT a + 1, (SELECT t.a) FROM t GROUP BY a ORDER BY a * 2")? == "ok" }
+test "binder: aggregate: one in a subquery belongs to the subquery" { assert bind_word("SELECT a FROM t WHERE a = (SELECT MAX(a) FROM t)")? == "ok" }
+test "binder: aggregate: a window function in WHERE, ON, GROUP BY and HAVING" {
+    assert bind_word("SELECT 1 FROM t WHERE RANK() OVER () = 1")? == "aggregate"
+    assert bind_word("SELECT 1 FROM t JOIN u ON RANK() OVER () = 1")? == "aggregate"
+    assert bind_word("SELECT 1 FROM t GROUP BY RANK() OVER ()")? == "aggregate"
+    assert bind_word("SELECT 1 FROM t HAVING RANK() OVER () = 1")? == "aggregate"
+}
+test "binder: aggregate: a window function in SET and VALUES" {
+    assert bind_word("UPDATE t SET a = RANK() OVER ()")? == "aggregate"
+    assert bind_word("INSERT INTO t (id) VALUES (RANK() OVER ())")? == "aggregate"
+}
+test "binder: aggregate: a window function inside an aggregate" { assert bind_word("SELECT SUM(RANK() OVER ()) FROM t")? == "aggregate" }
+test "binder: aggregate: a window function inside another" {
+    assert bind_word("SELECT SUM(RANK() OVER ()) OVER () FROM t")? == "aggregate"
+    assert bind_word("SELECT RANK() OVER (ORDER BY RANK() OVER ()) FROM t")? == "aggregate"
+}
+test "binder: aggregate: a window function over groups" {
+    assert bind_word("SELECT SUM(COUNT(*)) OVER (ORDER BY a) FROM t GROUP BY a")? == "ok"
+    assert bind_word("SELECT SUM(a) OVER (ORDER BY id) FROM t GROUP BY a")? == "aggregate"
+}
+test "binder: aggregate: a window function alone does not group" { assert bind_word("SELECT a, b, COUNT(*) OVER () FROM t")? == "ok" }
+
+test "binder: arity: VALUES" { assert bind_word("INSERT INTO t VALUES (1, 2)")? == "arity" }
+test "binder: arity: VALUES for named columns" { assert bind_word("INSERT INTO t (id) VALUES (1, 2)")? == "arity" }
+test "binder: arity: INSERT SELECT" { assert bind_word("INSERT INTO t SELECT 1")? == "arity" }
+test "binder: arity: set operations" { assert bind_word("SELECT 1 UNION SELECT 1, 2")? == "arity" }
+test "binder: arity: a subquery as a value" { assert bind_word("SELECT (SELECT 1, 2)")? == "arity" }
+test "binder: arity: a subquery after IN" { assert bind_word("SELECT 1 IN (SELECT 1, 2)")? == "arity" }
+test "binder: arity: EXISTS takes any number of columns" { assert bind_word("SELECT EXISTS (SELECT 1, 2)")? == "ok" }
+test "binder: arity: functions" {
+    assert bind_word("SELECT LENGTH('a', 'b')")? == "arity"
+    assert bind_word("SELECT SUBSTR('a', 1)")? == "arity"
+    assert bind_word("SELECT COALESCE(1)")? == "arity"
+    assert bind_word("SELECT NULLIF(1)")? == "arity"
+}
+test "binder: arity: aggregates" { assert bind_word("SELECT SUM(a, a) FROM t")? == "arity" }
+test "binder: arity: window functions" {
+    assert bind_word("SELECT RANK(a) OVER () FROM t")? == "arity"
+    assert bind_word("SELECT NTILE() OVER () FROM t")? == "arity"
+    assert bind_word("SELECT LAG() OVER () FROM t")? == "arity"
+}
+test "binder: arity: ORDER BY position out of range" {
+    assert bind_word("SELECT a FROM t ORDER BY 2")? == "arity"
+    assert bind_word("SELECT a FROM t ORDER BY 0")? == "arity"
+}
+test "binder: arity: the column list of WITH" { assert bind_word("WITH w (x, y) AS (SELECT 1) SELECT 1")? == "arity" }
+test "binder: arity: the column list of a view" { assert bind_word("CREATE VIEW w (x, y) AS SELECT 1")? == "arity" }
+test "binder: arity: the step of a recursion" { assert bind_word("WITH RECURSIVE r AS (SELECT 1 n UNION SELECT n, n FROM r) SELECT 1")? == "arity" }
+test "binder: type: the step of a recursion" { assert bind_word("WITH RECURSIVE r AS (SELECT 1 n UNION SELECT 'x' FROM r) SELECT 1")? == "type" }
+
+test "binder: an equality in ON becomes a key" { assert plan_of("SELECT 1 FROM t JOIN u ON t.a = u.id AND t.id > 1")?.first.steps[1].keys.len() == 1 }
+test "binder: an equality in WHERE becomes a key" { assert plan_of("SELECT 1 FROM t, u WHERE t.a = u.id")?.first.steps[1].keys.len() == 1 }
+test "binder: an equality in the ON of a LEFT JOIN becomes a key" { assert plan_of("SELECT 1 FROM t LEFT JOIN u ON t.a = u.id")?.first.steps[1].keys.len() == 1 }
+test "binder: WHERE does not become part of a LEFT JOIN" {
+    let s = plan_of("SELECT 1 FROM t LEFT JOIN u ON 1 WHERE t.a = u.id")?.first.steps[1]
+    assert s.keys.is_empty() && s.on.len() == 1 && s.filter.len() == 1
+}
+test "binder: a unique column is looked up in its index" { assert plan_of("SELECT 1 FROM t WHERE a > 1 AND id = 2")?.first.steps[0].unique == .Some(0) }
+test "binder: a subquery without outer columns is not correlated" {
+    assert plan_of("SELECT (SELECT MAX(id) FROM u) FROM t")?.first.items[0] is .Scalar(s) && !s.correlated
+}
+test "binder: a subquery with outer columns is correlated" {
+    assert plan_of("SELECT (SELECT MAX(id) FROM u WHERE id = a) FROM t")?.first.items[0] is .Scalar(s) && s.correlated
+}

@@ -1,0 +1,259 @@
+/// A checked query, ready to run. Columns are places in a row: of a query's sources side by
+/// side, or, once it is grouped, of its keys and then its aggregates. Window results follow.
+namespace taulu
+
+pub enum Expr {
+    Lit(Value)
+    Col(u32)
+    /// A column of the enclosing query `depth` levels out.
+    Outer { depth: u32, slot: u32 }
+    Neg(Expr)
+    Not(Expr)
+    Bin { op: Op, a: Expr, b: Expr }
+    IsNull(Expr)
+    InList { e: Expr, list: Vec<Expr> }
+    InQuery { e: Expr, sub: Sub }
+    Between { e: Expr, lo: Expr, hi: Expr }
+    Case { subject: Vec<Expr>, whens: Vec<WhenPlan>, other: Vec<Expr> }
+    Scalar(Sub)
+    Exists(Sub)
+    Call { func: Func, args: Vec<Expr> }
+}
+
+pub struct WhenPlan { cond: Expr, result: Expr }
+
+/// A subquery in an expression. One that is not correlated runs once per statement.
+pub struct Sub { id: u32, correlated: bool, q: Box<QueryPlan> }
+
+pub struct AggPlan { func: Agg, distinct: bool, arg: Vec<Expr> }
+
+pub struct WinPlan {
+    func: Agg
+    arg: Vec<Expr>
+    /// k of NTILE, n of LAG and LEAD.
+    n: i64
+    default: Vec<Expr>
+    partition: Vec<Expr>
+    order: Vec<Expr>
+    desc: Vec<bool>
+    frame: Option<Frame>
+}
+
+@derive(Copy, Eq)
+pub enum SourceKind {
+    /// One row without columns: a query without FROM.
+    Unit
+    Table(u32)
+    Temp(u32)
+    Delta
+    /// A correlated subquery in FROM, run each time.
+    Derived
+}
+
+/// `build` is over the columns of the step's own source, `probe` over what comes before it.
+pub struct KeyPair { build: Expr, probe: Expr }
+
+/// Joins one more source to the rows so far.
+pub struct Step {
+    kind: SourceKind
+    derived: Vec<QueryPlan>
+    offset: u64
+    width: u64
+    /// The columns of the source that the query reads.
+    used: Vec<u32>
+    left: bool
+    scan: u32
+    keys: Vec<KeyPair>
+    /// The unique column that the only key looks up.
+    unique: Option<u32>
+    /// The rest of a LEFT JOIN's ON.
+    on: Vec<Expr>
+    filter: Vec<Expr>
+}
+
+pub struct SelectPlan {
+    width: u64
+    steps: Vec<Step>
+    grouped: bool
+    keys: Vec<u32>
+    aggs: Vec<AggPlan>
+    agg_slots: u64
+    having: Vec<Expr>
+    wins: Vec<WinPlan>
+    /// The output columns, then the values that only ORDER BY needs.
+    items: Vec<Expr>
+    visible: u64
+    distinct: bool
+}
+
+@derive(Copy)
+pub struct SortKey { col: u32, desc: bool }
+
+pub struct SetPlan { op: SetOp, select: SelectPlan }
+
+pub struct QueryPlan {
+    first: SelectPlan
+    rest: Vec<SetPlan>
+    order: Vec<SortKey>
+    limit: Option<u64>
+    offset: u64
+    cols: Vec<ColInfo>
+}
+
+pub struct ColInfo { name: str, ty: Ty }
+
+/// A query whose rows are computed once, before the statement's own; `step` when it is recursive.
+pub struct TempPlan { q: QueryPlan, step: Vec<SelectPlan>, all: bool }
+
+/// What a statement needs besides its own plan.
+pub struct Common { temps: Vec<TempPlan>, subs: u32, scans: u32 }
+
+pub struct InsertPlan {
+    table: u32
+    /// For each column of the table, its place among the given values.
+    places: Vec<Option<u32>>
+    rows: Vec<Vec<Expr>>
+    q: Vec<QueryPlan>
+}
+
+pub struct SetColumn { col: u32, e: Expr }
+
+/// UPDATE, or DELETE without `sets`.
+pub struct ChangePlan { table: u32, step: Step, sets: Vec<SetColumn> }
+
+/// A condition joined by AND to others: `a`, or `a = b` when `b` is there.
+pub struct Conjunct { a: Side, b: Option<Side>, fails: bool }
+
+pub struct Side { e: Expr, mask: u64, subs: bool, outer: bool }
+
+/// The bit of a source; those past the 63rd share one.
+pub fn bit(source: u64) -> u64 {
+    let one: u64 = 1
+    one << std.num.min(source, 63)
+}
+
+priv fn inside(mask: u64, set: u64) -> bool { mask & set == mask }
+
+/// Whether `own = other` finds rows of source `i` by a key once the sources in `ready` are joined.
+/// A subquery may be the other side only when nothing comes before it.
+priv fn is_key(own: Side, other: Side, i: u64, ready: u64, subs_ok: bool) -> bool {
+    i < 63 && own.mask == bit(i) && !own.subs && !own.outer && inside(other.mask, ready) && (!other.subs || subs_ok)
+}
+
+priv fn whole(move c: Conjunct) -> Expr {
+    match move c.b {
+        .Some(y) => .Bin { op: .Eq, a: c.a.e, b: y.e }
+        .None => c.a.e
+    }
+}
+
+/// Takes the conditions that are keys of source `i` out of `pool`.
+priv fn take_keys(mut pool: Vec<Conjunct>, i: u64, ready: u64) -> Vec<KeyPair> {
+    let keys: Vec<KeyPair> = []
+    let rest: Vec<Conjunct> = []
+    let first = true
+    for c in std.mem.take(mut pool) {
+        let way: u8 = if c.b is .Some(y) {
+            if is_key(c.a, y, i, ready, first) { 1 } else if is_key(y, c.a, i, ready, first) { 2 } else { 0 }
+        } else { 0 }
+        first = false
+        if way == 0 {
+            rest.push(c.clone())
+        } else if c.b is .Some(y) {
+            keys.push(if way == 1 { KeyPair { build: c.a.e.clone(), probe: y.e.clone() } } else { KeyPair { build: y.e.clone(), probe: c.a.e.clone() } })
+        }
+    }
+    pool = rest
+    keys
+}
+
+priv fn links(pool: Vec<Conjunct>, i: u64, ready: u64) -> bool {
+    pool.any { c => if c.b is .Some(y) { is_key(c.a, y, i, ready, false) || is_key(y, c.a, i, ready, false) } else { false } }
+}
+
+/// The order to join in: the sources before the first LEFT JOIN may go in any order, so the new
+/// rows of a recursion or a source found by key go first, and then those that a key links to them.
+priv fn join_order(steps: Vec<Step>, pool: Vec<Conjunct>) -> Vec<u64> {
+    let n = steps.len()
+    let free = steps.find_index({ s => s.left }) ?? n
+    let order: Vec<u64> = []
+    let ready: u64 = 0
+    for p in 0..n {
+        let pick = p
+        if p < free {
+            pick = n
+            for i in 0..free {
+                if order.contains(i) { continue }
+                let good = if p == 0 && steps.any({ s => s.kind == .Delta }) { steps[i].kind == .Delta } else { links(pool, i, ready) }
+                if pick == n || good { pick = i }
+                if good { break }
+            }
+        }
+        order.push(pick)
+        ready |= bit(pick)
+    }
+    order
+}
+
+/// Puts each condition at the earliest step that has its columns. Conditions with subqueries
+/// wait for the last step, and so does all that stands after one that may fail.
+pub fn plan_joins(db: Catalog, move steps: Vec<Step>, move pool: Vec<Conjunct>, move ons: Vec<Vec<Conjunct>>) -> Vec<Step> {
+    let order = join_order(steps, pool)
+    let out: Vec<Step> = []
+    let ready: u64 = 0
+    for p in 0..order.len() {
+        let i = order[p]
+        let step = steps[i].clone()
+        let last = p + 1 == order.len()
+        let on = ons[i].clone()
+        let keys = if step.left { take_keys(mut on, i, ready) } else { take_keys(mut pool, i, ready) }
+        for c in move on { step.on.push(whole(move c)) }
+        if i < 63 || last { ready |= bit(i) }
+        let rest: Vec<Conjunct> = []
+        let blocked = false
+        for c in std.mem.take(mut pool) {
+            let mask = c.a.mask
+            let subs = c.a.subs
+            if c.b is .Some(y) {
+                mask |= y.mask
+                subs = subs || y.subs
+            }
+            blocked = blocked || c.fails
+            if !subs && !blocked && inside(mask, ready) { step.filter.push(whole(c.clone())) } else { rest.push(c.clone()) }
+        }
+        if last {
+            for c in move rest { step.filter.push(whole(move c)) }
+        } else {
+            pool = rest
+        }
+        set_keys(db, mut step, move keys)
+        out.push(step)
+    }
+    out
+}
+
+/// Uses the table's own index when a key is a unique column; the other keys become conditions.
+priv fn set_keys(db: Catalog, mut step: Step, move keys: Vec<KeyPair>) {
+    if step.kind is .Table(id) {
+        for k in keys {
+            if step.unique is .None && k.build is .Col(slot) {
+                let col = slot - step.offset.to_u32()
+                if db.tables[id].cols[col].unique { step.unique = .Some(col) }
+            }
+        }
+    }
+    let .Some(col) = step.unique else {
+        step.keys = keys
+        return
+    }
+    let own = col + step.offset.to_u32()
+    for k in move keys {
+        if step.keys.is_empty() && k.build is .Col(slot) && slot == own {
+            step.keys.push(k)
+        } else if step.left {
+            step.on.push(.Bin { op: .Eq, a: k.build, b: k.probe })
+        } else {
+            step.filter.push(.Bin { op: .Eq, a: k.build, b: k.probe })
+        }
+    }
+}

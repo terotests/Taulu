@@ -1,21 +1,152 @@
-use crate::value::{Ty, Value};
+//! The types of parsed statements, queries and expressions. Names are in lower case.
+
+use crate::value::{Error, Value};
+use std::rc::Rc;
+
+/// The static type of an expression or a column; `Any` is untyped (only NULL).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Type {
+    Int,
+    Text,
+    Any,
+}
+
+impl Type {
+    /// The one type of both, if they have one.
+    pub fn unify(self, other: Type) -> Result<Type, Error> {
+        match (self, other) {
+            (Type::Any, t) | (t, Type::Any) => Ok(t),
+            (a, b) if a == b => Ok(a),
+            _ => Err(Error::Type),
+        }
+    }
+
+    pub fn expect(self, wanted: Type) -> Result<(), Error> {
+        self.unify(wanted).map(|_| ())
+    }
+
+    /// Unifies the columns of two queries.
+    pub fn unify_all(into: &mut [Type], from: &[Type]) -> Result<(), Error> {
+        if into.len() != from.len() {
+            return Err(Error::Arity);
+        }
+        for (a, b) in into.iter_mut().zip(from) {
+            *a = a.unify(*b)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Statement {
+    CreateTable { name: String, columns: Vec<ColumnDef> },
+    DropTable(String),
+    CreateView { name: String, columns: Option<Vec<String>>, query: Rc<Query> },
+    DropView(String),
+    Insert { table: String, columns: Option<Vec<String>>, source: InsertSource },
+    Update { table: String, set: Vec<(String, Expr)>, filter: Option<Expr> },
+    Delete { table: String, filter: Option<Expr> },
+    Begin,
+    Commit,
+    Rollback,
+    Query(Query),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColumnDef {
+    pub name: String,
+    pub ty: Type,
+    pub primary: bool,
+    pub not_null: bool,
+    pub unique: bool,
+    /// The literal and whether a `-` stands before it.
+    pub default: Option<(Value, bool)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum InsertSource {
+    Values(Vec<Vec<Expr>>),
+    Query(Box<Query>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Query {
+    pub recursive: bool,
+    pub with: Vec<With>,
+    pub first: Select,
+    pub rest: Vec<(SetOp, Select)>,
+    pub order: Vec<OrderKey>,
+    pub limit: Option<i64>,
+    pub offset: i64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct With {
+    pub name: String,
+    pub columns: Option<Vec<String>>,
+    pub query: Query,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetOp {
+    Union,
+    UnionAll,
+    Except,
+    Intersect,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OrderKey {
+    pub expr: Expr,
+    pub desc: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Select {
+    pub distinct: bool,
+    pub items: Vec<Item>,
+    pub from: Vec<Join>,
+    pub filter: Option<Expr>,
+    pub group: Vec<Expr>,
+    pub having: Option<Expr>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Item {
+    Star,
+    TableStar(String),
+    Expr(Expr, Option<String>),
+}
+
+/// A source with how it is joined to the ones before it; the first is `Inner`
+/// without a condition, as are `,` and CROSS JOIN.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Join {
+    pub left: bool,
+    pub source: Source,
+    pub on: Option<Expr>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Source {
+    Named { name: String, alias: Option<String> },
+    Query { query: Box<Query>, alias: String },
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BinOp {
-    Concat,
-    Mul,
-    Div,
-    Rem,
     Add,
     Sub,
+    Mul,
+    Div,
+    Mod,
+    Concat,
     Eq,
     Ne,
     Lt,
     Le,
     Gt,
     Ge,
-    And,
-    Or,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,8 +160,33 @@ pub enum Func {
     Nullif,
 }
 
+impl Func {
+    pub fn takes(self, args: usize) -> bool {
+        match self {
+            Func::Length | Func::Upper | Func::Lower | Func::Abs => args == 1,
+            Func::Substr => args == 3,
+            Func::Nullif => args == 2,
+            Func::Coalesce => args >= 2,
+        }
+    }
+
+    /// The type of a call whose arguments have the types.
+    pub fn result(self, args: &[Type]) -> Result<Type, Error> {
+        match self {
+            Func::Length | Func::Upper | Func::Lower | Func::Substr => {
+                args[0].expect(Type::Text)?;
+                args[1..].iter().try_for_each(|t| t.expect(Type::Int))?;
+                Ok(if self == Func::Length { Type::Int } else { Type::Text })
+            }
+            Func::Abs => args[0].expect(Type::Int).map(|_| Type::Int),
+            Func::Coalesce => args.iter().try_fold(Type::Any, |a, b| a.unify(*b)),
+            Func::Nullif => args[0].unify(args[1]).map(|_| args[0]),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AggFn {
+pub enum Agg {
     Count,
     Sum,
     Avg,
@@ -38,178 +194,120 @@ pub enum AggFn {
     Max,
 }
 
+impl Agg {
+    /// The type of an aggregate over an argument of the type.
+    pub fn result(self, arg: Type) -> Result<Type, Error> {
+        match self {
+            Agg::Count => Ok(Type::Int),
+            Agg::Sum | Agg::Avg => arg.expect(Type::Int).map(|_| Type::Int),
+            Agg::Min | Agg::Max => Ok(arg),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WindowFn {
+pub enum WinFunc {
     RowNumber,
     Rank,
     DenseRank,
-    Ntile(i64),
-    /// LAG (negative) or LEAD: the distance to the other row.
-    Shift(i64),
+    Ntile,
+    Lag,
+    Lead,
     FirstValue,
     LastValue,
-    /// COUNT(*) is COUNT of a constant here.
-    Agg(AggFn),
+    Agg(Agg),
 }
 
-/// First and last row of a frame, relative to the current row; UNBOUNDED is
-/// the lowest or highest number.
-pub type RowsFrame = (i64, i64);
+impl WinFunc {
+    pub fn takes(self, args: usize, star: bool) -> bool {
+        match self {
+            WinFunc::RowNumber | WinFunc::Rank | WinFunc::DenseRank => args == 0,
+            WinFunc::Ntile | WinFunc::FirstValue | WinFunc::LastValue => args == 1,
+            WinFunc::Lag | WinFunc::Lead => (1..=3).contains(&args),
+            WinFunc::Agg(_) => args == !star as usize,
+        }
+    }
 
-/// `function OVER (...)`.
-pub struct Window {
-    pub f: WindowFn,
-    pub arg: Option<Expr>,
-    /// The third argument of LAG and LEAD.
-    pub default: Option<Expr>,
+    pub fn result(self, args: &[Type]) -> Result<Type, Error> {
+        let first = args.first().copied().unwrap_or(Type::Any);
+        match self {
+            WinFunc::RowNumber | WinFunc::Rank | WinFunc::DenseRank | WinFunc::Ntile => {
+                Ok(Type::Int)
+            }
+            WinFunc::Lag | WinFunc::Lead => args.get(2).map_or(Ok(first), |d| first.unify(*d)),
+            WinFunc::FirstValue | WinFunc::LastValue => Ok(first),
+            WinFunc::Agg(agg) => agg.result(first),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bound {
+    UnboundedPreceding,
+    Preceding(i64),
+    CurrentRow,
+    Following(i64),
+    UnboundedFollowing,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Over {
     pub partition: Vec<Expr>,
-    /// Key and whether it is descending.
-    pub order: Vec<(Expr, bool)>,
-    pub frame: Option<RowsFrame>,
+    pub order: Vec<OrderKey>,
+    pub frame: Option<(Bound, Bound)>,
 }
 
+/// The `bool` of IsNull, In…, Between and Like says whether NOT stands in it.
+#[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
-    Lit(Value),
-    Col(Option<String>, String),
+    Literal(Value),
+    Column(Option<String>, String),
     Neg(Box<Expr>),
     Not(Box<Expr>),
-    Bin(BinOp, Box<Expr>, Box<Expr>),
+    And(Box<Expr>, Box<Expr>),
+    Or(Box<Expr>, Box<Expr>),
+    Binary(BinOp, Box<Expr>, Box<Expr>),
     IsNull(Box<Expr>, bool),
     InList(Box<Expr>, Vec<Expr>, bool),
     InQuery(Box<Expr>, Box<Query>, bool),
     Between(Box<Expr>, Box<Expr>, Box<Expr>, bool),
     Like(Box<Expr>, Box<Expr>, bool),
-    Case(Option<Box<Expr>>, Vec<(Expr, Expr)>, Option<Box<Expr>>),
+    Case { operand: Option<Box<Expr>>, whens: Vec<(Expr, Expr)>, other: Option<Box<Expr>> },
     Scalar(Box<Query>),
     Exists(Box<Query>),
-    Func(Func, Vec<Expr>),
-    CountStar,
-    /// Function, DISTINCT, arguments.
-    Agg(AggFn, bool, Vec<Expr>),
-    Window(Box<Window>),
-}
-
-pub enum Item {
-    Star,
-    TableStar(String),
-    Expr(Expr, Option<String>),
-}
-
-pub enum SourceKind {
-    Table(String),
-    Query(Query),
-}
-
-pub struct Source {
-    pub kind: SourceKind,
-    pub name: String,
-    pub left: bool,
-    pub on: Option<Expr>,
-}
-
-pub struct Select {
-    pub distinct: bool,
-    pub items: Vec<Item>,
-    pub from: Vec<Source>,
-    pub filter: Option<Expr>,
-    pub group: Vec<Expr>,
-    pub having: Option<Expr>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum SetOp {
-    Union,
-    UnionAll,
-    Except,
-    Intersect,
-}
-
-pub enum Key {
-    Pos(i64),
-    /// A single unqualified name.
-    Name(String),
-    Expr(Expr),
-}
-
-/// A named query: an entry of WITH, or a view.
-pub struct Named {
-    pub name: String,
-    pub columns: Option<Vec<String>>,
-    pub query: Query,
-}
-
-pub struct Query {
-    pub with: Vec<Named>,
-    /// Whether the WITH list is RECURSIVE.
-    pub recursive: bool,
-    pub first: Select,
-    pub rest: Vec<(SetOp, Select)>,
-    /// Key and whether it is descending.
-    pub order: Vec<(Key, bool)>,
-    pub limit: Option<usize>,
-    pub offset: usize,
-}
-
-pub struct ColumnDef {
-    pub name: String,
-    pub ty: Ty,
-    pub not_null: bool,
-    pub unique: bool,
-    pub default: Value,
-}
-
-pub enum InsertSource {
-    Values(Vec<Vec<Expr>>),
-    Query(Query),
-}
-
-pub enum Stmt {
-    Create(String, Vec<ColumnDef>),
-    Drop(String),
-    CreateView(Named),
-    DropView(String),
-    Insert(String, Option<Vec<String>>, InsertSource),
-    Update(String, Vec<(String, Expr)>, Option<Expr>),
-    Delete(String, Option<Expr>),
-    Begin,
-    Commit,
-    Rollback,
-    Query(Query),
+    Call(Func, Vec<Expr>),
+    /// `star` is `COUNT(*)`, which has no arguments.
+    Aggregate { func: Agg, args: Vec<Expr>, star: bool, distinct: bool },
+    Window { func: WinFunc, args: Vec<Expr>, star: bool, over: Box<Over> },
 }
 
 impl Expr {
-    /// Whether the test holds for a part of the expression at this query
-    /// level (the insides of subqueries belong to the subquery).
-    fn any(&self, test: fn(&Expr) -> bool) -> bool {
-        let sub = |e: &Expr| e.any(test);
-        let opt = |e: &Option<Box<Expr>>| e.as_ref().is_some_and(|e| e.any(test));
-        test(self)
-            || match self {
-                Expr::Lit(_)
-                | Expr::Col(..)
-                | Expr::Scalar(_)
-                | Expr::Exists(_)
-                | Expr::CountStar => false,
-                Expr::Neg(e) | Expr::Not(e) | Expr::IsNull(e, _) | Expr::InQuery(e, _, _) => sub(e),
-                Expr::Bin(_, a, b) | Expr::Like(a, b, _) => sub(a) || sub(b),
-                Expr::InList(e, list, _) => sub(e) || list.iter().any(sub),
-                Expr::Between(a, b, c, _) => sub(a) || sub(b) || sub(c),
-                Expr::Case(x, whens, other) => {
-                    opt(x) || whens.iter().any(|(c, r)| sub(c) || sub(r)) || opt(other)
-                }
-                Expr::Func(_, args) | Expr::Agg(_, _, args) => args.iter().any(sub),
-                Expr::Window(w) => {
-                    w.arg.iter().chain(&w.default).chain(&w.partition).any(sub)
-                        || w.order.iter().any(|(e, _)| sub(e))
-                }
+    /// Whether the expression has an aggregate, or with `windows` a window
+    /// function, that belongs to the query the expression is written in.
+    pub fn has_aggregate(&self, windows: bool) -> bool {
+        let any = |list: &[Expr]| list.iter().any(|e| e.has_aggregate(windows));
+        match self {
+            Expr::Literal(_) | Expr::Column(..) | Expr::Scalar(_) | Expr::Exists(_) => false,
+            Expr::Neg(a) | Expr::Not(a) | Expr::IsNull(a, _) | Expr::InQuery(a, _, _) => {
+                a.has_aggregate(windows)
             }
-    }
-
-    pub fn has_agg(&self) -> bool {
-        self.any(|e| matches!(e, Expr::CountStar | Expr::Agg(..)))
-    }
-
-    pub fn has_window(&self) -> bool {
-        self.any(|e| matches!(e, Expr::Window(_)))
+            Expr::And(a, b) | Expr::Or(a, b) | Expr::Binary(_, a, b) | Expr::Like(a, b, _) => {
+                a.has_aggregate(windows) || b.has_aggregate(windows)
+            }
+            Expr::InList(a, list, _) => a.has_aggregate(windows) || any(list),
+            Expr::Between(a, b, c, _) => [a, b, c].iter().any(|e| e.has_aggregate(windows)),
+            Expr::Case { operand, whens, other } => {
+                operand.iter().chain(other).any(|e| e.has_aggregate(windows))
+                    || whens.iter().any(|(w, t)| w.has_aggregate(windows) || t.has_aggregate(windows))
+            }
+            Expr::Call(_, args) => any(args),
+            Expr::Aggregate { .. } => true,
+            Expr::Window { args, over, .. } => {
+                windows
+                    || any(args)
+                    || any(&over.partition)
+                    || over.order.iter().any(|k| k.expr.has_aggregate(windows))
+            }
+        }
     }
 }

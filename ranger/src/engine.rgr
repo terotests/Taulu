@@ -1,0 +1,193 @@
+; Runs the statements of a script, with transactions, and prints the results.
+Import "value.rgr"
+Import "ast.rgr"
+Import "parser.rgr"
+Import "catalog.rgr"
+Import "plan.rgr"
+Import "binder.rgr"
+Import "eval.rgr"
+Import "exec.rgr"
+
+class Engine {
+  def cat:Catalog
+  ; the error of the statement that is running
+  def error:string ""
+
+  Constructor () {
+    cat = (new Catalog)
+  }
+
+  ; The printed results, joined by newlines, for a whole script.
+  sfn run:string (script:string) {
+    def en:Engine (new Engine)
+    def ps:Parser (new Parser(script))
+    def out:[string]
+    def st:Stmt (ps.nextStmt())
+    while (st.kind != SK.End) {
+      push out (en.statement(st))
+      def following:Stmt (ps.nextStmt())
+      st = following
+    }
+    return (join out "\n")
+  }
+
+  fn statement:string (st:Stmt) {
+    error = ""
+    def text:string (this.execute(st))
+    if (error != "") { return ("error: " + error) }
+    return text
+  }
+
+  fn execute:string (st:Stmt) {
+    def c:Catalog (unwrap cat)
+    def b:Binder (new Binder(c))
+    switch st.kind {
+      case SK.Bad {
+        error = "syntax"
+        return ""
+      }
+      case SK.Select { return this.select(st b) }
+      case SK.Insert { return this.insertRows(st b) }
+      case SK.Update { return this.change(st b) }
+      case SK.Delete { return this.change(st b) }
+      case SK.CreateTable {
+        def t:Table (b.createTable(st))
+        error = b.error
+        if (error == "") { c.addTable(t) }
+        return "ok"
+      }
+      case SK.CreateView {
+        def v:View (b.createView(st))
+        error = b.error
+        if (error == "") { c.addView(v) }
+        return "ok"
+      }
+      case SK.DropTable { return this.drop(st b) }
+      case SK.DropView { return this.drop(st b) }
+    }
+    return this.transaction(st)
+  }
+
+  fn drop:string (st:Stmt b:Binder) {
+    b.drop(st)
+    error = b.error
+    if (error == "") { cat.drop(st.name) }
+    return "ok"
+  }
+
+  fn transaction:string (st:Stmt) {
+    def wanted:boolean (st.kind != SK.Begin)
+    if (cat.inTransaction != wanted) {
+      error = "transaction"
+      return ""
+    }
+    switch st.kind {
+      case SK.Begin { cat.begin() }
+      case SK.Commit { cat.commit() }
+      case SK.Rollback { cat.rollback() }
+    }
+    return "ok"
+  }
+
+  fn select:string (st:Stmt b:Binder) {
+    def none@(optional):Env
+    def noScope@(optional):Scope
+    def noCtes@(optional):CteDef
+    def q:Query (unwrap st.query)
+    def plan:QueryPlan (b.query(q noScope noCtes))
+    error = b.error
+    if (error != "") { return "" }
+    def rn:Run (new Run)
+    def rows:[Row] (Exec.query(rn plan none -1))
+    error = rn.error
+    if (error != "") { return "" }
+    def lines:[string]
+    push lines (join plan.names "|")
+    for rows r:Row i {
+      def cells:[string]
+      for r.v v:Value j {
+        push cells (Val.show(v))
+      }
+      push lines (join cells "|")
+    }
+    push lines ("(" + (to_string (array_length rows)) + " rows)")
+    return (join lines "\n")
+  }
+
+  fn insertRows:string (st:Stmt b:Binder) {
+    def ip:InsertPlan (b.insert(st))
+    error = b.error
+    if (error != "") { return "" }
+    def rn:Run (new Run)
+    def t:Table (unwrap ip.table)
+    def fresh:[Row]
+    if (!null? ip.query) {
+      def none@(optional):Env
+      def q:QueryPlan (unwrap ip.query)
+      def found:[Row] (Exec.query(rn q none -1))
+      for found r:Row i {
+        push fresh (Engine.filled(t ip.places r.v))
+      }
+    } {
+      def env:Env (new Env)
+      env.row = (new Row)
+      for ip.rows pr:PExprList i2 {
+        def vals:[Value]
+        for pr.items e:PExpr j {
+          push vals (Evaluator.value(rn e env))
+        }
+        push fresh (Engine.filled(t ip.places vals))
+      }
+    }
+    error = rn.error
+    if (error != "") { return "" }
+    if (false == cat.insert(t fresh)) { error = "constraint" }
+    return ("inserted " + (to_string (array_length fresh)))
+  }
+
+  ; A row with the values at their places and defaults elsewhere.
+  sfn filled:Row (t:Table places:[int] vals:[Value]) {
+    def r:Row (new Row)
+    for t.cols c:ColDef i {
+      push r.v (unwrap c.dflt)
+    }
+    for places at:int j {
+      set_at r.v at (itemAt vals j)
+    }
+    return r
+  }
+
+  ; UPDATE and DELETE
+  fn change:string (st:Stmt b:Binder) {
+    def cp:ChangePlan (b.change(st))
+    error = b.error
+    if (error != "") { return "" }
+    def none@(optional):Env
+    def rn:Run (new Run)
+    def t:Table (unwrap cp.table)
+    def sp:SelectPlan (unwrap cp.rows)
+    def rows:[Row] (Exec.source(rn sp none -1))
+    def count:string (to_string (array_length rows))
+    if (st.kind == SK.Delete) {
+      error = rn.error
+      if (error == "") { cat.remove(t rows) }
+      return ("deleted " + count)
+    }
+    def fresh:[Row]
+    for rows r:Row i {
+      def made:Row (new Row)
+      for r.v v:Value j {
+        push made.v v
+      }
+      def env:Env (Exec.envFor(r none))
+      for cp.sets e:PExpr k {
+        set_at made.v (itemAt cp.cols k) (Evaluator.value(rn e env))
+      }
+      push fresh made
+    }
+    error = rn.error
+    if (error != "") { return "" }
+    if (false == cat.update(t rows fresh)) { error = "constraint" }
+    return ("updated " + count)
+  }
+}

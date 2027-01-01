@@ -1,0 +1,176 @@
+namespace taulu
+
+priv fn no_rows_query() -> Query fails { SqlError } { parse_query("SELECT 1")? }
+
+/// The table `name` made by CREATE TABLE and filled with `rows` (nothing when empty).
+priv fn make_table(mut db: Catalog, sql: str, rows: str) fails { SqlError } {
+    let s = parse_one(sql)?
+    if s is .CreateTable { name, cols } {
+        db.create_table(name, cols)?
+        if !rows.is_empty() { db.insert_rows(db.table_id(name)?, rows_from(rows))? }
+    }
+}
+
+/// `t (id INT PRIMARY KEY, u INT UNIQUE, c TEXT NOT NULL)` with three rows.
+priv fn keyed_db() -> Catalog fails { SqlError } {
+    let db = Catalog.new()
+    make_table(mut db, "CREATE TABLE t (id INT PRIMARY KEY, u INT UNIQUE, c TEXT NOT NULL)", "1|10|a;2|NULL|b;3|30|c")?
+    db
+}
+
+/// The rows of table 0 in the order of their ids.
+priv fn sorted_rows(db: Catalog) -> str {
+    let rows = db.tables[0].rows.clone()
+    rows.sort_by { a, b => compare(a[0], b[0]) }
+    show_rows(rows)
+}
+
+/// Whether each key index leads to exactly the rows that hold its values.
+priv fn keys_hold(db: Catalog) -> bool {
+    let t = db.tables[0]
+    for k in t.keys {
+        let n: u64 = 0
+        for i in 0..t.rows.len() {
+            let v = t.rows[i][k.col].clone()
+            if is_null(v) { continue }
+            n += 1
+            if k.map.lookup(v) != .Some(i.to_u32()) { return false }
+        }
+        if n != k.map.len() { return false }
+    }
+    true
+}
+
+test "catalog: inserted rows are kept" { assert sorted_rows(keyed_db()?) == "1|10|a;2|NULL|b;3|30|c" }
+test "catalog: the index finds a row by its key" { assert keyed_db()?.tables[0].keys[0].map.lookup(val("3")) == .Some(2) }
+test "catalog: a name is taken by a table" {
+    let db = keyed_db()?
+    assert (try db.create_table("t", [])) is .Err(e) && e.kind == .Table
+}
+test "catalog: tables and views share their names" {
+    let db = keyed_db()?
+    assert (try db.create_view("t", [], no_rows_query()?)) is .Err(e) && e.kind == .Table
+}
+test "catalog: a duplicate primary key is refused" {
+    let db = keyed_db()?
+    assert (try db.insert_rows(0, rows_from("3|1|x"))) is .Err(e) && e.kind == .Constraint
+}
+test "catalog: a duplicate in a UNIQUE column is refused" {
+    let db = keyed_db()?
+    assert (try db.insert_rows(0, rows_from("4|10|x"))) is .Err(e) && e.kind == .Constraint
+}
+test "catalog: a UNIQUE column takes any number of NULLs" {
+    let db = keyed_db()?
+    db.insert_rows(0, rows_from("4|NULL|x;5|NULL|y"))?
+    assert db.tables[0].rows.len() == 5
+}
+test "catalog: NULL in a NOT NULL column is refused" {
+    let db = keyed_db()?
+    assert (try db.insert_rows(0, rows_from("4|4|NULL"))) is .Err(e) && e.kind == .Constraint
+}
+test "catalog: NULL in a primary key is refused" {
+    let db = keyed_db()?
+    assert (try db.insert_rows(0, rows_from("NULL|4|x"))) is .Err(e) && e.kind == .Constraint
+}
+test "catalog: a failed insert adds none of its rows" {
+    let db = keyed_db()?
+    let _ = try db.insert_rows(0, rows_from("4|4|x;5|5|y;4|6|z"))
+    assert sorted_rows(db) == "1|10|a;2|NULL|b;3|30|c"
+    assert keys_hold(db)
+}
+test "catalog: deleting rows keeps the others and their keys" {
+    let db = keyed_db()?
+    db.delete_rows(0, [0, 1])
+    assert sorted_rows(db) == "3|30|c"
+    assert keys_hold(db)
+}
+test "catalog: keys may move along in an update" {
+    let db = keyed_db()?
+    db.update_rows(0, [0, 1, 2], rows_from("2|10|a;3|NULL|b;4|30|c"))?
+    assert sorted_rows(db) == "2|10|a;3|NULL|b;4|30|c"
+    assert keys_hold(db)
+}
+test "catalog: an update to a key of another row is refused" {
+    let db = keyed_db()?
+    assert (try db.update_rows(0, [0], rows_from("3|10|a"))) is .Err(e) && e.kind == .Constraint
+    assert sorted_rows(db) == "1|10|a;2|NULL|b;3|30|c"
+}
+test "catalog: an update that gives two rows one key is refused" {
+    let db = keyed_db()?
+    assert (try db.update_rows(0, [0, 1], rows_from("7|10|a;7|NULL|b"))) is .Err(e) && e.kind == .Constraint
+}
+test "catalog: an update to NULL in NOT NULL is refused" {
+    let db = keyed_db()?
+    assert (try db.update_rows(0, [0], rows_from("1|10|NULL"))) is .Err(e) && e.kind == .Constraint
+}
+test "catalog: a dropped table is gone" {
+    let db = keyed_db()?
+    db.drop_entry("t", false)?
+    assert db.entry("t") is .None
+}
+test "catalog: DROP of an unknown name" {
+    let db = keyed_db()?
+    assert (try db.drop_entry("x", false)) is .Err(e) && e.kind == .Table
+}
+test "catalog: DROP VIEW of a table" {
+    let db = keyed_db()?
+    assert (try db.drop_entry("t", true)) is .Err(e) && e.kind == .Table
+}
+test "catalog: DROP TABLE of a view" {
+    let db = Catalog.new()
+    db.create_view("v", [], no_rows_query()?)?
+    assert (try db.drop_entry("v", false)) is .Err(e) && e.kind == .Table
+}
+test "catalog: a view has no table number" {
+    let db = Catalog.new()
+    db.create_view("v", [], no_rows_query()?)?
+    assert (try db.table_id("v")) is .Err(e) && e.kind == .Table
+}
+test "catalog: ROLLBACK undoes inserts, updates and deletes" {
+    let db = keyed_db()?
+    db.begin()?
+    db.insert_rows(0, rows_from("4|40|d;5|50|e"))?
+    db.update_rows(0, [0, 1, 2, 3, 4], rows_from("2|10|a;3|NULL|b;4|30|c;5|40|d;6|50|e"))?
+    db.delete_rows(0, [0, 2, 4])
+    db.insert_rows(0, rows_from("9|9|z"))?
+    db.rollback()?
+    assert sorted_rows(db) == "1|10|a;2|NULL|b;3|30|c"
+    assert keys_hold(db)
+}
+test "catalog: ROLLBACK undoes CREATE" {
+    let db = keyed_db()?
+    db.begin()?
+    db.create_table("n", [])?
+    db.create_view("v", [], no_rows_query()?)?
+    db.rollback()?
+    assert db.entry("n") is .None && db.entry("v") is .None
+}
+test "catalog: ROLLBACK undoes DROP with the rows" {
+    let db = keyed_db()?
+    db.begin()?
+    db.drop_entry("t", false)?
+    make_table(mut db, "CREATE TABLE t (x INT)", "1")?
+    db.rollback()?
+    assert db.table_id("t")? == 0
+    assert sorted_rows(db) == "1|10|a;2|NULL|b;3|30|c"
+}
+test "catalog: COMMIT keeps the changes" {
+    let db = keyed_db()?
+    db.begin()?
+    db.delete_rows(0, [0])
+    db.commit()?
+    assert sorted_rows(db) == "2|NULL|b;3|30|c"
+}
+test "catalog: BEGIN inside a transaction" {
+    let db = Catalog.new()
+    db.begin()?
+    assert (try db.begin()) is .Err(e) && e.kind == .Transaction
+}
+test "catalog: COMMIT outside a transaction" {
+    let db = Catalog.new()
+    assert (try db.commit()) is .Err(e) && e.kind == .Transaction
+}
+test "catalog: ROLLBACK outside a transaction" {
+    let db = Catalog.new()
+    assert (try db.rollback()) is .Err(e) && e.kind == .Transaction
+}

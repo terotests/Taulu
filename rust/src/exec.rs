@@ -1,711 +1,573 @@
-//! Evaluation of bound expressions and queries.
+//! Running a query: sources, joins, filter, groups and aggregates, set operations,
+//! WITH, order and limit.
 
-use crate::ast::{AggFn, BinOp, Func, SetOp, WindowFn};
-use crate::bind::{Agg, Index, Input, NewRows, Query, Select, Source, Window, E};
-use crate::value::{Error, Map, Res, Row, Set, Value};
-use std::cell::{Cell, OnceCell};
+use crate::ast::{Agg, SetOp};
+use crate::catalog::{Catalog, Table};
+use crate::eval::{all_pass, eval, eval_all, passes, Env};
+use crate::plan::*;
+use crate::value::{Error, FastBuild, KeyTable, Row, Value};
+use crate::window;
 use std::cmp::Ordering;
-use std::collections::hash_map::Entry;
-use std::collections::VecDeque;
+use std::collections::HashSet;
 use std::rc::Rc;
 
-/// The current rows of one query level.
-pub struct Frame<'a> {
-    pub parent: Option<&'a Frame<'a>>,
-    pub rows: Vec<Row>,
-    aggs: Vec<Value>,
-    windows: Vec<Value>,
-}
+/// Gets each joined row (one row of each source); says whether to go on.
+type Sink<'s> = dyn FnMut(&[Row]) -> Result<bool, Error> + 's;
 
-impl<'a> Frame<'a> {
-    pub fn new(parent: Option<&'a Frame<'a>>, rows: Vec<Row>) -> Self {
-        Frame { parent, rows, aggs: Vec::new(), windows: Vec::new() }
+/// Runs a query. At most `cap` rows are wanted when it is given.
+pub fn run_query(
+    query: &Query,
+    outer: Option<&Env>,
+    catalog: &Catalog,
+    cap: Option<usize>,
+) -> Result<Vec<Row>, Error> {
+    let wanted = [query.limit, cap].into_iter().flatten().min();
+    let alone = query.rest.is_empty() && query.order.is_empty();
+    let first_cap = wanted.filter(|_| alone).map(|n| n.saturating_add(query.offset));
+    let mut rows = run_select(&query.first, outer, catalog, first_cap)?;
+    for (op, select) in &query.rest {
+        rows = combine(*op, rows, run_select(select, outer, catalog, None)?);
     }
-}
-
-/// The rows of a source, with an index built when it is looked up repeatedly.
-pub struct SourceData {
-    rows: Rc<Vec<Row>>,
-    probes: Cell<u32>,
-    index: OnceCell<Index>,
-}
-
-/// The values of a subquery after IN.
-pub struct InSet {
-    values: Set<Value>,
-    has_null: bool,
-}
-
-impl InSet {
-    fn new(rows: &[Row]) -> InSet {
-        let mut set = InSet { values: Set::default(), has_null: false };
-        for r in rows {
-            if r[0].is_null() {
-                set.has_null = true;
-            } else {
-                set.values.insert(r[0].clone());
-            }
-        }
-        set
+    if !query.order.is_empty() {
+        rows.sort_by(|a, b| {
+            let keys = query.order.iter().map(|&(c, desc)| directed(a[c].cmp(&b[c]), desc));
+            keys.fold(Ordering::Equal, Ordering::then)
+        });
     }
-    fn contains(&self, x: &Value) -> Option<bool> {
-        if self.values.is_empty() && !self.has_null {
-            Some(false)
-        } else if x.is_null() {
-            None
-        } else if self.values.contains(x) {
-            Some(true)
-        } else if self.has_null {
-            None
-        } else {
-            Some(false)
-        }
+    if query.offset > 0 {
+        rows.drain(..query.offset.min(rows.len()));
     }
-}
-
-fn logic(b: Option<bool>) -> Value {
-    b.map_or(Value::Null, Value::bool)
-}
-
-fn compare(op: BinOp, a: &Value, b: &Value) -> Option<bool> {
-    if a.is_null() || b.is_null() {
-        return None;
-    }
-    let o = a.cmp(b);
-    Some(match op {
-        BinOp::Eq => o == Ordering::Equal,
-        BinOp::Ne => o != Ordering::Equal,
-        BinOp::Lt => o == Ordering::Less,
-        BinOp::Le => o != Ordering::Greater,
-        BinOp::Gt => o == Ordering::Greater,
-        _ => o != Ordering::Less,
-    })
-}
-
-fn and(a: Option<bool>, b: Option<bool>) -> Option<bool> {
-    match (a, b) {
-        (Some(false), _) | (_, Some(false)) => Some(false),
-        (Some(true), Some(true)) => Some(true),
-        _ => None,
-    }
-}
-
-fn arith(op: BinOp, a: &Value, b: &Value) -> Value {
-    let (Value::Int(a), Value::Int(b)) = (a, b) else { return Value::Null };
-    match op {
-        BinOp::Add => Value::Int(a.wrapping_add(*b)),
-        BinOp::Sub => Value::Int(a.wrapping_sub(*b)),
-        BinOp::Mul => Value::Int(a.wrapping_mul(*b)),
-        _ if *b == 0 => Value::Null,
-        BinOp::Div => Value::Int(a.wrapping_div(*b)),
-        _ => Value::Int(a.wrapping_rem(*b)),
-    }
-}
-
-fn like(text: &[u8], pat: &[u8]) -> bool {
-    let (mut t, mut p) = (0, 0);
-    // Where to resume after the last `%`: pattern and text position.
-    let mut retry: Option<(usize, usize)> = None;
-    while t < text.len() {
-        if p < pat.len() && pat[p] == b'%' {
-            p += 1;
-            retry = Some((p, t));
-        } else if p < pat.len() && (pat[p] == b'_' || pat[p].eq_ignore_ascii_case(&text[t])) {
-            p += 1;
-            t += 1;
-        } else if let Some((rp, rt)) = retry {
-            p = rp;
-            t = rt + 1;
-            retry = Some((rp, t));
-        } else {
-            return false;
-        }
-    }
-    pat[p..].iter().all(|c| *c == b'%')
-}
-
-fn call(f: Func, args: &[E], fr: &Frame) -> Res<Value> {
-    if f == Func::Coalesce {
-        for a in args {
-            let v = eval(a, fr)?;
-            if !v.is_null() {
-                return Ok(v);
-            }
-        }
-        return Ok(Value::Null);
-    }
-    let first = eval(&args[0], fr)?;
-    Ok(match (f, first) {
-        (Func::Nullif, v) => {
-            let other = eval(&args[1], fr)?;
-            if compare(BinOp::Eq, &v, &other) == Some(true) {
-                Value::Null
-            } else {
-                v
-            }
-        }
-        (Func::Abs, Value::Int(i)) => Value::Int(i.wrapping_abs()),
-        (Func::Length, Value::Text(s)) => Value::Int(s.len() as i64),
-        (Func::Upper, Value::Text(s)) => Value::text(&s.to_ascii_uppercase()),
-        (Func::Lower, Value::Text(s)) => Value::text(&s.to_ascii_lowercase()),
-        (Func::Substr, v) => {
-            let start = eval(&args[1], fr)?;
-            let len = eval(&args[2], fr)?;
-            let (Value::Text(s), Value::Int(start), Value::Int(len)) = (v, start, len) else {
-                return Ok(Value::Null);
-            };
-            let from = (start.max(1) - 1).min(s.len() as i64) as usize;
-            let to = from + len.clamp(0, (s.len() - from) as i64) as usize;
-            Value::text(s.get(from..to).unwrap_or(""))
-        }
-        _ => Value::Null,
-    })
-}
-
-pub fn eval(e: &E, fr: &Frame) -> Res<Value> {
-    Ok(match e {
-        E::Const(v) => v.clone(),
-        E::Col { up, src, col } => {
-            let mut f = fr;
-            for _ in 0..*up {
-                f = f.parent.expect("enclosing frame");
-            }
-            f.rows[*src][*col].clone()
-        }
-        E::Agg(i) => fr.aggs[*i].clone(),
-        E::Window(i) => fr.windows[*i].clone(),
-        E::Neg(a) => match eval(a, fr)? {
-            Value::Int(i) => Value::Int(i.wrapping_neg()),
-            _ => Value::Null,
-        },
-        E::Not(a) => logic(eval(a, fr)?.truth().map(|b| !b)),
-        E::Bin(BinOp::And, a, b) => {
-            let l = eval(a, fr)?.truth();
-            if l == Some(false) {
-                return Ok(Value::Int(0));
-            }
-            logic(and(l, eval(b, fr)?.truth()))
-        }
-        E::Bin(BinOp::Or, a, b) => {
-            let l = eval(a, fr)?.truth();
-            if l == Some(true) {
-                return Ok(Value::Int(1));
-            }
-            let r = eval(b, fr)?.truth();
-            logic(and(l.map(|x| !x), r.map(|x| !x)).map(|x| !x))
-        }
-        E::Bin(op, a, b) => {
-            let l = eval(a, fr)?;
-            let r = eval(b, fr)?;
-            match op {
-                BinOp::Concat => {
-                    if l.is_null() || r.is_null() {
-                        return Ok(Value::Null);
-                    }
-                    let mut s = String::new();
-                    l.push_to(&mut s);
-                    r.push_to(&mut s);
-                    Value::Text(Rc::from(s))
-                }
-                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
-                    arith(*op, &l, &r)
-                }
-                _ => logic(compare(*op, &l, &r)),
-            }
-        }
-        E::IsNull(a, not) => Value::bool(eval(a, fr)?.is_null() != *not),
-        E::InList(x, list, not) => {
-            let x = eval(x, fr)?;
-            let mut res = Some(false);
-            for m in list {
-                match compare(BinOp::Eq, &x, &eval(m, fr)?) {
-                    Some(true) => {
-                        res = Some(true);
-                        break;
-                    }
-                    None => res = None,
-                    Some(false) => {}
-                }
-            }
-            logic(res.map(|b| b != *not))
-        }
-        E::InQuery(x, q, not) => {
-            let x = eval(x, fr)?;
-            let res = if q.correlated {
-                InSet::new(&run_query(q, Some(fr))?).contains(&x)
-            } else {
-                if q.in_cache.get().is_none() {
-                    let set = InSet::new(&run_query(q, Some(fr))?);
-                    let _ = q.in_cache.set(set);
-                }
-                q.in_cache.get().and_then(|s| s.contains(&x))
-            };
-            logic(res.map(|b| b != *not))
-        }
-        E::Between(x, lo, hi, not) => {
-            let x = eval(x, fr)?;
-            let lo = eval(lo, fr)?;
-            let hi = eval(hi, fr)?;
-            let res = and(compare(BinOp::Ge, &x, &lo), compare(BinOp::Le, &x, &hi));
-            logic(res.map(|b| b != *not))
-        }
-        E::Like(a, b, not) => match (eval(a, fr)?, eval(b, fr)?) {
-            (Value::Text(t), Value::Text(p)) => {
-                Value::bool(like(t.as_bytes(), p.as_bytes()) != *not)
-            }
-            _ => Value::Null,
-        },
-        E::Case(subject, whens, other) => {
-            let subject = subject.as_ref().map(|x| eval(x, fr)).transpose()?;
-            for (c, r) in whens {
-                let c = eval(c, fr)?;
-                let hit = match &subject {
-                    Some(x) => compare(BinOp::Eq, x, &c),
-                    None => c.truth(),
-                };
-                if hit == Some(true) {
-                    return eval(r, fr);
-                }
-            }
-            match other {
-                Some(r) => eval(r, fr)?,
-                None => Value::Null,
-            }
-        }
-        E::Scalar(q) => {
-            let rows = run_query(q, Some(fr))?;
-            match &rows[..] {
-                [] => Value::Null,
-                [r] => r[0].clone(),
-                _ => return Err(Error::Cardinality),
-            }
-        }
-        E::Exists(q) => Value::bool(exists(q, fr)?),
-        E::Func(f, args) => call(*f, args, fr)?,
-    })
-}
-
-pub fn passes(conds: &[E], fr: &Frame) -> Res<bool> {
-    for c in conds {
-        if eval(c, fr)?.truth() != Some(true) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-fn exists(q: &Query, fr: &Frame) -> Res<bool> {
-    if q.correlated && q.rest.is_empty() && !q.first.grouped && q.limit.is_none() {
-        // One row is enough, whatever its values.
-        return scan(&q.first, Some(fr), &mut |_| Ok(true));
-    }
-    Ok(!run_query(q, Some(fr))?.is_empty())
-}
-
-/// Compares by columns, each with whether it is descending.
-fn compare_by(order: &[(usize, bool)], a: &[Value], b: &[Value]) -> Ordering {
-    for (i, desc) in order {
-        let o = a[*i].cmp(&b[*i]);
-        if o != Ordering::Equal {
-            return if *desc { o.reverse() } else { o };
-        }
-    }
-    Ordering::Equal
-}
-
-pub fn run_query(q: &Query, parent: Option<&Frame>) -> Res<Rc<Vec<Row>>> {
-    if let Some(rows) = q.cache.get() {
-        return Ok(rows.clone());
-    }
-    let first = run_select(&q.first, parent)?;
-    let (mut rows, rest) = match (&q.new_rows, &q.rest[..]) {
-        (Some(new_rows), [(op, step)]) => {
-            (run_recursive(first, *op, step, new_rows, parent)?, &[][..])
-        }
-        (_, rest) => (first, rest),
-    };
-    for (op, s) in rest {
-        let right = run_select(s, parent)?;
-        match op {
-            SetOp::UnionAll => rows.extend(right),
-            SetOp::Union => {
-                rows.extend(right);
-                dedup(&mut rows);
-            }
-            SetOp::Except | SetOp::Intersect => {
-                let right: Set<Row> = right.into_iter().collect();
-                rows.retain(|r| right.contains(r) == (*op == SetOp::Intersect));
-                dedup(&mut rows);
-            }
-        }
-    }
-    if !q.order.is_empty() {
-        rows.sort_by(|a, b| compare_by(&q.order, a, b));
-    }
-    if q.offset > 0 {
-        rows.drain(..q.offset.min(rows.len()));
-    }
-    if let Some(n) = q.limit {
-        rows.truncate(n);
-    }
-    let width = q.names.len();
-    if q.first.items.len() > width {
-        for r in &mut rows {
-            Rc::make_mut(r).truncate(width);
-        }
-    }
-    let rows = Rc::new(rows);
-    if !q.correlated {
-        let _ = q.cache.set(rows.clone());
+    rows.truncate(wanted.unwrap_or(usize::MAX));
+    let width = query.names.len();
+    if query.first.output.len() > width {
+        rows.iter_mut().for_each(|r| *r = Rc::from(&r[..width]));
     }
     Ok(rows)
 }
 
-/// The result of a recursive query, from the rows of its first SELECT.
-fn run_recursive(
-    mut new: Vec<Row>,
-    op: SetOp,
-    step: &Select,
-    new_rows: &NewRows,
-    parent: Option<&Frame>,
-) -> Res<Vec<Row>> {
-    let mut all = Vec::new();
-    let mut seen: Set<Row> = Set::default();
-    loop {
-        if op == SetOp::Union {
-            new.retain(|r| seen.insert(r.clone()));
+pub fn directed(order: Ordering, desc: bool) -> Ordering {
+    if desc { order.reverse() } else { order }
+}
+
+fn combine(op: SetOp, mut left: Vec<Row>, right: Vec<Row>) -> Vec<Row> {
+    if op == SetOp::UnionAll {
+        left.extend(right);
+        return left;
+    }
+    let width = left.first().or(right.first()).map_or(0, |r| r.len());
+    let mut seen = KeyTable::new(width);
+    if op == SetOp::Union {
+        left.extend(right);
+        left.retain(|r| seen.insert(r).1);
+        return left;
+    }
+    let mut other = KeyTable::new(width);
+    right.iter().for_each(|r| {
+        other.insert(r);
+    });
+    left.retain(|r| (other.find(r).is_some() == (op == SetOp::Intersect)) && seen.insert(r).1);
+    left
+}
+
+/// Runs a SELECT; gives its rows with the hidden columns.
+fn run_select(
+    select: &Select,
+    outer: Option<&Env>,
+    catalog: &Catalog,
+    cap: Option<usize>,
+) -> Result<Vec<Row>, Error> {
+    let mut out = Vec::new();
+    let mut seen = select.distinct.then(|| KeyTable::new(select.output.len()));
+    let mut project = |rows: &[Row]| {
+        if cap.is_some_and(|n| out.len() >= n) {
+            return Ok(false);
         }
-        if new.is_empty() {
-            return Ok(all);
+        let env = Env { rows, outer, catalog };
+        let row: Row = eval_all(&select.output, &env)?.into();
+        if seen.as_mut().is_none_or(|s| s.insert(&row).1) {
+            out.push(row);
         }
-        all.extend(new.iter().cloned());
-        new_rows.replace(Rc::new(new));
-        new = run_select(step, parent)?;
+        Ok(cap.is_none_or(|n| out.len() < n))
+    };
+    if select.windows.is_empty() {
+        match &select.grouping {
+            None => join(select, outer, catalog, &mut project)?,
+            Some(grouping) => {
+                for row in groups(select, grouping, outer, catalog)? {
+                    if !project(&[row])? {
+                        break;
+                    }
+                }
+            }
+        }
+        return Ok(out);
+    }
+    let mut rows: Vec<Vec<Row>> = Vec::new();
+    match &select.grouping {
+        None => join(select, outer, catalog, &mut |r| {
+            rows.push(r.to_vec());
+            Ok(true)
+        })?,
+        Some(grouping) => {
+            rows = groups(select, grouping, outer, catalog)?.into_iter().map(|r| vec![r]).collect();
+        }
+    }
+    window::add_windows(&select.windows, &mut rows, outer, catalog)?;
+    for row in &rows {
+        if !project(row)? {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+// Sources
+
+/// The rows of a source other than a table.
+fn source_rows(source: &Source, outer: Option<&Env>, catalog: &Catalog) -> Result<Rows, Error> {
+    match &source.kind {
+        SourceKind::Table(name) => {
+            Ok(Rc::new(catalog.table(name)?.rows().map(|(_, r)| r.clone()).collect()))
+        }
+        SourceKind::Working(rows) => Ok(rows.borrow().clone()),
+        SourceKind::Common(common) => common_rows(common, catalog),
+        SourceKind::Query { query, correlated, cache } => {
+            if let Some(rows) = &*cache.borrow() {
+                return Ok(rows.clone());
+            }
+            let rows = Rc::new(run_query(query, outer, catalog, None)?);
+            if !correlated {
+                *cache.borrow_mut() = Some(rows.clone());
+            }
+            Ok(rows)
+        }
     }
 }
 
-fn dedup(rows: &mut Vec<Row>) {
-    let mut seen: Set<Row> = Set::default();
-    rows.retain(|r| seen.insert(r.clone()));
+/// Whether the rows of a source stay the same during a statement.
+fn is_stable(source: &Source) -> bool {
+    !matches!(source.kind, SourceKind::Working(_) | SourceKind::Query { correlated: true, .. })
 }
 
-fn output(s: &Select, fr: &Frame) -> Res<Row> {
-    s.items.iter().map(|e| eval(e, fr)).collect::<Res<Vec<_>>>().map(Rc::new)
-}
-
-fn run_select(s: &Select, parent: Option<&Frame>) -> Res<Vec<Row>> {
-    let mut out = Vec::new();
-    // With window functions, all rows are collected before any is put out.
-    let mut frames = Vec::new();
-    if s.grouped {
-        let mut groups: Map<Vec<Value>, usize> = Map::default();
-        let mut states: Vec<(Vec<Row>, Vec<AggState>)> = Vec::new();
-        let fresh = || s.aggs.iter().map(|_| AggState::default()).collect::<Vec<_>>();
-        if s.group.is_empty() {
-            states.push((Vec::new(), fresh()));
-        }
-        scan(s, parent, &mut |fr| {
-            let g = if s.group.is_empty() {
-                0
-            } else {
-                let key = s.group.iter().map(|e| eval(e, fr)).collect::<Res<Vec<_>>>()?;
-                match groups.entry(key) {
-                    Entry::Occupied(e) => *e.get(),
-                    Entry::Vacant(e) => {
-                        states.push((fr.rows.clone(), fresh()));
-                        *e.insert(states.len() - 1)
-                    }
+fn common_rows(common: &Common, catalog: &Catalog) -> Result<Rows, Error> {
+    if let Some(rows) = &*common.cache.borrow() {
+        return Ok(rows.clone());
+    }
+    let rows = Rc::new(match &common.body {
+        CommonBody::Plain(query) => run_query(query, None, catalog, None)?,
+        CommonBody::Recursive { first, step, all, working } => {
+            let mut seen = (!all).then(|| KeyTable::new(common.types.len()));
+            let mut keep_new = |rows: &mut Vec<Row>| {
+                if let Some(seen) = &mut seen {
+                    rows.retain(|r| seen.insert(r).1);
                 }
             };
-            for (agg, st) in s.aggs.iter().zip(&mut states[g].1) {
-                st.add(agg, fr)?;
+            let mut new = run_select(first, None, catalog, None)?;
+            keep_new(&mut new);
+            let mut result = new.clone();
+            while !new.is_empty() {
+                *working.borrow_mut() = Rc::new(new);
+                new = run_select(step, None, catalog, None)?;
+                keep_new(&mut new);
+                result.extend_from_slice(&new);
             }
-            Ok(false)
-        })?;
-        for (rows, sts) in states {
-            let aggs = s.aggs.iter().zip(sts).map(|(a, st)| st.finish(a.f)).collect();
-            let fr = Frame { aggs, ..Frame::new(parent, rows) };
-            if let Some(h) = &s.having {
-                if eval(h, &fr)?.truth() != Some(true) {
-                    continue;
-                }
-            }
-            if s.windows.is_empty() {
-                out.push(output(s, &fr)?);
-            } else {
-                frames.push(fr);
-            }
+            *working.borrow_mut() = Rows::default();
+            result
         }
-    } else {
-        scan(s, parent, &mut |fr| {
-            if s.windows.is_empty() {
-                out.push(output(s, fr)?);
-            } else {
-                frames.push(Frame::new(parent, fr.rows.clone()));
-            }
-            Ok(false)
-        })?;
-    }
-    for w in &s.windows {
-        let values = run_window(w, &frames)?;
-        for (fr, v) in frames.iter_mut().zip(values) {
-            fr.windows.push(v);
-        }
-    }
-    for fr in &frames {
-        out.push(output(s, fr)?);
-    }
-    if s.distinct {
-        dedup(&mut out);
-    }
-    Ok(out)
+    });
+    *common.cache.borrow_mut() = Some(rows.clone());
+    Ok(rows)
 }
 
-/// The value of a window function for each row.
-fn run_window(w: &Window, frames: &[Frame]) -> Res<Vec<Value>> {
-    let eval_all = |fr| w.keys.iter().map(|e| eval(e, fr)).collect::<Res<Vec<_>>>();
-    let keys = frames.iter().map(eval_all).collect::<Res<Vec<_>>>()?;
-    let mut sorted: Vec<usize> = (0..frames.len()).collect();
-    sorted.sort_by(|a, b| compare_by(&w.order, &keys[*a], &keys[*b]));
-    let mut out = vec![Value::Null; frames.len()];
-    for part in sorted.chunk_by(|a, b| keys[*a][..w.partition] == keys[*b][..w.partition]) {
-        let args = match &w.arg {
-            Some(e) => part.iter().map(|r| eval(e, &frames[*r])).collect::<Res<Vec<_>>>()?,
-            None => Vec::new(),
+// Joins
+
+/// How the rows of a step are found.
+#[derive(Clone)]
+enum Access<'a> {
+    /// By a UNIQUE column of the table.
+    Unique(&'a Table),
+    Index(Rc<JoinIndex>),
+    Table(&'a Table),
+    Rows(Rows),
+}
+
+struct Joiner<'a> {
+    select: &'a Select,
+    outer: Option<&'a Env<'a>>,
+    catalog: &'a Catalog,
+    /// Filled when a step is first reached.
+    access: Vec<Option<Access<'a>>>,
+    rows: Vec<Row>,
+}
+
+fn join(
+    select: &Select,
+    outer: Option<&Env>,
+    catalog: &Catalog,
+    sink: &mut Sink,
+) -> Result<(), Error> {
+    let joins = &select.joins;
+    let none: Row = Rc::from([]);
+    let count = select.sources.len();
+    if !all_pass(&joins.before, &Env { rows: &[], outer, catalog })? {
+        return Ok(());
+    }
+    let mut joiner =
+        Joiner { select, outer, catalog, access: vec![None; count], rows: vec![none; count] };
+    joiner.step(0, sink)?;
+    Ok(())
+}
+
+impl<'a> Joiner<'a> {
+    fn env(&self) -> Env<'_> {
+        Env { rows: &self.rows, outer: self.outer, catalog: self.catalog }
+    }
+
+    /// Joins the sources from step `n` on to the rows placed so far.
+    fn step(&mut self, n: usize, sink: &mut Sink) -> Result<bool, Error> {
+        let select = self.select;
+        let Some(step) = select.joins.steps.get(n) else {
+            if !all_pass(&select.joins.last, &self.env())? {
+                return Ok(true);
+            }
+            return sink(&self.rows);
         };
-        let mut aggregate = match w.f {
-            WindowFn::Agg(f) => Some(FrameAgg::new(f, &args)),
+        let mut matched = false;
+        if all_pass(&step.gate, &self.env())? {
+            let access = match &self.access[n] {
+                Some(access) => access.clone(),
+                None => {
+                    let access = self.access(n, step)?;
+                    self.access[n] = Some(access.clone());
+                    access
+                }
+            };
+            let go_on = match access {
+                Access::Unique(table) => match self.find(step, table)? {
+                    Some(row) => self.candidate(n, step, &row, true, &mut matched, sink)?,
+                    None => true,
+                },
+                Access::Index(index) => self.indexed(n, step, &index, &mut matched, sink)?,
+                Access::Table(table) => {
+                    self.scan(n, step, table.rows().map(|(_, r)| r), true, &mut matched, sink)?
+                }
+                Access::Rows(rows) => self.scan(n, step, rows.iter(), false, &mut matched, sink)?,
+            };
+            if !go_on {
+                return Ok(false);
+            }
+        }
+        if step.left && !matched {
+            self.rows[step.source] = vec![Value::Null; select.sources[step.source].width].into();
+            if all_pass(&step.after, &self.env())? {
+                return self.step(n + 1, sink);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Chooses how to find the rows of a step.
+    fn access(&self, n: usize, step: &Step) -> Result<Access<'a>, Error> {
+        let source = &self.select.sources[step.source];
+        let table = match &source.kind {
+            SourceKind::Table(name) => Some(self.catalog.table(name)?),
             _ => None,
         };
-        let mut pos = 0;
-        let peers = part.chunk_by(|a, b| keys[*a][w.partition..] == keys[*b][w.partition..]);
-        for (group, peers) in peers.enumerate() {
-            let (first_peer, end_peer) = (pos, pos + peers.len());
-            for row in peers {
-                let bound = |offset: i64, past: i64| {
-                    let i = (pos as i64).saturating_add(offset).saturating_add(past);
-                    i.clamp(0, part.len() as i64) as usize
-                };
-                let (start, end) = match w.frame {
-                    Some((first, last)) => (bound(first, 0), bound(last, 1)),
-                    None => (0, end_peer),
-                };
-                let in_frame = args.get(start..end).unwrap_or(&[]);
-                out[*row] = match w.f {
-                    WindowFn::RowNumber => Value::Int(pos as i64 + 1),
-                    WindowFn::Rank => Value::Int(first_peer as i64 + 1),
-                    WindowFn::DenseRank => Value::Int(group as i64 + 1),
-                    WindowFn::Ntile(k) => Value::Int(ntile(pos as i64, part.len() as i64, k)),
-                    WindowFn::Shift(n) => {
-                        let other = usize::try_from((pos as i64).saturating_add(n)).ok();
-                        match (other.and_then(|i| args.get(i)), &w.default) {
-                            (Some(v), _) => v.clone(),
-                            (None, Some(d)) => eval(d, &frames[*row])?,
-                            (None, None) => Value::Null,
-                        }
-                    }
-                    WindowFn::FirstValue => in_frame.first().cloned().unwrap_or(Value::Null),
-                    WindowFn::LastValue => in_frame.last().cloned().unwrap_or(Value::Null),
-                    WindowFn::Agg(_) => {
-                        aggregate.as_mut().map_or(Value::Null, |a| a.over(start, end.max(start)))
-                    }
-                };
-                pos += 1;
-            }
+        if let (Some(table), Some(_)) = (table, step.unique) {
+            return Ok(Access::Unique(table));
         }
-    }
-    Ok(out)
-}
-
-/// The group, from 1, of the row at `pos` when `n` rows are cut into `k`.
-fn ntile(pos: i64, n: i64, k: i64) -> i64 {
-    let (size, larger) = (n / k, n % k);
-    let in_larger = larger * (size + 1);
-    1 + if pos < in_larger { pos / (size + 1) } else { larger + (pos - in_larger) / size }
-}
-
-/// An aggregate over frames whose start and end never move back.
-struct FrameAgg<'v> {
-    f: AggFn,
-    values: &'v [Value],
-    /// Count and sum of the values before each position.
-    totals: Vec<(i64, i64)>,
-    /// For MIN and MAX: where the values are that are better than all later ones.
-    best: VecDeque<usize>,
-    /// How many values have gone through `best`.
-    taken: usize,
-}
-
-impl<'v> FrameAgg<'v> {
-    fn new(f: AggFn, values: &'v [Value]) -> Self {
-        let mut totals = vec![(0, 0)];
-        let (mut count, mut sum) = (0, 0i64);
-        for v in values {
-            count += !v.is_null() as i64;
-            if let Value::Int(i) = v {
-                sum = sum.wrapping_add(*i);
-            }
-            totals.push((count, sum));
+        if let Some(index) = &*step.index.borrow() {
+            return Ok(Access::Index(index.clone()));
         }
-        FrameAgg { f, values, totals, best: VecDeque::new(), taken: 0 }
+        let stable = is_stable(source);
+        step.runs.set(step.runs.get() + 1);
+        // The first step looks its keys up once per run, so an index pays only
+        // for a subquery that runs again.
+        let index = !step.keys.is_empty() && (n > 0 || (stable && step.runs.get() > 1));
+        if let (Some(table), false, true) = (table, index, n == 0 || step.filter.is_empty()) {
+            return Ok(Access::Table(table));
+        }
+        let rows = source_rows(source, self.outer, self.catalog)?;
+        if !index {
+            if step.filter.is_empty() {
+                return Ok(Access::Rows(rows));
+            }
+            let mut kept = Vec::new();
+            self.each_filtered(step, &rows, |_, row| {
+                kept.push(row.clone());
+                Ok(())
+            })?;
+            return Ok(Access::Rows(Rc::new(kept)));
+        }
+        let index = Rc::new(self.build_index(step, &rows)?);
+        if stable {
+            *step.index.borrow_mut() = Some(index.clone());
+        }
+        Ok(Access::Index(index))
     }
 
-    fn over(&mut self, start: usize, end: usize) -> Value {
-        if matches!(self.f, AggFn::Min | AggFn::Max) {
-            for i in self.taken..end {
-                let v = &self.values[i];
-                if v.is_null() {
-                    continue;
-                }
-                while self.best.back().is_some_and(|b| !better(self.f, &self.values[*b], v)) {
-                    self.best.pop_back();
-                }
-                self.best.push_back(i);
-            }
-            self.taken = end;
-            while self.best.front().is_some_and(|b| *b < start) {
-                self.best.pop_front();
-            }
-        }
-        let ((c0, s0), (c1, s1)) = (self.totals[start], self.totals[end]);
-        let best = self.best.front().map(|b| self.values[*b].clone());
-        AggState { count: c1 - c0, sum: s1.wrapping_sub(s0), best, ..AggState::default() }
-            .finish(self.f)
-    }
-}
-
-/// Whether MIN or MAX prefers `a` to `b`.
-fn better(f: AggFn, a: &Value, b: &Value) -> bool {
-    if f == AggFn::Min { a < b } else { a > b }
-}
-
-#[derive(Default)]
-struct AggState {
-    count: i64,
-    sum: i64,
-    best: Option<Value>,
-    seen: Set<Value>,
-}
-
-impl AggState {
-    fn add(&mut self, agg: &Agg, fr: &Frame) -> Res<()> {
-        let Some(arg) = &agg.arg else {
-            self.count += 1;
-            return Ok(());
-        };
-        let v = eval(arg, fr)?;
-        if v.is_null() || agg.distinct && !self.seen.insert(v.clone()) {
-            return Ok(());
-        }
-        self.count += 1;
-        match agg.f {
-            AggFn::Count => {}
-            AggFn::Sum | AggFn::Avg => {
-                if let Value::Int(i) = v {
-                    self.sum = self.sum.wrapping_add(i);
-                }
-            }
-            AggFn::Min | AggFn::Max => {
-                if self.best.as_ref().is_none_or(|b| better(agg.f, &v, b)) {
-                    self.best = Some(v);
-                }
+    /// Calls `each` for the rows that pass the filter of the step alone.
+    fn each_filtered(
+        &self,
+        step: &Step,
+        rows: &[Row],
+        mut each: impl FnMut(&Env, &Row) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let mut placed = self.rows.clone();
+        for row in rows {
+            placed[step.source] = row.clone();
+            let env = Env { rows: &placed, outer: self.outer, catalog: self.catalog };
+            if all_pass(&step.filter, &env)? {
+                each(&env, row)?;
             }
         }
         Ok(())
     }
 
-    fn finish(self, f: AggFn) -> Value {
-        match f {
-            AggFn::Count => Value::Int(self.count),
-            AggFn::Min | AggFn::Max => self.best.unwrap_or(Value::Null),
-            _ if self.count == 0 => Value::Null,
-            AggFn::Sum => Value::Int(self.sum),
-            AggFn::Avg => Value::Int(self.sum / self.count),
+    fn build_index(&self, step: &Step, rows: &[Row]) -> Result<JoinIndex, Error> {
+        let mut index = JoinIndex {
+            keys: KeyTable::new(step.keys.len()),
+            heads: Vec::new(),
+            next: Vec::new(),
+            rows: Vec::new(),
+        };
+        let mut key = Vec::new();
+        self.each_filtered(step, rows, |env, row| {
+            key.clear();
+            for (_, own) in &step.keys {
+                key.push(eval(own, env)?);
+            }
+            if key.iter().any(Value::is_null) {
+                return Ok(());
+            }
+            let place = index.rows.len() as u32;
+            index.rows.push(row.clone());
+            let (id, new) = index.keys.insert(&key);
+            if new {
+                index.heads.push(place);
+                index.next.push(u32::MAX);
+            } else {
+                index.next.push(index.heads[id]);
+                index.heads[id] = place;
+            }
+            Ok(())
+        })?;
+        Ok(index)
+    }
+
+    /// The row whose UNIQUE column has the key.
+    fn find(&self, step: &Step, table: &'a Table) -> Result<Option<Row>, Error> {
+        let Some((key, column)) = step.unique else { return Ok(None) };
+        let value = eval(&step.keys[key].0, &self.env())?;
+        Ok(table.lookup(column, &value).map(|(_, r)| r.clone()))
+    }
+
+    fn indexed(
+        &mut self,
+        n: usize,
+        step: &Step,
+        index: &JoinIndex,
+        matched: &mut bool,
+        sink: &mut Sink,
+    ) -> Result<bool, Error> {
+        let mut key = Vec::with_capacity(step.keys.len());
+        for (probe, _) in &step.keys {
+            key.push(eval(probe, &self.env())?);
         }
+        let mut place = index.keys.find(&key).map_or(u32::MAX, |id| index.heads[id]);
+        while place != u32::MAX {
+            if !self.candidate(n, step, &index.rows[place as usize], false, matched, sink)? {
+                return Ok(false);
+            }
+            place = index.next[place as usize];
+        }
+        Ok(true)
+    }
+
+    /// Tries all rows; the keys are compared one by one.
+    fn scan<'r>(
+        &mut self,
+        n: usize,
+        step: &Step,
+        rows: impl Iterator<Item = &'r Row>,
+        unfiltered: bool,
+        matched: &mut bool,
+        sink: &mut Sink,
+    ) -> Result<bool, Error> {
+        let check = unfiltered || !step.keys.is_empty();
+        for row in rows {
+            if !self.candidate(n, step, row, check, matched, sink)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Joins one row if its conditions hold; `check` when its keys and filter
+    /// have not been looked at.
+    fn candidate(
+        &mut self,
+        n: usize,
+        step: &Step,
+        row: &Row,
+        check: bool,
+        matched: &mut bool,
+        sink: &mut Sink,
+    ) -> Result<bool, Error> {
+        self.rows[step.source] = row.clone();
+        let env = self.env();
+        if (check && !own_conditions(step, &env)?) || !all_pass(&step.on, &env)? {
+            return Ok(true);
+        }
+        *matched = true;
+        if !all_pass(&step.after, &env)? {
+            return Ok(true);
+        }
+        self.step(n + 1, sink)
     }
 }
 
-/// Receives each joined row; returns true to stop.
-type Sink<'s> = &'s mut dyn FnMut(&Frame) -> Res<bool>;
-
-fn source_data(s: &Source, parent: Option<&Frame>) -> Res<Rc<SourceData>> {
-    if let Some(d) = s.cache.get() {
-        return Ok(d.clone());
-    }
-    let (rows, keep) = match &s.input {
-        Input::Table(rows) => (rows.clone(), true),
-        Input::Query(q) => (run_query(q, parent)?, !q.correlated),
-        Input::NewRows(rows) => (rows.borrow().clone(), false),
-    };
-    let data = Rc::new(SourceData { rows, probes: Cell::new(0), index: OnceCell::new() });
-    if keep {
-        let _ = s.cache.set(data.clone());
-    }
-    Ok(data)
-}
-
-/// Runs FROM and WHERE. Returns whether the sink stopped it.
-fn scan(s: &Select, parent: Option<&Frame>, sink: Sink) -> Res<bool> {
-    let mut fr = Frame::new(parent, Vec::new());
-    if !passes(&s.pre_filter, &fr)? {
-        return Ok(false);
-    }
-    let data = s.sources.iter().map(|x| source_data(x, parent)).collect::<Res<Vec<_>>>()?;
-    fr.rows = s.sources.iter().map(|x| x.null_row.clone()).collect();
-    join(&s.sources, &data, 0, &mut fr, sink)
-}
-
-fn join(
-    sources: &[Source],
-    data: &[Rc<SourceData>],
-    level: usize,
-    fr: &mut Frame,
-    sink: Sink,
-) -> Res<bool> {
-    let Some(src) = sources.get(level) else { return sink(fr) };
-    let d = &data[level];
-    let mut matched = false;
-    let mut visit = |row: &Row, fr: &mut Frame| -> Res<bool> {
-        fr.rows[level] = row.clone();
-        if !passes(&src.on, fr)? {
+/// The keys and the filter of a step, for a placed row.
+fn own_conditions(step: &Step, env: &Env) -> Result<bool, Error> {
+    for (probe, own) in &step.keys {
+        let own = eval(own, env)?;
+        if own.is_null() || own != eval(probe, env)? {
             return Ok(false);
         }
-        matched = true;
-        Ok(passes(&src.filter, fr)? && join(sources, data, level + 1, fr, sink)?)
-    };
-    let mut full = true;
-    if let Some((col, key)) = &src.probe {
-        let n = d.probes.get();
-        d.probes.set(n.saturating_add(1));
-        // A single lookup is cheaper as a plain scan.
-        if n > 0 {
-            full = false;
-            let index = d.index.get_or_init(|| {
-                let mut index = Index::default();
-                for (i, r) in d.rows.iter().enumerate() {
-                    if !r[*col].is_null() {
-                        index.entry(r[*col].clone()).or_default().push(i as u32);
-                    }
-                }
-                index
-            });
-            for i in index.get(&eval(key, fr)?).into_iter().flatten() {
-                if visit(&d.rows[*i as usize], fr)? {
-                    return Ok(true);
-                }
-            }
-        }
     }
-    if full {
-        for row in d.rows.iter() {
-            if visit(row, fr)? {
-                return Ok(true);
-            }
-        }
-    }
-    if src.left && !matched {
-        fr.rows[level] = src.null_row.clone();
-        return Ok(passes(&src.filter, fr)? && join(sources, data, level + 1, fr, sink)?);
-    }
-    Ok(false)
+    all_pass(&step.filter, env)
 }
+
+/// The rows of a table that an UPDATE or DELETE is about, with their places.
+pub fn matching(name: &str, joins: &Joins, catalog: &Catalog) -> Result<Vec<(u32, Row)>, Error> {
+    let table = catalog.table(name)?;
+    let step = &joins.steps[0];
+    let mut found = Vec::new();
+    let nothing = Env { rows: &[], outer: None, catalog };
+    if !all_pass(&joins.before, &nothing)? {
+        return Ok(found);
+    }
+    let mut check = |place: u32, row: &Row| {
+        let env = Env { rows: std::slice::from_ref(row), outer: None, catalog };
+        if own_conditions(step, &env)?
+            && all_pass(&step.after, &env)?
+            && all_pass(&joins.last, &env)?
+        {
+            found.push((place, row.clone()));
+        }
+        Ok(())
+    };
+    if let Some((key, column)) = step.unique {
+        if let Some((place, row)) = table.lookup(column, &eval(&step.keys[key].0, &nothing)?) {
+            check(place, row)?;
+        }
+    } else {
+        for (place, row) in table.rows() {
+            check(place, row)?;
+        }
+    }
+    Ok(found)
+}
+
+// Groups
+
+#[derive(Clone, Default)]
+struct State {
+    count: i64,
+    sum: i64,
+    best: Option<Value>,
+    distinct: Option<HashSet<Value, FastBuild>>,
+}
+
+impl State {
+    fn add(&mut self, aggregate: &Aggregate, value: Value) {
+        if value.is_null() {
+            return;
+        }
+        if aggregate.distinct {
+            if !self.distinct.get_or_insert_with(HashSet::default).insert(value) {
+                return;
+            }
+            self.count += 1;
+            return;
+        }
+        self.count += 1;
+        match aggregate.func {
+            Agg::Count => {}
+            Agg::Sum | Agg::Avg => {
+                if let Value::Int(i) = value {
+                    self.sum = self.sum.wrapping_add(i);
+                }
+            }
+            Agg::Min | Agg::Max => {
+                let better = if aggregate.func == Agg::Min { Ordering::Less } else { Ordering::Greater };
+                if self.best.as_ref().is_none_or(|b| value.cmp(b) == better) {
+                    self.best = Some(value);
+                }
+            }
+        }
+    }
+
+    fn finish(self, func: Agg) -> Value {
+        match func {
+            Agg::Count => Value::Int(self.count),
+            Agg::Min | Agg::Max => self.best.unwrap_or(Value::Null),
+            _ if self.count == 0 => Value::Null,
+            Agg::Sum => Value::Int(self.sum),
+            Agg::Avg => Value::Int(self.sum / self.count),
+        }
+    }
+}
+
+/// The rows of the groups that pass HAVING: the keys, then the aggregates.
+fn groups(
+    select: &Select,
+    grouping: &Grouping,
+    outer: Option<&Env>,
+    catalog: &Catalog,
+) -> Result<Vec<Row>, Error> {
+    let width = grouping.aggregates.len();
+    let mut keys = KeyTable::new(grouping.keys.len());
+    let mut states: Vec<State> = Vec::new();
+    if grouping.single {
+        keys.insert(&[]);
+        states.resize(width, State::default());
+    }
+    let mut key = Vec::new();
+    join(select, outer, catalog, &mut |rows| {
+        let env = Env { rows, outer, catalog };
+        key.clear();
+        for expr in &grouping.keys {
+            key.push(eval(expr, &env)?);
+        }
+        let (id, new) = keys.insert(&key);
+        if new {
+            states.resize(states.len() + width, State::default());
+        }
+        for (aggregate, state) in grouping.aggregates.iter().zip(&mut states[id * width..]) {
+            match &aggregate.arg {
+                None => state.count += 1,
+                Some(arg) => state.add(aggregate, eval(arg, &env)?),
+            }
+        }
+        Ok(true)
+    })?;
+    let mut out = Vec::with_capacity(keys.len());
+    let mut states = states.into_iter();
+    for id in 0..keys.len() {
+        let mut row = keys.key(id).to_vec();
+        for aggregate in &grouping.aggregates {
+            row.push(states.next().unwrap_or_default().finish(aggregate.func));
+        }
+        let row = [Row::from(row)];
+        let env = Env { rows: &row, outer, catalog };
+        if grouping.having.as_ref().map_or(Ok(true), |h| passes(h, &env))? {
+            out.extend(row);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+#[path = "../tests/exec_test.rs"]
+pub mod tests;

@@ -1,0 +1,691 @@
+/// Statements to plans: finds names and types, checks grouping, and reports every error that
+/// can be known before a statement runs.
+namespace taulu
+
+pub struct ScopeSource { name: str, offset: u64, cols: Vec<ColInfo> }
+
+/// The columns one SELECT sees, and what its expressions may hold at the moment.
+pub struct Scope {
+    sources: Vec<ScopeSource>
+    used: Vec<bool>
+    /// Set while only grouped columns may be used; they are then numbered as in `keys`.
+    grouped: bool
+    aggs_ok: bool
+    wins_ok: bool
+    keys: Vec<u32>
+    aggs: Vec<AggPlan>
+    wins: Vec<WinPlan>
+    win_base: u64
+    /// The sources that the condition being bound reads.
+    mask: u64
+}
+
+/// A name that WITH gives.
+pub struct CteInfo { name: str, kind: SourceKind, cols: Vec<ColInfo> }
+
+pub struct Binder {
+    scopes: Vec<Scope>
+    ctes: Vec<CteInfo>
+    /// Scopes and WITH names below these are out of sight (inside a view or a WITH query).
+    scope_floor: u64
+    cte_floor: u64
+    common: Common
+    /// The outermost scope that a name was found in since this was last set.
+    lowest: u64
+    /// How many names were found in enclosing queries, and how many subqueries used as values.
+    outer_hits: u64
+    scalars: u64
+}
+
+pub struct SelectOut { plan: SelectPlan, cols: Vec<ColInfo>, order: Vec<SortKey> }
+
+priv const NOWHERE: u64 = 1_000_000
+
+priv fn bad(kind: Kind) -> SqlError { SqlError { kind } }
+
+pub fn Scope.new() -> Scope {
+    Scope {
+        sources: [], used: [], grouped: false, aggs_ok: false, wins_ok: false,
+        keys: [], aggs: [], wins: [], win_base: 0, mask: 0,
+    }
+}
+
+pub fn Binder.new() -> Binder {
+    Binder {
+        scopes: [], ctes: [], scope_floor: 0, cte_floor: 0,
+        common: Common { temps: [], subs: 0, scans: 0 }, lowest: NOWHERE, outer_hits: 0, scalars: 0,
+    }
+}
+
+pub fn need_type(got: Ty, want: Ty) fails { SqlError } {
+    if got != want && got != .Untyped { fail bad(.Type) }
+}
+
+/// The type of values that come from both; fails when they differ.
+pub fn unify(a: Ty, b: Ty) -> Ty fails { SqlError } {
+    if a == .Untyped { return b }
+    need_type(b, a)?
+    a
+}
+
+priv fn find_col(cols: Vec<ColInfo>, name: str) -> Option<u64> { cols.find_index { c => c.name == name } }
+
+/// Where `table.name` (or `name`, with no table) is: its source and column in one scope.
+priv fn lookup(s: Scope, table: str, name: str) -> Option<(u64, u64)> fails { SqlError } {
+    let found: Option<(u64, u64)> = .None
+    for i in 0..s.sources.len() {
+        if !table.is_empty() {
+            if s.sources[i].name == table {
+                let .Some(c) = find_col(s.sources[i].cols, name) else { fail bad(.Column) }
+                return .Some((i, c))
+            }
+        } else if find_col(s.sources[i].cols, name) is .Some(c) {
+            if found.is_some() { fail bad(.Column) }
+            found = .Some((i, c))
+        }
+    }
+    found
+}
+
+priv fn resolve(mut b: Binder, table: str, name: str) -> (Expr, Ty) fails { SqlError } {
+    let i = b.scopes.len()
+    while i > b.scope_floor {
+        i -= 1
+        if lookup(b.scopes[i], table, name)? is .Some(at) { return use_column(mut b, i, at.0, at.1)? }
+    }
+    fail bad(if table.is_empty() { .Column } else { .Table })
+}
+
+priv fn use_column(mut b: Binder, scope: u64, source: u64, col: u64) -> (Expr, Ty) fails { SqlError } {
+    let ty = b.scopes[scope].sources[source].cols[col].ty
+    let slot = (b.scopes[scope].sources[source].offset + col).to_u32()
+    b.scopes[scope].used[slot] = true
+    b.scopes[scope].mask |= bit(source)
+    b.lowest = std.num.min(b.lowest, scope)
+    if b.scopes[scope].grouped {
+        let .Some(k) = b.scopes[scope].keys.find_index({ k => k == slot }) else { fail bad(.Aggregate) }
+        slot = k.to_u32()
+    }
+    let depth = b.scopes.len() - 1 - scope
+    if depth == 0 { return (Expr.Col(slot), ty) }
+    b.outer_hits += 1
+    (Expr.Outer { depth: depth.to_u32(), slot }, ty)
+}
+
+priv fn bind_typed(mut b: Binder, db: Catalog, e: Ex, want: Ty) -> Expr fails { SqlError } {
+    let (x, ty) = bind_expr(mut b, db, e)?
+    need_type(ty, want)?
+    x
+}
+
+/// Binds `list`; all of it has one type, which starts as `ty`.
+priv fn bind_alike(mut b: Binder, db: Catalog, list: Vec<Ex>, ty: Ty) -> (Vec<Expr>, Ty) fails { SqlError } {
+    let out: Vec<Expr> = []
+    let all = ty
+    for e in list {
+        let (x, t) = bind_expr(mut b, db, e)?
+        all = unify(all, t)?
+        out.push(x)
+    }
+    (out, all)
+}
+
+pub fn bind_expr(mut b: Binder, db: Catalog, e: Ex) -> (Expr, Ty) fails { SqlError } {
+    match e {
+        .Lit(v) => {
+            let ty: Ty = match v {
+                .Null => .Untyped
+                .Int(_) => .Int
+                .Text(_) => .Text
+            }
+            (Expr.Lit(v.clone()), ty)
+        }
+        .Col { table, name } => resolve(mut b, table, name)?
+        .Neg(a) => (Expr.Neg(bind_typed(mut b, db, a, .Int)?), Ty.Int)
+        .Not(a) => (Expr.Not(bind_typed(mut b, db, a, .Int)?), Ty.Int)
+        .Bin { op, a, b: c } => {
+            let (x, tx) = bind_expr(mut b, db, a)?
+            let (y, ty) = bind_expr(mut b, db, c)?
+            (Expr.Bin { op, a: x, b: y }, binary_type(op, tx, ty)?)
+        }
+        .IsNull(a) => {
+            let (x, _) = bind_expr(mut b, db, a)?
+            (Expr.IsNull(x), Ty.Int)
+        }
+        .InList { e: a, list } => {
+            let (x, ty) = bind_expr(mut b, db, a)?
+            let (xs, _) = bind_alike(mut b, db, list, ty)?
+            (Expr.InList { e: x, list: xs }, Ty.Int)
+        }
+        .InQuery { e: a, q } => {
+            let (x, ty) = bind_expr(mut b, db, a)?
+            let sub = bind_sub(mut b, db, q)?
+            if sub.q.view().cols.len() != 1 { fail bad(.Arity) }
+            let _ = unify(ty, sub.q.view().cols[0].ty)?
+            (Expr.InQuery { e: x, sub }, Ty.Int)
+        }
+        .Between { e: a, lo, hi } => {
+            let (x, ty) = bind_expr(mut b, db, a)?
+            let (l, tl) = bind_expr(mut b, db, lo)?
+            let (h, th) = bind_expr(mut b, db, hi)?
+            let _ = unify(unify(ty, tl)?, th)?
+            (Expr.Between { e: x, lo: l, hi: h }, Ty.Int)
+        }
+        .Case { subject, whens, other } => bind_case(mut b, db, subject, whens, other)?
+        .Scalar(q) => {
+            let sub = bind_sub(mut b, db, q)?
+            b.scalars += 1
+            if sub.q.view().cols.len() != 1 { fail bad(.Arity) }
+            let ty = sub.q.view().cols[0].ty
+            (Expr.Scalar(sub), ty)
+        }
+        .Exists(q) => (Expr.Exists(bind_sub(mut b, db, q)?), Ty.Int)
+        .Call { func, args } => bind_call(mut b, db, func, args)?
+        .Aggregate(call) => bind_aggregate(mut b, db, call)?
+        .Window { call, over } => bind_window(mut b, db, call, over)?
+    }
+}
+
+priv fn binary_type(op: Op, a: Ty, b: Ty) -> Ty fails { SqlError } {
+    match op {
+        .Concat => return .Text
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge => {
+            let _ = unify(a, b)?
+        }
+        .Like => {
+            need_type(a, .Text)?
+            need_type(b, .Text)?
+        }
+        _ => {
+            need_type(a, .Int)?
+            need_type(b, .Int)?
+        }
+    }
+    .Int
+}
+
+priv fn bind_case(mut b: Binder, db: Catalog, subject: Vec<Ex>, whens: Vec<When>, other: Vec<Ex>) -> (Expr, Ty) fails { SqlError } {
+    let (subj, want) = bind_alike(mut b, db, subject, .Untyped)?
+    if subject.is_empty() { want = .Int }
+    let out: Vec<WhenPlan> = []
+    let ty: Ty = .Untyped
+    for w in whens {
+        let (cond, t) = bind_expr(mut b, db, w.cond)?
+        want = unify(want, t)?
+        let (result, r) = bind_expr(mut b, db, w.result)?
+        ty = unify(ty, r)?
+        out.push(WhenPlan { cond, result })
+    }
+    let (rest, all) = bind_alike(mut b, db, other, ty)?
+    (Expr.Case { subject: subj, whens: out, other: rest }, all)
+}
+
+priv fn bind_call(mut b: Binder, db: Catalog, func: Func, args: Vec<Ex>) -> (Expr, Ty) fails { SqlError } {
+    let n = args.len()
+    let arity_ok = match func {
+        .Coalesce => n >= 2
+        .Nullif => n == 2
+        .Substr => n == 3
+        _ => n == 1
+    }
+    if !arity_ok { fail bad(.Arity) }
+    if func == .Nullif {
+        // It gives its first argument or NULL, so the type is that of the first.
+        let (x, ty) = bind_expr(mut b, db, args[0])?
+        let (y, other) = bind_expr(mut b, db, args[1])?
+        let _ = unify(ty, other)?
+        return (Expr.Call { func, args: [x, y] }, ty)
+    }
+    if func == .Coalesce {
+        let (xs, ty) = bind_alike(mut b, db, args, .Untyped)?
+        return (Expr.Call { func, args: xs }, ty)
+    }
+    let xs: Vec<Expr> = []
+    for i in 0..n {
+        let want: Ty = if func == .Abs || i > 0 { .Int } else { .Text }
+        xs.push(bind_typed(mut b, db, args[i], want)?)
+    }
+    let ty: Ty = if func == .Length || func == .Abs { .Int } else { .Text }
+    (Expr.Call { func, args: xs }, ty)
+}
+
+priv fn top(b: Binder) -> u64 { b.scopes.len() - 1 }
+
+/// Binds the arguments of an aggregate or window function and gives the type of its result.
+priv fn bind_args(mut b: Binder, db: Catalog, call: AggCall) -> (Vec<Expr>, Ty) fails { SqlError } {
+    let n = call.args.len()
+    let arity_ok = match call.func {
+        .Count => call.star || n == 1
+        .RowNumber | .Rank | .DenseRank => n == 0
+        .Lag | .Lead => n >= 1 && n <= 3
+        _ => n == 1
+    }
+    if !arity_ok { fail bad(.Arity) }
+    let (xs, ty) = if n == 3 {
+        let (x, t) = bind_expr(mut b, db, call.args[0])?
+        let (d, all) = bind_alike(mut b, db, [call.args[2].clone()], t)?
+        let both: Vec<Expr> = [x]
+        both.append_move(move d)
+        (both, all)
+    } else if n == 0 {
+        let none: Vec<Expr> = []
+        (none, Ty.Int)
+    } else {
+        let (x, t) = bind_expr(mut b, db, call.args[0])?
+        let one: Vec<Expr> = [x]
+        (one, t)
+    }
+    match call.func {
+        .Min | .Max | .Lag | .Lead | .FirstValue | .LastValue => (xs, ty)
+        .Sum | .Avg => {
+            need_type(ty, .Int)?
+            (xs, Ty.Int)
+        }
+        _ => (xs, Ty.Int)
+    }
+}
+
+priv fn bind_aggregate(mut b: Binder, db: Catalog, call: AggCall) -> (Expr, Ty) fails { SqlError } {
+    let s = top(b)
+    if !b.scopes[s].aggs_ok { fail bad(.Aggregate) }
+    // Inside, every column may be used, and no other aggregate.
+    let wins = b.scopes[s].wins_ok
+    b.scopes[s].aggs_ok = false
+    b.scopes[s].wins_ok = false
+    b.scopes[s].grouped = false
+    let (arg, ty) = bind_args(mut b, db, call)?
+    b.scopes[s].aggs_ok = true
+    b.scopes[s].wins_ok = wins
+    b.scopes[s].grouped = true
+    let slot = b.scopes[s].keys.len() + b.scopes[s].aggs.len()
+    b.scopes[s].aggs.push(AggPlan { func: call.func, distinct: call.distinct, arg })
+    (Expr.Col(slot.to_u32()), ty)
+}
+
+priv fn bind_window(mut b: Binder, db: Catalog, call: AggCall, over: Over) -> (Expr, Ty) fails { SqlError } {
+    let s = top(b)
+    if !b.scopes[s].wins_ok { fail bad(.Aggregate) }
+    b.scopes[s].wins_ok = false
+    let (arg, ty) = bind_args(mut b, db, call)?
+    let default: Vec<Expr> = []
+    if arg.len() == 2 { default.push(arg.pop() catch { NotFound {} => fail bad(.Arity) }) }
+    let n: i64 = 1
+    let at: u64 = if call.func == .Ntile { 0 } else { 1 }
+    if at < call.args.len() && call.args[at] is .Lit(v) && v is .Int(k) { n = k }
+    let partition: Vec<Expr> = []
+    for e in over.partition {
+        let (x, _) = bind_expr(mut b, db, e)?
+        partition.push(x)
+    }
+    let order: Vec<Expr> = []
+    let desc: Vec<bool> = []
+    for k in over.order {
+        let (x, _) = bind_expr(mut b, db, k.e)?
+        order.push(x)
+        desc.push(k.desc)
+    }
+    b.scopes[s].wins_ok = true
+    let slot = b.scopes[s].win_base + b.scopes[s].wins.len()
+    b.scopes[s].wins.push(WinPlan { func: call.func, arg, n, default, partition, order, desc, frame: over.frame })
+    (Expr.Col(slot.to_u32()), ty)
+}
+
+priv fn bind_sub(mut b: Binder, db: Catalog, q: Query) -> Sub fails { SqlError } {
+    let (plan, correlated) = bind_nested(mut b, db, q)?
+    b.common.subs += 1
+    Sub { id: b.common.subs - 1, correlated, q: Box.new(plan) }
+}
+
+/// Binds a query inside another one, and tells whether it reads columns of enclosing queries.
+priv fn bind_nested(mut b: Binder, db: Catalog, q: Query) -> (QueryPlan, bool) fails { SqlError } {
+    let before = b.lowest
+    b.lowest = NOWHERE
+    let plan = bind_query(mut b, db, q)?
+    let correlated = b.lowest < b.scopes.len()
+    b.lowest = std.num.min(before, b.lowest)
+    (plan, correlated)
+}
+
+priv fn bind_side(mut b: Binder, db: Catalog, e: Ex) -> (Side, Ty) fails { SqlError } {
+    let s = top(b)
+    let outer = b.outer_hits
+    let subs = b.common.subs
+    b.scopes[s].mask = 0
+    let (x, ty) = bind_expr(mut b, db, e)?
+    (Side { e: x, mask: b.scopes[s].mask, subs: b.common.subs > subs, outer: b.outer_hits > outer }, ty)
+}
+
+/// Splits a condition at its ANDs.
+priv fn bind_conjuncts(mut b: Binder, db: Catalog, e: Ex, mut out: Vec<Conjunct>) fails { SqlError } {
+    let scalars = b.scalars
+    if e is .Bin { op, a: l, b: r } {
+        if op == .And {
+            bind_conjuncts(mut b, db, l, mut out)?
+            bind_conjuncts(mut b, db, r, mut out)?
+            return
+        }
+        if op == .Eq {
+            let (x, tx) = bind_side(mut b, db, l)?
+            let (y, ty) = bind_side(mut b, db, r)?
+            let _ = unify(tx, ty)?
+            out.push(Conjunct { a: x, b: .Some(y), fails: b.scalars > scalars })
+            return
+        }
+    }
+    let (x, ty) = bind_side(mut b, db, e)?
+    need_type(ty, .Int)?
+    out.push(Conjunct { a: x, b: .None, fails: b.scalars > scalars })
+}
+
+pub fn bind_query(mut b: Binder, db: Catalog, q: Query) -> QueryPlan fails { SqlError } {
+    let ctes = b.ctes.len()
+    bind_with(mut b, db, q)?
+    let none: Vec<OrderKey> = []
+    let out = bind_select(mut b, db, q.first, if q.rest.is_empty() { q.order.clone() } else { move none })?
+    let order = out.order.clone()
+    let cols = out.cols.clone()
+    let rest: Vec<SetPlan> = []
+    for part in q.rest {
+        let next = bind_select(mut b, db, part.select, [])?
+        unify_cols(mut cols, next.cols)?
+        rest.push(SetPlan { op: part.op, select: next.plan })
+    }
+    if !q.rest.is_empty() {
+        for k in q.order {
+            let .Some(col) = output_col(cols, k.e)? else { fail bad(.Column) }
+            order.push(SortKey { col, desc: k.desc })
+        }
+    }
+    b.ctes.truncate(ctes)
+    QueryPlan { first: out.plan, rest, order, limit: q.limit, offset: q.offset, cols }
+}
+
+priv fn unify_cols(mut cols: Vec<ColInfo>, more: Vec<ColInfo>) fails { SqlError } {
+    if cols.len() != more.len() { fail bad(.Arity) }
+    for i in 0..cols.len() { cols[i].ty = unify(cols[i].ty, more[i].ty)? }
+}
+
+/// The output column that an ORDER BY key names by its place or its name.
+priv fn output_col(cols: Vec<ColInfo>, e: Ex) -> Option<u32> fails { SqlError } {
+    if e is .Lit(v) && v is .Int(n) {
+        if n < 1 || n > cols.len().to_i64() { fail bad(.Arity) }
+        return .Some((n - 1).to_u32())
+    }
+    if e is .Col { table, name } && table.is_empty() {
+        if find_col(cols, name) is .Some(i) { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+priv fn bind_with(mut b: Binder, db: Catalog, q: Query) fails { SqlError } {
+    for i in 0..q.with.len() {
+        for j in 0..i {
+            if q.with[j].name == q.with[i].name { fail bad(.Table) }
+        }
+        bind_cte(mut b, db, q.with[i], q.recursive)?
+    }
+}
+
+priv fn rename_cols(mut cols: Vec<ColInfo>, names: Vec<str>) fails { SqlError } {
+    if names.is_empty() { return }
+    if names.len() != cols.len() { fail bad(.Arity) }
+    for i in 0..names.len() { cols[i].name = names[i].clone() }
+}
+
+priv fn reads_name(s: Select, name: str) -> bool {
+    s.from.any { f => f.source is .Table(t) && t == name }
+}
+
+priv fn bind_cte(mut b: Binder, db: Catalog, c: Cte, recursive: bool) fails { SqlError } {
+    let floor = b.scope_floor
+    b.scope_floor = b.scopes.len()
+    let visible = b.ctes.len()
+    let cols: Vec<ColInfo> = []
+    if recursive && c.q.rest.len() == 1 && reads_name(c.q.rest[0].select, c.name) {
+        bind_with(mut b, db, c.q)?
+        let first = bind_select(mut b, db, c.q.first, [])?
+        cols = first.cols.clone()
+        rename_cols(mut cols, c.cols)?
+        b.ctes.push(CteInfo { name: c.name.clone(), kind: .Delta, cols: cols.clone() })
+        let step = bind_select(mut b, db, c.q.rest[0].select, [])?
+        unify_cols(mut cols, step.cols)?
+        let q = QueryPlan { first: first.plan, rest: [], order: [], limit: .None, offset: 0, cols: cols.clone() }
+        b.common.temps.push(TempPlan { q, step: [step.plan], all: c.q.rest[0].op == .UnionAll })
+    } else {
+        let q = bind_query(mut b, db, c.q)?
+        cols = q.cols.clone()
+        rename_cols(mut cols, c.cols)?
+        b.common.temps.push(TempPlan { q, step: [], all: true })
+    }
+    b.ctes.truncate(visible)
+    b.scope_floor = floor
+    let id = (b.common.temps.len() - 1).to_u32()
+    b.ctes.push(CteInfo { name: c.name.clone(), kind: .Temp(id), cols })
+}
+
+pub struct BoundSource { kind: SourceKind, cols: Vec<ColInfo>, derived: Vec<QueryPlan> }
+
+priv fn add_temp(mut b: Binder, move q: QueryPlan, move cols: Vec<ColInfo>) -> BoundSource {
+    b.common.temps.push(TempPlan { q, step: [], all: true })
+    BoundSource { kind: .Temp((b.common.temps.len() - 1).to_u32()), cols, derived: [] }
+}
+
+priv fn bind_source(mut b: Binder, db: Catalog, s: Source) -> BoundSource fails { SqlError } {
+    match s {
+        .Derived(q) => {
+            let (plan, correlated) = bind_nested(mut b, db, q)?
+            let cols = plan.cols.clone()
+            if correlated { return BoundSource { kind: .Derived, cols, derived: [plan] } }
+            add_temp(mut b, move plan, move cols)
+        }
+        .Table(name) => {
+            let i = b.ctes.len()
+            while i > b.cte_floor {
+                i -= 1
+                if b.ctes[i].name == name { return BoundSource { kind: b.ctes[i].kind, cols: b.ctes[i].cols.clone(), derived: [] } }
+            }
+            let .Some(entry) = db.entry(name) else { fail bad(.Table) }
+            match entry {
+                .Table(id) => BoundSource { kind: .Table(id), cols: db.tables[id].cols.map { c => ColInfo { name: c.name.clone(), ty: c.ty } }, derived: [] }
+                .View(id) => {
+                    let (plan, cols) = bind_view(mut b, db, db.views[id].q, db.views[id].cols)?
+                    add_temp(mut b, move plan, move cols)
+                }
+            }
+        }
+    }
+}
+
+/// Binds the query of a view, which sees nothing of the query around it.
+pub fn bind_view(mut b: Binder, db: Catalog, q: Query, names: Vec<str>) -> (QueryPlan, Vec<ColInfo>) fails { SqlError } {
+    let scope_floor = b.scope_floor
+    let cte_floor = b.cte_floor
+    b.scope_floor = b.scopes.len()
+    b.cte_floor = b.ctes.len()
+    let plan = bind_query(mut b, db, q)?
+    b.scope_floor = scope_floor
+    b.cte_floor = cte_floor
+    let cols = plan.cols.clone()
+    rename_cols(mut cols, names)?
+    (plan, cols)
+}
+
+priv fn add_source(mut b: Binder, mut scope: Scope, mut steps: Vec<Step>, name: str, move s: BoundSource, left: bool) {
+    let offset = scope.used.len()
+    let width = s.cols.len()
+    for _ in 0..width { scope.used.push(false) }
+    b.common.scans += 1
+    steps.push(Step {
+        kind: s.kind, derived: s.derived, offset, width, used: [], left, scan: b.common.scans - 1,
+        keys: [], unique: .None, on: [], filter: [],
+    })
+    scope.sources.push(ScopeSource { name: name.clone(), offset, cols: s.cols })
+}
+
+priv fn bind_select(mut b: Binder, db: Catalog, sel: Select, order: Vec<OrderKey>) -> SelectOut fails { SqlError } {
+    let scope = Scope.new()
+    let steps: Vec<Step> = []
+    let pool: Vec<Conjunct> = []
+    let ons: Vec<Vec<Conjunct>> = []
+    for f in sel.from {
+        let source = bind_source(mut b, db, f.source)?
+        add_source(mut b, mut scope, mut steps, f.alias, move source, f.join == .Left)
+        let on: Vec<Conjunct> = []
+        if !f.on.is_empty() {
+            b.scopes.push(move scope)
+            if f.join == .Left { bind_conjuncts(mut b, db, f.on[0], mut on)? } else { bind_conjuncts(mut b, db, f.on[0], mut pool)? }
+            scope = pop_scope(mut b)
+        }
+        ons.push(on)
+    }
+    if sel.from.is_empty() {
+        add_source(mut b, mut scope, mut steps, "", BoundSource { kind: .Unit, cols: [], derived: [] }, false)
+        ons.push([])
+    }
+    b.scopes.push(move scope)
+    for e in sel.filter { bind_conjuncts(mut b, db, e, mut pool)? }
+    let s = top(b)
+    let keys: Vec<u32> = []
+    for e in sel.group {
+        // A column of an enclosing query is the same for every row, so it groups nothing.
+        let (x, _) = bind_expr(mut b, db, e)?
+        if x is .Col(slot) { keys.push(slot) }
+    }
+    let agg_slots: u64 = 0
+    for it in sel.items { if it is .Expr { e, .. } { agg_slots += count_aggregates(e, false) } }
+    for e in sel.having { agg_slots += count_aggregates(e, false) }
+    for k in order { agg_slots += count_aggregates(k.e, false) }
+    let grouped = !sel.group.is_empty() || !sel.having.is_empty() || agg_slots > 0
+    b.scopes[s].keys = keys.clone()
+    b.scopes[s].grouped = grouped
+    b.scopes[s].aggs_ok = grouped
+    b.scopes[s].win_base = if grouped { keys.len() + agg_slots } else { b.scopes[s].used.len() }
+    let having: Vec<Expr> = []
+    for e in sel.having { having.push(bind_typed(mut b, db, e, .Int)?) }
+    b.scopes[s].wins_ok = true
+    let items: Vec<Expr> = []
+    let cols: Vec<ColInfo> = []
+    for it in sel.items { bind_item(mut b, db, it, mut items, mut cols)? }
+    let visible = items.len()
+    let sort: Vec<SortKey> = []
+    for k in order {
+        let col = output_col(cols, k.e)?
+        if col is .None {
+            let (x, _) = bind_expr(mut b, db, k.e)?
+            items.push(x)
+            col = .Some((items.len() - 1).to_u32())
+        }
+        sort.push(SortKey { col: col ?? 0, desc: k.desc })
+    }
+    let done = pop_scope(mut b)
+    for i in 0..steps.len() {
+        for c in 0..steps[i].width {
+            if done.used[steps[i].offset + c] { steps[i].used.push(c.to_u32()) }
+        }
+    }
+    let plan = SelectPlan {
+        width: done.used.len(), steps: plan_joins(db, move steps, move pool, move ons), grouped, keys, aggs: done.aggs,
+        agg_slots, having, wins: done.wins, items, visible, distinct: sel.distinct,
+    }
+    SelectOut { plan, cols, order: sort }
+}
+
+priv fn pop_scope(mut b: Binder) -> Scope { b.scopes.pop() ?? Scope.new() }
+
+priv fn bind_item(mut b: Binder, db: Catalog, it: Item, mut items: Vec<Expr>, mut cols: Vec<ColInfo>) fails { SqlError } {
+    let s = top(b)
+    match it {
+        .Star => for i in 0..b.scopes[s].sources.len() { expand(mut b, i, mut items, mut cols)? }
+        .TableStar(name) => {
+            let .Some(i) = b.scopes[s].sources.find_index({ x => x.name == name }) else { fail bad(.Table) }
+            expand(mut b, i, mut items, mut cols)?
+        }
+        .Expr { e, alias } => {
+            let (x, ty) = bind_expr(mut b, db, e)?
+            let name = if !alias.is_empty() { alias.clone() } else if e is .Col { name: n, .. } { n.clone() } else { "?" }
+            items.push(x)
+            cols.push(ColInfo { name, ty })
+        }
+    }
+}
+
+priv fn expand(mut b: Binder, source: u64, mut items: Vec<Expr>, mut cols: Vec<ColInfo>) fails { SqlError } {
+    let s = top(b)
+    for c in 0..b.scopes[s].sources[source].cols.len() {
+        let (x, _) = use_column(mut b, s, source, c)?
+        items.push(x)
+        cols.push(b.scopes[s].sources[source].cols[c].clone())
+    }
+}
+
+pub fn bind_insert(mut b: Binder, db: Catalog, table: str, names: Vec<str>, rows: Vec<Vec<Ex>>, q: Vec<Query>) -> InsertPlan fails { SqlError } {
+    let id = db.table_id(table)?
+    let cols = db.tables[id].cols.map { c => ColInfo { name: c.name.clone(), ty: c.ty } }
+    let places: Vec<Option<u32>> = []
+    let targets: Vec<Ty> = []
+    if names.is_empty() {
+        for i in 0..cols.len() {
+            places.push(.Some(i.to_u32()))
+            targets.push(cols[i].ty)
+        }
+    } else {
+        places = Vec.filled(cols.len(), .None)
+        for i in 0..names.len() {
+            let .Some(c) = find_col(cols, names[i]) else { fail bad(.Column) }
+            if places[c].is_some() { fail bad(.Column) }
+            places[c] = .Some(i.to_u32())
+            targets.push(cols[c].ty)
+        }
+    }
+    let out: Vec<Vec<Expr>> = []
+    b.scopes.push(Scope.new())
+    for row in rows {
+        if row.len() != targets.len() { fail bad(.Arity) }
+        let values: Vec<Expr> = []
+        for i in 0..row.len() { values.push(bind_typed(mut b, db, row[i], targets[i])?) }
+        out.push(values)
+    }
+    let _ = pop_scope(mut b)
+    let plans: Vec<QueryPlan> = []
+    for x in q {
+        let plan = bind_query(mut b, db, x)?
+        if plan.cols.len() != targets.len() { fail bad(.Arity) }
+        for i in 0..targets.len() { need_type(plan.cols[i].ty, targets[i])? }
+        plans.push(plan)
+    }
+    InsertPlan { table: id, places, rows: out, q: plans }
+}
+
+/// Binds UPDATE, or DELETE when `sets` is empty.
+pub fn bind_change(mut b: Binder, db: Catalog, table: str, sets: Vec<SetClause>, filter: Vec<Ex>) -> ChangePlan fails { SqlError } {
+    let id = db.table_id(table)?
+    let scope = Scope.new()
+    let steps: Vec<Step> = []
+    let source = BoundSource { kind: .Table(id), cols: db.tables[id].cols.map { c => ColInfo { name: c.name.clone(), ty: c.ty } }, derived: [] }
+    add_source(mut b, mut scope, mut steps, table, move source, false)
+    b.scopes.push(scope)
+    let pool: Vec<Conjunct> = []
+    for e in filter { bind_conjuncts(mut b, db, e, mut pool)? }
+    let out: Vec<SetColumn> = []
+    for s in sets {
+        let .Some(c) = db.tables[id].cols.find_index({ x => x.name == s.col }) else { fail bad(.Column) }
+        out.push(SetColumn { col: c.to_u32(), e: bind_typed(mut b, db, s.e, db.tables[id].cols[c].ty)? })
+    }
+    let _ = pop_scope(mut b)
+    let planned = plan_joins(db, move steps, move pool, [[]])
+    ChangePlan { table: id, step: planned[0].clone(), sets: out }
+}
+
+/// The columns of a new table; a name given twice or a default of the wrong type fails.
+pub fn check_columns(cols: Vec<ColumnDef>) fails { SqlError } {
+    for i in 0..cols.len() {
+        for j in 0..i {
+            if cols[j].name == cols[i].name { fail bad(.Column) }
+        }
+        match cols[i].default {
+            .Null => {}
+            .Int(_) => need_type(cols[i].ty, .Int)?
+            .Text(_) => need_type(cols[i].ty, .Text)?
+        }
+    }
+}

@@ -1,0 +1,86 @@
+Import "../src/window.rgr"
+
+class WindowTest {
+  ; The values of a function for the rows of n, in the order of id:
+  ;   id 1 2 3 4 5   g 1 1 2 2 2   x 3 NULL 5 5 1
+  sfn values:string (call:string) {
+    def f:Fixture (new Fixture)
+    def c:Catalog (unwrap f.cat)
+    def n:Table (Fixture.table("CREATE TABLE n (id INT, g INT, x INT)"))
+    c.addTable(n)
+    Fixture.fill(c n "1,1,3;2,1,;3,2,5;4,2,5;5,2,1")
+    def q:QueryPlan (f.plan(("SELECT " + call + " FROM n")))
+    def s:SelectPlan (itemAt q.selects 0)
+    def none@(optional):Env
+    def rn:Run (new Run)
+    def col:Column (Window.column(rn (itemAt s.wins 0) n.rows none))
+    def out:[string]
+    for col.vals v:Value i {
+      push out (Val.show(v))
+    }
+    return (join out " ")
+  }
+  sfn is:void (t:Check name:string call:string expected:string) {
+    t.equal((name + ": " + call) WindowTest.values(call) expected)
+  }
+  sfn frame:void (t:Check name:string call:string bounds:string expected:string) {
+    WindowTest.is(t name (call + " OVER (ORDER BY id ROWS BETWEEN " + bounds + ")") expected)
+  }
+
+  sfn all:void (t:Check) {
+    WindowTest.is(t "numbers follow the order" "ROW_NUMBER() OVER (ORDER BY id DESC)" "5 4 3 2 1")
+    WindowTest.is(t "numbers start again in a partition" "ROW_NUMBER() OVER (PARTITION BY g ORDER BY id)" "1 2 1 2 3")
+    WindowTest.is(t "peers share a rank, NULL is lowest" "RANK() OVER (ORDER BY x)" "3 1 4 4 2")
+    WindowTest.is(t "ranks leave gaps" "RANK() OVER (ORDER BY x DESC)" "3 5 1 1 4")
+    WindowTest.is(t "dense ranks leave none" "DENSE_RANK() OVER (ORDER BY x DESC)" "2 4 1 1 3")
+    WindowTest.is(t "without ORDER BY all are peers" "RANK() OVER ()" "1 1 1 1 1")
+    WindowTest.is(t "an integer in ORDER BY is a constant" "DENSE_RANK() OVER (ORDER BY 1)" "1 1 1 1 1")
+    WindowTest.is(t "several keys order" "ROW_NUMBER() OVER (ORDER BY g DESC, id)" "4 5 1 2 3")
+    WindowTest.is(t "NULLs are one partition" "COUNT(*) OVER (PARTITION BY x)" "1 1 2 2 1")
+    WindowTest.is(t "larger groups come first" "NTILE(2) OVER (ORDER BY id)" "1 1 1 2 2")
+    WindowTest.is(t "sizes differ by one at most" "NTILE(3) OVER (ORDER BY id)" "1 1 2 2 3")
+    WindowTest.is(t "with few rows each has its own group" "NTILE(9) OVER (ORDER BY id)" "1 2 3 4 5")
+    WindowTest.is(t "one row before" "LAG(id) OVER (ORDER BY id)" "NULL 1 2 3 4")
+    WindowTest.is(t "n rows before" "LAG(id, 2) OVER (ORDER BY id)" "NULL NULL 1 2 3")
+    WindowTest.is(t "0 rows before is the row" "LAG(x, 0) OVER (ORDER BY id)" "3 NULL 5 5 1")
+    WindowTest.is(t "the default is of the current row" "LAG(id, 1, id * 10) OVER (PARTITION BY g ORDER BY id)" "10 1 30 3 4")
+    WindowTest.is(t "a NULL that is there is no default" "LEAD(x, 1, 9) OVER (ORDER BY id)" "NULL 5 5 1 9")
+    WindowTest.is(t "LEAD stays in the partition" "LEAD(id) OVER (PARTITION BY g ORDER BY id)" "2 NULL 4 5 NULL")
+
+    WindowTest.is(t "without ORDER BY the frame is the partition" "SUM(x) OVER (PARTITION BY g)" "3 3 11 11 11")
+    WindowTest.is(t "with ORDER BY it ends at the last peer" "SUM(id) OVER (ORDER BY g)" "3 3 15 15 15")
+    WindowTest.is(t "running values skip NULL" "COUNT(x) OVER (ORDER BY id)" "1 1 2 3 4")
+    WindowTest.is(t "COUNT(*) counts NULLs" "COUNT(*) OVER (ORDER BY id)" "1 2 3 4 5")
+    WindowTest.is(t "AVG divides as / does" "AVG(x) OVER (ORDER BY id)" "3 3 4 4 3")
+    WindowTest.is(t "MIN runs" "MIN(x) OVER (ORDER BY id)" "3 3 3 3 1")
+    WindowTest.is(t "MAX of the partition" "MAX(x) OVER (PARTITION BY g)" "3 3 5 5 5")
+    WindowTest.is(t "FIRST_VALUE of the partition" "FIRST_VALUE(id) OVER (PARTITION BY g ORDER BY id DESC)" "2 2 5 5 5")
+    WindowTest.is(t "LAST_VALUE ends at the last peer" "LAST_VALUE(x) OVER (ORDER BY x)" "3 NULL 5 5 1")
+    WindowTest.is(t "FIRST_VALUE does not skip NULL" "FIRST_VALUE(x) OVER (ORDER BY x)" "NULL NULL NULL NULL NULL")
+
+    WindowTest.frame(t "start to here" "SUM(id)" "UNBOUNDED PRECEDING AND CURRENT ROW" "1 3 6 10 15")
+    WindowTest.frame(t "here to end" "SUM(id)" "CURRENT ROW AND UNBOUNDED FOLLOWING" "15 14 12 9 5")
+    WindowTest.frame(t "everything" "COUNT(*)" "UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING" "5 5 5 5 5")
+    WindowTest.frame(t "around" "SUM(id)" "1 PRECEDING AND 1 FOLLOWING" "3 6 9 12 9")
+    WindowTest.frame(t "only the row" "LAST_VALUE(x)" "CURRENT ROW AND CURRENT ROW" "3 NULL 5 5 1")
+    WindowTest.frame(t "start to before" "SUM(id)" "UNBOUNDED PRECEDING AND 1 PRECEDING" "NULL 1 3 6 10")
+    WindowTest.frame(t "after to end" "COUNT(x)" "2 FOLLOWING AND UNBOUNDED FOLLOWING" "3 2 1 0 0")
+    WindowTest.frame(t "both before" "MIN(id)" "3 PRECEDING AND 2 PRECEDING" "NULL NULL 1 1 2")
+    WindowTest.frame(t "both after" "MAX(id)" "1 FOLLOWING AND 2 FOLLOWING" "3 4 5 5 NULL")
+    WindowTest.frame(t "the best leaves the frame" "MAX(x)" "1 PRECEDING AND CURRENT ROW" "3 3 5 5 5")
+    WindowTest.frame(t "the lowest leaves the frame" "MIN(x)" "CURRENT ROW AND 1 FOLLOWING" "3 5 5 1 1")
+    WindowTest.frame(t "a turned frame is empty" "COUNT(*)" "2 PRECEDING AND 5 PRECEDING" "0 0 0 0 0")
+    WindowTest.frame(t "a turned frame gives NULL" "FIRST_VALUE(id)" "2 PRECEDING AND 5 PRECEDING" "NULL NULL NULL NULL NULL")
+    WindowTest.frame(t "an empty frame has no first value" "FIRST_VALUE(id)" "1 FOLLOWING AND 1 FOLLOWING" "2 3 4 5 NULL")
+    WindowTest.frame(t "a frame changes nothing for ranks" "ROW_NUMBER()" "CURRENT ROW AND CURRENT ROW" "1 2 3 4 5")
+    WindowTest.frame(t "a frame changes nothing for LAG" "LAG(id)" "CURRENT ROW AND CURRENT ROW" "NULL 1 2 3 4")
+
+    def f:Fixture (new Fixture)
+    t.equal("window values come after grouping" f.query("SELECT g, RANK() OVER (ORDER BY COUNT(*) DESC), SUM(SUM(id)) OVER () FROM t GROUP BY g HAVING g > 0 ORDER BY 1") "1,1,6;2,2,6")
+    t.equal("window values come after WHERE and before LIMIT" f.query("SELECT COUNT(*) OVER () FROM t WHERE id > 1 LIMIT 1") "3")
+    t.equal("window values come before DISTINCT" f.query("SELECT DISTINCT COUNT(*) OVER () FROM t") "4")
+    t.equal("several window functions stand in one expression" f.query("SELECT ROW_NUMBER() OVER (ORDER BY id) * 10 + COUNT(*) OVER (PARTITION BY g) FROM t ORDER BY id") "12;22;31;41")
+    t.equal("ORDER BY takes a window function" f.query("SELECT id FROM t ORDER BY ROW_NUMBER() OVER (ORDER BY id DESC)") "4;3;2;1")
+    t.equal("without rows there are no values" f.query("SELECT RANK() OVER () FROM t WHERE 0") "")
+  }
+}

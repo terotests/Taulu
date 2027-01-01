@@ -1,0 +1,226 @@
+; The types of parsed statements, queries and expressions.
+Import "value.rgr"
+
+; Kinds of expressions, parsed and bound alike. In a bound expression Col is a
+; place in the row of a query; aggregates and window functions become Col too.
+Enum EK ( Const Col Neg Not And Or Arith Cmp IsNull InList InQuery Between Like Case CaseOf Scalar Exists Call Agg Win )
+
+Enum Op (
+  None
+  Add Sub Mul Div Mod Concat
+  Eq Ne Lt Le Gt Ge
+  Length Upper Lower Substr Abs Coalesce Nullif
+  CountStar Count Sum Avg Min Max
+  RowNumber Rank DenseRank Ntile Lag Lead FirstValue LastValue
+)
+
+; args by kind: InList x, members; Case c, r, ..., [else]; CaseOf x, v, r, ..., [else].
+class Expr {
+  def kind:EK EK.Const
+  def op:Op Op.None
+  def qual:string ""
+  def name:string ""
+  def value:Value
+  def args:[Expr]
+  def query@(optional):Query
+  def over@(optional):Over
+  def distinct:boolean false
+  def hasElse:boolean false
+  ; an aggregate or a window function of this very query is inside
+  def hasAgg:boolean false
+  def hasWin:boolean false
+
+  fn add:void (e:Expr) {
+    push args e
+    if e.hasAgg { hasAgg = true }
+    if e.hasWin { hasWin = true }
+  }
+}
+
+; Frame bounds: 0 UNBOUNDED PRECEDING, 1 n PRECEDING, 2 CURRENT ROW,
+; 3 n FOLLOWING, 4 UNBOUNDED FOLLOWING.
+class Over {
+  def parts:[Expr]
+  def order:[OrderItem]
+  def hasFrame:boolean false
+  def loKind:int 0
+  def loN:int 0
+  def hiKind:int 2
+  def hiN:int 0
+}
+
+class OrderItem {
+  def e:Expr
+  def desc:boolean false
+}
+
+; `*`, `qual.*` or an expression with its alias ("" when there is none).
+class SelItem {
+  def star:boolean false
+  def qual:string ""
+  def e@(optional):Expr
+  def alias:string ""
+}
+
+class Source {
+  def name:string ""
+  def query@(optional):Query
+  def alias:string ""
+  def left:boolean false
+  def on@(optional):Expr
+}
+
+class Select {
+  def distinct:boolean false
+  def items:[SelItem]
+  def sources:[Source]
+  def cond@(optional):Expr
+  def groups:[Expr]
+  def having@(optional):Expr
+}
+
+Enum SetOp ( Union UnionAll Except Intersect )
+
+class SetOpRef {
+  def op:SetOp SetOp.Union
+}
+
+; selects[i + 1] is joined to what is before it by ops[i].
+class Query {
+  def recursive:boolean false
+  def withs:[WithItem]
+  def selects:[Select]
+  def ops:[SetOpRef]
+  def order:[OrderItem]
+  def limit:int -1
+  def offset:int 0
+
+  ; Is it `first UNION [ALL] step` with the name in the FROM of step?
+  fn readsItself:boolean (name:string) {
+    if (((array_length selects) != 2) || ((array_length withs) > 0)) { return false }
+    def op:SetOpRef (itemAt ops 0)
+    if ((op.op != SetOp.Union) && (op.op != SetOp.UnionAll)) { return false }
+    def step:Select (itemAt selects 1)
+    def found:boolean false
+    for step.sources s:Source i {
+      if (s.name == name) { found = true }
+    }
+    return found
+  }
+}
+
+class WithItem {
+  def name:string ""
+  def cols:[string]
+  def query:Query
+}
+
+class ColDef {
+  def name:string ""
+  def ty:int 1
+  def primary:boolean false
+  def notNull:boolean false
+  def unique:boolean false
+  def dflt:Value
+}
+
+class ExprList {
+  def items:[Expr]
+
+  ; Adds the conditions that AND joins in e.
+  fn addConjuncts:void (e:Expr) {
+    def rights:[Expr]
+    def cur:Expr e
+    while (cur.kind == EK.And) {
+      push rights (itemAt cur.args 1)
+      def l:Expr (itemAt cur.args 0)
+      cur = l
+    }
+    push items cur
+    def i:int ((array_length rights) - 1)
+    while (i >= 0) {
+      def r:Expr (itemAt rights i)
+      this.addConjuncts(r)
+      i = (i - 1)
+    }
+  }
+}
+
+Enum SK ( Bad End CreateTable DropTable CreateView DropView Insert Update Delete Begin Commit Rollback Select )
+
+; cols: the column list of INSERT and CREATE VIEW, the assigned columns of UPDATE.
+class Stmt {
+  def kind:SK SK.Bad
+  def name:string ""
+  def cols:[string]
+  def defs:[ColDef]
+  def rows:[ExprList]
+  def sets:[Expr]
+  def query@(optional):Query
+  def cond@(optional):Expr
+}
+
+; What operators and functions are called in a script.
+class Names {
+  sfn opOf:Op (s:string) {
+    switch s {
+      case "+" { return Op.Add }
+      case "-" { return Op.Sub }
+      case "*" { return Op.Mul }
+      case "/" { return Op.Div }
+      case "%" { return Op.Mod }
+      case "||" { return Op.Concat }
+      case "=" { return Op.Eq }
+      case "<>" { return Op.Ne }
+      case "<" { return Op.Lt }
+      case "<=" { return Op.Le }
+      case ">" { return Op.Gt }
+      case ">=" { return Op.Ge }
+    }
+    return Op.None
+  }
+
+  ; How strongly a symbol binds as an operator, see Parser.
+  sfn strength:int (s:string) {
+    def op:Op (Names.opOf(s))
+    if (op == Op.None) { return 0 }
+    if (op == Op.Concat) { return 7 }
+    if ((op == Op.Add) || (op == Op.Sub)) { return 5 }
+    if ((op == Op.Mul) || ((op == Op.Div) || (op == Op.Mod))) { return 6 }
+    return 4
+  }
+
+  sfn functionOp:Op (s:string) {
+    switch s {
+      case "length" { return Op.Length }
+      case "upper" { return Op.Upper }
+      case "lower" { return Op.Lower }
+      case "substr" { return Op.Substr }
+      case "abs" { return Op.Abs }
+      case "coalesce" { return Op.Coalesce }
+      case "nullif" { return Op.Nullif }
+      case "count" { return Op.Count }
+      case "sum" { return Op.Sum }
+      case "avg" { return Op.Avg }
+      case "min" { return Op.Min }
+      case "max" { return Op.Max }
+      case "row_number" { return Op.RowNumber }
+      case "rank" { return Op.Rank }
+      case "dense_rank" { return Op.DenseRank }
+      case "ntile" { return Op.Ntile }
+      case "lag" { return Op.Lag }
+      case "lead" { return Op.Lead }
+      case "first_value" { return Op.FirstValue }
+      case "last_value" { return Op.LastValue }
+    }
+    return Op.None
+  }
+
+  sfn isAggregate:boolean (s:string) {
+    return ((s == "count") || ((s == "sum") || ((s == "avg") || ((s == "min") || (s == "max")))))
+  }
+  sfn isScalar:boolean (s:string) {
+    if ((s == "length") || ((s == "upper") || ((s == "lower") || (s == "substr")))) { return true }
+    return ((s == "abs") || ((s == "coalesce") || (s == "nullif")))
+  }
+}

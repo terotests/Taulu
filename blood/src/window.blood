@@ -1,0 +1,155 @@
+/// Window functions: each costs one sort and one pass, whatever its frame is.
+namespace taulu
+
+/// The partition and order values of one row, and where the row is.
+priv struct WinRow { keys: Vec<Value>, at: u64 }
+
+/// Adds the value of `w` to the end of every row.
+pub fn add_window(w: WinPlan, mut rows: Vec<Vec<Value>>, db: Catalog, mut run: Run) fails { SqlError } {
+    let np = w.partition.len()
+    let order: Vec<WinRow> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let keys: Vec<Value> = Vec.with_capacity(np + w.order.len())
+        for e in w.partition { keys.push(eval(e, rows[i], db, mut run)?) }
+        for e in w.order { keys.push(eval(e, rows[i], db, mut run)?) }
+        order.push(WinRow { keys, at: i })
+    }
+    order.sort_by { a, b =>
+        let out: Ordering = .Equal
+        for i in 0..a.keys.len() {
+            let o = compare(a.keys[i], b.keys[i])
+            if !(o is .Equal) {
+                out = if i >= np && w.desc[i - np] { o.reverse() } else { o }
+                break
+            }
+        }
+        out
+    }
+    let out: Vec<Value> = Vec.filled(rows.len(), .Null)
+    let from: u64 = 0
+    while from < order.len() {
+        let to = from + 1
+        while to < order.len() && same_row(order[from].keys.view_of()[0..np], order[to].keys.view_of()[0..np]) { to += 1 }
+        let args: Vec<Value> = []
+        // The end of each row's peers, as a place in the partition.
+        let peers: Vec<u64> = Vec.filled(to - from, to - from)
+        for i in from..to {
+            if !w.arg.is_empty() { args.push(eval(w.arg[0], rows[order[i].at], db, mut run)?) }
+        }
+        let i = to - from - 1
+        while i > 0 {
+            i -= 1
+            peers[i] = if same_row(order[from + i].keys, order[from + i + 1].keys) { peers[i + 1] } else { i + 1 }
+        }
+        let values = partition_values(w, args, peers)
+        for i in from..to {
+            let at = order[i].at
+            let outside = shifted(w, i - from, to - from) is .None
+            if outside && !w.default.is_empty() { out[at] = eval(w.default[0], rows[at], db, mut run)? } else { out[at] = values[i - from].clone() }
+        }
+        from = to
+    }
+    for i in 0..rows.len() { rows[i].push(std.mem.replace(mut out[i], .Null)) }
+}
+
+/// The row that LAG or LEAD reads for row `i` of `n`; for other functions the row itself.
+priv fn shifted(w: WinPlan, i: u64, n: u64) -> Option<u64> {
+    let at = i.to_i64() + (match w.func {
+        .Lag => -w.n
+        .Lead => w.n
+        _ => 0
+    })
+    if at < 0 || at >= n.to_i64() { .None } else { .Some(at.to_u64()) }
+}
+
+/// The values of `w` for the rows of one partition in order. `args` has its argument for each row
+/// (nothing for COUNT(*) and the ranking functions), `peers` where the peers of each row end.
+pub fn partition_values(w: WinPlan, args: Vec<Value>, peers: Vec<u64>) -> Vec<Value> {
+    let n = peers.len()
+    let out: Vec<Value> = Vec.with_capacity(n)
+    let start: u64 = 0
+    let dense: i64 = 0
+    match w.func {
+        .RowNumber => for i in 0..n { out.push(.Int(i.to_i64() + 1)) }
+        .Rank | .DenseRank => for i in 0..n {
+            if i == 0 || peers[i] != peers[i - 1] {
+                start = i
+                dense += 1
+            }
+            out.push(.Int(if w.func == .Rank { start.to_i64() + 1 } else { dense }))
+        }
+        .Ntile => {
+            let k = w.n.to_u64()
+            let size = n / k
+            let larger = n % k
+            for i in 0..n {
+                let g = if i < larger * (size + 1) { i / (size + 1) } else { larger + (i - larger * (size + 1)) / size }
+                out.push(.Int(g.to_i64() + 1))
+            }
+        }
+        .Lag | .Lead => for i in 0..n {
+            out.push(if shifted(w, i, n) is .Some(at) { args[at].clone() } else { .Null })
+        }
+        _ => frame_values(w, args, peers, mut out)
+    }
+    out
+}
+
+/// The rows from the first up to but not including the second that the frame of row `i` holds.
+priv fn frame_of(w: WinPlan, i: u64, peers: Vec<u64>) -> (u64, u64) {
+    let n = peers.len()
+    let .Some(f) = w.frame else {
+        let none: u64 = 0
+        return (none, peers[i])
+    }
+    let from = std.num.clamp(i.to_i64() + f.from, 0, n.to_i64()).to_u64()
+    let to = std.num.clamp(i.to_i64() + f.to + 1, 0, n.to_i64()).to_u64()
+    (from, std.num.max(from, to))
+}
+
+/// The functions over a frame. Both ends of it only move forward, so sums are differences of
+/// running sums, and the least value is at the front of a queue of those that can still be it.
+priv fn frame_values(w: WinPlan, args: Vec<Value>, peers: Vec<u64>, mut out: Vec<Value>) {
+    let n = peers.len()
+    let counts: Vec<i64> = [0]
+    let sums: Vec<i64> = [0]
+    for i in 0..n {
+        let c = counts[i]
+        let s = sums[i]
+        if args.is_empty() || !is_null(args[i]) { c += 1 }
+        if !args.is_empty() && args[i] is .Int(x) { s += x }
+        counts.push(c)
+        sums.push(s)
+    }
+    let queue: Vec<u64> = []
+    let head: u64 = 0
+    let next: u64 = 0
+    for i in 0..n {
+        let (from, to) = frame_of(w, i, peers)
+        let count = counts[to] - counts[from]
+        let v: Value = match w.func {
+            .Count => .Int(count)
+            .Sum => if count == 0 { .Null } else { .Int(sums[to] - sums[from]) }
+            .Avg => if count == 0 { .Null } else { .Int((sums[to] - sums[from]) / count) }
+            .FirstValue => if from == to { .Null } else { args[from].clone() }
+            .LastValue => if from == to { .Null } else { args[to - 1].clone() }
+            _ => {
+                while next < to {
+                    if !is_null(args[next]) {
+                        while queue.len() > head && !beats(w.func, args[queue[queue.len() - 1]], args[next]) { queue.truncate(queue.len() - 1) }
+                        queue.push(next)
+                    }
+                    next += 1
+                }
+                while head < queue.len() && queue[head] < from { head += 1 }
+                if count == 0 { .Null } else { args[queue[head]].clone() }
+            }
+        }
+        out.push(v)
+    }
+}
+
+priv fn beats(func: Agg, a: Value, b: Value) -> bool {
+    let o = compare(a, b)
+    if func == .Min { o is .Less } else { o is .Greater }
+}

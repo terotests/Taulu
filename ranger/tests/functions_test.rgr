@@ -1,0 +1,68 @@
+Import "../src/functions.rgr"
+
+class FunctionsTest {
+  sfn num:string (op:Op a:int b:int) {
+    return Val.show(Funcs.arith(op Val.int(a) Val.int(b)))
+  }
+  sfn sub:string (s:string a:int b:int) {
+    return Val.show(Funcs.substr(Val.text(s) Val.int(a) Val.int(b)))
+  }
+  sfn like:boolean (s:string p:string) {
+    def v:Value (Funcs.like(Val.text(s) Val.text(p)))
+    return (v.i == 1)
+  }
+
+  sfn all:void (t:Check) {
+    def n:Value (Val.nul())
+    def one:Value (Val.int(1))
+    def a:Value (Val.text("a"))
+    t.equal("+ adds" FunctionsTest.num(Op.Add 2 -5) "-3")
+    t.equal("- subtracts" FunctionsTest.num(Op.Sub 2 5) "-3")
+    t.equal("* multiplies" FunctionsTest.num(Op.Mul -2 5) "-10")
+    t.equal("/ truncates toward zero below zero" FunctionsTest.num(Op.Div -7 2) "-3")
+    t.equal("/ truncates with a negative divisor" FunctionsTest.num(Op.Div 7 -2) "-3")
+    t.equal("/ of two negatives is positive" FunctionsTest.num(Op.Div -7 -2) "3")
+    t.equal("% has the sign of the left operand" FunctionsTest.num(Op.Mod -7 3) "-1")
+    t.equal("% ignores the sign of the right operand" FunctionsTest.num(Op.Mod 7 -3) "1")
+    t.equal("a zero remainder has no sign" FunctionsTest.num(Op.Mod -4 2) "0")
+    t.equal("/ by 0 is NULL" FunctionsTest.num(Op.Div 1 0) "NULL")
+    t.equal("% by 0 is NULL" FunctionsTest.num(Op.Mod 1 0) "NULL")
+    t.equal("|| writes integers in decimal" FunctionsTest.num(Op.Concat -1 20) "-120")
+    t.equal("NULL on the left gives NULL" Val.show(Funcs.arith(Op.Add n one)) "NULL")
+    t.equal("NULL on the right gives NULL" Val.show(Funcs.arith(Op.Concat a n)) "NULL")
+    t.equal("- of NULL is NULL" Val.show(Funcs.negate(n)) "NULL")
+    t.equal("- of a negative is positive" Val.show(Funcs.negate(Val.int(-4))) "4")
+
+    t.equal("= is 1 for equal values" Val.show(Funcs.compare(Op.Eq a Val.text("a"))) "1")
+    t.equal("<> is 0 for equal values" Val.show(Funcs.compare(Op.Ne one one)) "0")
+    t.equal("< is 0 for equal values" Val.show(Funcs.compare(Op.Lt one one)) "0")
+    t.equal("<= is 1 for equal values" Val.show(Funcs.compare(Op.Le one one)) "1")
+    t.equal("> compares" Val.show(Funcs.compare(Op.Gt Val.int(2) one)) "1")
+    t.equal(">= compares" Val.show(Funcs.compare(Op.Ge Val.int(0) one)) "0")
+    t.equal("a comparison with NULL is NULL" Val.show(Funcs.compare(Op.Eq n n)) "NULL")
+
+    t.equal("LENGTH counts characters" Val.show(Funcs.unary(Op.Length Val.text("abc"))) "3")
+    t.equal("UPPER changes letters only" Val.show(Funcs.unary(Op.Upper Val.text("aZ-1"))) "AZ-1")
+    t.equal("LOWER changes letters only" Val.show(Funcs.unary(Op.Lower Val.text("aZ-1"))) "az-1")
+    t.equal("ABS drops the sign" Val.show(Funcs.unary(Op.Abs Val.int(-3))) "3")
+    t.equal("LENGTH of NULL is NULL" Val.show(Funcs.unary(Op.Length n)) "NULL")
+    t.equal("SUBSTR counts from 1" FunctionsTest.sub("hello" 2 3) "ell")
+    t.equal("SUBSTR stops at the end" FunctionsTest.sub("hello" 4 100) "lo")
+    t.equal("SUBSTR after the end is empty" FunctionsTest.sub("hello" 6 1) "")
+    t.equal("SUBSTR of length 0 is empty" FunctionsTest.sub("hello" 1 0) "")
+    t.equal("SUBSTR with a NULL is NULL" Val.show(Funcs.substr(a one n)) "NULL")
+
+    t.yes("LIKE ignores case" FunctionsTest.like("HeLLo" "hEllO"))
+    t.yes("% matches nothing too" FunctionsTest.like("ab" "a%b"))
+    t.yes("% matches a run" FunctionsTest.like("axyzb" "a%b"))
+    t.yes("% goes back after a false start" FunctionsTest.like("aabab" "%ab"))
+    t.yes("several % work" FunctionsTest.like("one two three" "%o%t%e"))
+    t.yes("_ matches one character" FunctionsTest.like("abc" "a_c"))
+    t.no("_ does not match nothing" FunctionsTest.like("ab" "ab_"))
+    t.no("LIKE matches the whole text" FunctionsTest.like("abc" "b"))
+    t.yes("an empty pattern matches an empty text" FunctionsTest.like("" ""))
+    t.no("an empty pattern matches nothing else" FunctionsTest.like("a" ""))
+    t.yes("there is no escape character" FunctionsTest.like("a\\xb" "a\\%b"))
+    t.equal("LIKE with NULL is NULL" Val.show(Funcs.like(n a)) "NULL")
+  }
+}

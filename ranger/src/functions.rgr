@@ -1,0 +1,116 @@
+; The scalar functions, LIKE and the arithmetic operators on values.
+Import "value.rgr"
+Import "ast.rgr"
+
+class Funcs {
+  ; Truncates towards zero on every target; b is not 0.
+  sfn quot:int (a:int b:int) {
+    def x:int a
+    def y:int b
+    if (x < 0) { x = (0 - x) }
+    if (y < 0) { y = (0 - y) }
+    def q:int (idiv x y)
+    if ((a < 0) != (b < 0)) { return (0 - q) }
+    return q
+  }
+  ; The remainder with the sign of a.
+  sfn rem:int (a:int b:int) {
+    return (a - (Funcs.quot(a b) * b))
+  }
+
+  ; + - * / % ||
+  sfn arith:Value (op:Op a:Value b:Value) {
+    if ((a.kind == 0) || (b.kind == 0)) { return Val.nul() }
+    switch op {
+      case Op.Add { return Val.int((a.i + b.i)) }
+      case Op.Sub { return Val.int((a.i - b.i)) }
+      case Op.Mul { return Val.int((a.i * b.i)) }
+      case Op.Concat { return Val.text((Val.show(a) + Val.show(b))) }
+    }
+    if (b.i == 0) { return Val.nul() }
+    if (op == Op.Div) { return Val.int(Funcs.quot(a.i b.i)) }
+    return Val.int(Funcs.rem(a.i b.i))
+  }
+
+  ; The comparison operators: NULL when either side is.
+  sfn compare:Value (op:Op a:Value b:Value) {
+    if ((a.kind == 0) || (b.kind == 0)) { return Val.nul() }
+    if (op == Op.Eq) { return Val.bool(Val.same(a b)) }
+    if (op == Op.Ne) { return Val.bool((false == Val.same(a b))) }
+    def c:int (Val.cmp(a b))
+    switch op {
+      case Op.Lt { return Val.bool((c < 0)) }
+      case Op.Le { return Val.bool((c <= 0)) }
+      case Op.Gt { return Val.bool((c > 0)) }
+    }
+    return Val.bool((c >= 0))
+  }
+
+  sfn negate:Value (a:Value) {
+    if (a.kind == 0) { return Val.nul() }
+    return Val.int((0 - a.i))
+  }
+
+  ; The functions of one value.
+  sfn unary:Value (op:Op a:Value) {
+    if (a.kind == 0) { return Val.nul() }
+    switch op {
+      case Op.Length { return Val.int((strlen a.s)) }
+      case Op.Upper { return Val.text((to_uppercase a.s)) }
+      case Op.Lower { return Val.text((to_lowercase a.s)) }
+    }
+    if (a.i < 0) { return Val.int((0 - a.i)) }
+    return a
+  }
+
+  sfn substr:Value (t:Value start:Value count:Value) {
+    if ((t.kind == 0) || ((start.kind == 0) || (count.kind == 0))) { return Val.nul() }
+    def n:int (strlen t.s)
+    def lo:int (start.i - 1)
+    if (lo >= n) { return Val.text("") }
+    def hi:int n
+    if (count.i < (n - lo)) { hi = (lo + count.i) }
+    return Val.text((substring t.s lo hi))
+  }
+
+  sfn like:Value (t:Value pattern:Value) {
+    if ((t.kind == 0) || (pattern.kind == 0)) { return Val.nul() }
+    return Val.bool(Funcs.matches((to_lowercase t.s) (to_lowercase pattern.s)))
+  }
+
+  ; After a mismatch only the last % has to take one character more.
+  sfn matches:boolean (t:string p:string) {
+    def n:int (strlen t)
+    def m:int (strlen p)
+    def i:int 0
+    def j:int 0
+    def star:int -1
+    def mark:int 0
+    while (i < n) {
+      def pc:int 0
+      if (j < m) { pc = (charAt p j) }
+      def tc:int (charAt t i)
+      if (pc == 37) {
+        star = j
+        mark = i
+        j = (j + 1)
+      } {
+        if ((j < m) && ((pc == 95) || (pc == tc))) {
+          i = (i + 1)
+          j = (j + 1)
+        } {
+          if (star < 0) { return false }
+          mark = (mark + 1)
+          i = mark
+          j = (star + 1)
+        }
+      }
+    }
+    while (j < m) {
+      def rest:int (charAt p j)
+      if (rest != 37) { return false }
+      j = (j + 1)
+    }
+    return true
+  }
+}

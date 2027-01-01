@@ -1,0 +1,104 @@
+/// What the parser makes of a statement. A field that may be missing is a `Vec` of none or one.
+namespace taulu
+
+@derive(Copy, Eq, Show)
+pub enum Op { Add, Sub, Mul, Div, Rem, Concat, Eq, Ne, Lt, Le, Gt, Ge, And, Or, Like }
+
+@derive(Copy, Eq, Show)
+pub enum Func { Length, Upper, Lower, Substr, Abs, Coalesce, Nullif }
+
+/// Aggregates, and the functions that exist only with OVER.
+@derive(Copy, Eq, Show)
+pub enum Agg { Count, Sum, Avg, Min, Max, RowNumber, Rank, DenseRank, Ntile, Lag, Lead, FirstValue, LastValue }
+
+@derive(Copy, Eq)
+pub enum SetOp { Union, UnionAll, Except, Intersect }
+
+@derive(Copy, Eq)
+pub enum JoinKind { Cross, Inner, Left }
+
+/// A bound as an offset from the current row; the unbounded ones are far away.
+@derive(Copy, Eq)
+pub struct Frame { from: i64, to: i64 }
+
+pub const FAR: i64 = 1_000_000_000_000_000
+
+pub enum Ex {
+    Lit(Value)
+    Col { table: str, name: str }
+    Neg(Ex)
+    Not(Ex)
+    Bin { op: Op, a: Ex, b: Ex }
+    IsNull(Ex)
+    InList { e: Ex, list: Vec<Ex> }
+    InQuery { e: Ex, q: Query }
+    Between { e: Ex, lo: Ex, hi: Ex }
+    Case { subject: Vec<Ex>, whens: Vec<When>, other: Vec<Ex> }
+    Scalar(Query)
+    Exists(Query)
+    Call { func: Func, args: Vec<Ex> }
+    Aggregate(AggCall)
+    Window { call: AggCall, over: Over }
+}
+
+pub struct When { cond: Ex, result: Ex }
+
+pub struct AggCall { func: Agg, star: bool, distinct: bool, args: Vec<Ex> }
+
+pub struct Over { partition: Vec<Ex>, order: Vec<OrderKey>, frame: Option<Frame> }
+
+pub struct OrderKey { e: Ex, desc: bool }
+
+pub struct Query {
+    recursive: bool
+    with: Vec<Cte>
+    first: Select
+    rest: Vec<SetPart>
+    order: Vec<OrderKey>
+    limit: Option<u64>
+    offset: u64
+}
+
+pub struct Cte { name: str, cols: Vec<str>, q: Query }
+
+pub struct SetPart { op: SetOp, select: Select }
+
+pub struct Select {
+    distinct: bool
+    items: Vec<Item>
+    from: Vec<FromItem>
+    filter: Vec<Ex>
+    group: Vec<Ex>
+    having: Vec<Ex>
+}
+
+pub enum Item {
+    Star
+    TableStar(str)
+    Expr { e: Ex, alias: str }
+}
+
+pub struct FromItem { join: JoinKind, source: Source, alias: str, on: Vec<Ex> }
+
+pub enum Source {
+    Table(str)
+    Derived(Query)
+}
+
+pub struct ColumnDef { name: str, ty: Ty, primary: bool, not_null: bool, unique: bool, default: Value }
+
+pub struct SetClause { col: str, e: Ex }
+
+pub enum Statement {
+    CreateTable { name: str, cols: Vec<ColumnDef> }
+    CreateView { name: str, cols: Vec<str>, q: Query }
+    DropTable(str)
+    DropView(str)
+    Insert { table: str, cols: Vec<str>, rows: Vec<Vec<Ex>>, q: Vec<Query> }
+    Update { table: str, sets: Vec<SetClause>, filter: Vec<Ex> }
+    Delete { table: str, filter: Vec<Ex> }
+    Begin
+    Commit
+    Rollback
+    Select(Query)
+}

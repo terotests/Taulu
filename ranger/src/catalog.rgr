@@ -1,0 +1,280 @@
+; Tables with their rows, constraints and key indexes, views, and the log of
+; changes that ROLLBACK undoes.
+Import "value.rgr"
+Import "ast.rgr"
+
+; Key to row. An entry is valid only while the row is live and still has the key
+; (see Table.lookup), so nothing is ever removed.
+class KeyIndex {
+  def rows:[string:Row]
+}
+
+class Table {
+  def name:string ""
+  def cols:[ColDef]
+  def rows:[Row]
+  ; one per column; used only for UNIQUE columns
+  def keys:[KeyIndex]
+  def liveRows:int 0
+  def lastId:int 0
+
+  fn setup:void (cols_:[ColDef]) {
+    for cols_ c:ColDef i {
+      push cols c
+      push keys (new KeyIndex)
+    }
+  }
+
+  ; The index of a column, -1 when there is none.
+  fn column:int (cname:string) {
+    def at:int -1
+    for cols c:ColDef i {
+      if (c.name == cname) { at = i }
+    }
+    return at
+  }
+
+  ; The live row whose UNIQUE column `c` has the value.
+  fn lookup@(optional):Row (c:int v:Value) {
+    def none@(optional):Row
+    def ix:KeyIndex (itemAt keys c)
+    def k:string (Val.key(v))
+    if (false == (has ix.rows k)) { return none }
+    def found@(optional):Row (get ix.rows k)
+    def r:Row (unwrap found)
+    if ((r.live == false) || (false == Val.same((itemAt r.v c) v))) { return none }
+    return found
+  }
+
+  fn addKeys:void (r:Row) {
+    for cols c:ColDef i {
+      if c.unique {
+        def v:Value (itemAt r.v i)
+        if (v.kind != 0) {
+          def ix:KeyIndex (itemAt keys i)
+          set ix.rows (Val.key(v)) r
+        }
+      }
+    }
+  }
+
+  ; Do NOT NULL and UNIQUE hold for the row, next to the other rows?
+  fn allows:boolean (r:Row) {
+    def ok:boolean true
+    for cols c:ColDef i {
+      def v:Value (itemAt r.v i)
+      if (v.kind == 0) {
+        if c.notNull { ok = false }
+      } {
+        if c.unique {
+          def other@(optional):Row (this.lookup(i v))
+          if (!null? other) {
+            def o:Row (unwrap other)
+            if (o.id != r.id) { ok = false }
+          }
+        }
+      }
+    }
+    return ok
+  }
+}
+
+class View {
+  def name:string ""
+  def cols:[string]
+  def query:Query
+}
+
+; A name of the database: a table, a view, or neither (dropped).
+class Entry {
+  def table@(optional):Table
+  def view@(optional):View
+}
+
+; One step to undo. Entry changes: the name and what it was. Row changes: the
+; table, the rows put in, taken out, and changed with their earlier values.
+class Change {
+  def name:string ""
+  def before@(optional):Entry
+  def table@(optional):Table
+  def added:[Row]
+  def removed:[Row]
+  def updated:[Row]
+  def earlier:[Row]
+}
+
+class Catalog {
+  def entries:[string:Entry]
+  def log:[Change]
+  def inTransaction:boolean false
+
+  fn find:Entry (name:string) {
+    def k:string ("t:" + name)
+    if (false == (has entries k)) { return (new Entry) }
+    return (unwrap (get entries k))
+  }
+  fn exists:boolean (name:string) {
+    def e:Entry (this.find(name))
+    return ((!null? e.table) || (!null? e.view))
+  }
+
+  fn put:void (name:string e:Entry) {
+    def ch:Change (new Change)
+    ch.name = name
+    ch.before = (this.find(name))
+    set entries ("t:" + name) e
+    this.record(ch)
+  }
+  fn addTable:void (t:Table) {
+    def e:Entry (new Entry)
+    e.table = t
+    this.put(t.name e)
+  }
+  fn addView:void (v:View) {
+    def e:Entry (new Entry)
+    e.view = v
+    this.put(v.name e)
+  }
+  fn drop:void (name:string) {
+    this.put(name (new Entry))
+  }
+
+  fn record:void (ch:Change) {
+    if inTransaction { push log ch }
+  }
+
+  ; ---- rows; false = a constraint is violated and nothing has changed ----
+
+  fn insert:boolean (t:Table rows:[Row]) {
+    def ch:Change (new Change)
+    ch.table = t
+    def n:int (array_length rows)
+    def i:int 0
+    while (i < n) {
+      def r:Row (itemAt rows i)
+      t.lastId = (t.lastId + 1)
+      r.id = t.lastId
+      if (false == t.allows(r)) {
+        this.undo(ch)
+        return false
+      }
+      push t.rows r
+      t.liveRows = (t.liveRows + 1)
+      t.addKeys(r)
+      push ch.added r
+      i = (i + 1)
+    }
+    this.record(ch)
+    return true
+  }
+
+  fn remove:void (t:Table rows:[Row]) {
+    def ch:Change (new Change)
+    ch.table = t
+    for rows r:Row i {
+      r.live = false
+      push ch.removed r
+    }
+    t.liveRows = (t.liveRows - (array_length rows))
+    this.record(ch)
+    this.compact(t)
+  }
+
+  ; fresh[i] has the new values of rows[i].
+  fn update:boolean (t:Table rows:[Row] fresh:[Row]) {
+    def ch:Change (new Change)
+    ch.table = t
+    for rows r:Row i {
+      def old:Row (new Row)
+      old.v = r.v
+      push ch.updated r
+      push ch.earlier old
+      def f:Row (itemAt fresh i)
+      r.v = f.v
+    }
+    def n:int (array_length rows)
+    def k:int 0
+    while (k < n) {
+      def r2:Row (itemAt rows k)
+      if (false == t.allows(r2)) {
+        this.undo(ch)
+        return false
+      }
+      t.addKeys(r2)
+      k = (k + 1)
+    }
+    this.record(ch)
+    return true
+  }
+
+  ; Dead rows go when they are the majority. Not inside a transaction: ROLLBACK
+  ; may bring them back.
+  fn compact:void (t:Table) {
+    def total:int (array_length t.rows)
+    if (inTransaction || ((total - t.liveRows) < (t.liveRows + 32))) { return }
+    def kept:[Row]
+    def fresh:[KeyIndex]
+    for t.cols c:ColDef i {
+      push fresh (new KeyIndex)
+    }
+    for t.rows r:Row j {
+      if r.live { push kept r }
+    }
+    t.rows = kept
+    t.keys = fresh
+    for kept r2:Row j2 {
+      t.addKeys(r2)
+    }
+  }
+
+  ; ---- transactions ----
+
+  fn begin:void () {
+    inTransaction = true
+  }
+  fn commit:void () {
+    inTransaction = false
+    def done:[Change] log
+    def none:[Change]
+    log = none
+    for done ch:Change i {
+      if (!null? ch.table) {
+        def t:Table (unwrap ch.table)
+        this.compact(t)
+      }
+    }
+  }
+  fn rollback:void () {
+    def i:int ((array_length log) - 1)
+    while (i >= 0) {
+      def ch:Change (itemAt log i)
+      this.undo(ch)
+      i = (i - 1)
+    }
+    this.commit()
+  }
+
+  fn undo:void (ch:Change) {
+    if (null? ch.table) {
+      def e:Entry (unwrap ch.before)
+      set entries ("t:" + ch.name) e
+      return
+    }
+    def t:Table (unwrap ch.table)
+    for ch.added a:Row i {
+      a.live = false
+    }
+    t.liveRows = ((t.liveRows - (array_length ch.added)) + (array_length ch.removed))
+    for ch.removed d:Row i2 {
+      d.live = true
+      t.addKeys(d)
+    }
+    for ch.updated u:Row i3 {
+      def old:Row (itemAt ch.earlier i3)
+      u.v = old.v
+    }
+    for ch.updated u2:Row i4 {
+      t.addKeys(u2)
+    }
+  }
+}

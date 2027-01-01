@@ -1,0 +1,494 @@
+use ranger::prelude::*;
+
+use crate::ast::Statement;
+use crate::binder::Binder;
+use crate::catalog::{Catalog, Column};
+use crate::parser::Parser;
+use crate::plan::{PQuery, PSource};
+use crate::value::{Ty, Value};
+
+fn column(name: &str, ty: Ty, unique: bool) -> Column {
+    Column { name: name.to_string(), ty: ty, not_null: false, unique: unique, default: Value::Null }
+}
+
+/// t (id INT UNIQUE, a INT, s TEXT), u (id INT UNIQUE, b INT), view v (x) of t.a.
+fn catalog() -> Catalog {
+    let mut c = Catalog::new();
+    c.create_table("t", vec![column("id", Ty::Int, true), column("a", Ty::Int, false), column("s", Ty::Text, false)]);
+    c.create_table("u", vec![column("id", Ty::Int, true), column("b", Ty::Int, false)]);
+    if let Ok(Statement::CreateView(v)) = Parser::new("CREATE VIEW v (x) AS SELECT a FROM t;").statement() {
+        c.create_view("v", vec!["x".to_string()], v.query);
+    }
+    c
+}
+
+fn bind(src: &str) -> Result<PQuery, string> {
+    match Parser::new(src).statement()? {
+        Statement::Select(q) => Binder::new().query(&catalog(), &q),
+        _ => Err("not a query".to_string()),
+    }
+}
+
+/// `ok`, or the kind of the error that checking the statement finds.
+fn check(src: &str) -> string {
+    let cat = catalog();
+    let mut b = Binder::new();
+    let s = match Parser::new(src).statement() {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let failed = match &s {
+        Statement::Select(q) => b.query(&cat, q).err(),
+        Statement::Insert(i) => b.insert(&cat, i).err(),
+        Statement::Update(u) => b.change(&cat, &u.table, &u.cond, &u.sets).err(),
+        Statement::Delete(d) => b.change(&cat, &d.table, &d.cond, &vec![]).err(),
+        Statement::CreateTable(c) => b.table_columns(c).err(),
+        Statement::CreateView(v) => b.view(&cat, &v.cols, &v.query).err(),
+        _ => None,
+    };
+    match failed {
+        Some(e) => e,
+        None => "ok".to_string(),
+    }
+}
+
+/// The output columns as `name:Type`.
+fn cols(src: &str) -> string {
+    match bind(src) {
+        Ok(q) => {
+            let mut out: Vec<string> = Vec::new();
+            for c in q.cols.iter() {
+                out.push(format!("{}:{:?}", c.name, c.ty));
+            }
+            out.join(" ")
+        }
+        Err(e) => e,
+    }
+}
+
+/// A source of a query as its key index, and the numbers of pairs, filters,
+/// other join conditions and conditions after a LEFT JOIN.
+fn source(q: &PQuery, i: usize) -> string {
+    let s: &PSource = &q.parts[0].select.sources[i];
+    format!("key{} pairs{} filter{} on{} after{}", s.key, s.pairs.len(), s.filter.len(), s.on.len(), s.after.len())
+}
+
+fn sources(src: &str) -> string {
+    match bind(src) {
+        Ok(q) => {
+            let mut out: Vec<string> = Vec::new();
+            for i in 0..q.parts[0].select.sources.len() {
+                out.push(source(&q, i));
+            }
+            out.join(", ")
+        }
+        Err(e) => e,
+    }
+}
+
+// ---- output names
+
+#[test]
+fn a_column_gives_its_name_to_the_output() {
+    assert_eq!(cols("SELECT A, t.S FROM t;"), "a:Int s:Text");
+}
+
+#[test]
+fn an_alias_names_the_output() {
+    assert_eq!(cols("SELECT a AS X, 1 y FROM t;"), "x:Int y:Int");
+}
+
+#[test]
+fn another_expression_has_no_name() {
+    assert_eq!(cols("SELECT a + 1, COUNT(*) OVER () FROM t;"), "?:Int ?:Int");
+}
+
+#[test]
+fn a_star_gives_the_columns_of_all_sources_in_order() {
+    assert_eq!(cols("SELECT * FROM u, t;"), "id:Int b:Int id:Int a:Int s:Text");
+}
+
+#[test]
+fn a_table_star_gives_the_columns_of_one_source() {
+    assert_eq!(cols("SELECT x.* FROM t, u x;"), "id:Int b:Int");
+}
+
+#[test]
+fn set_operations_take_the_names_of_the_first_select() {
+    assert_eq!(cols("SELECT a FROM t UNION SELECT b FROM u;"), "a:Int");
+}
+
+#[test]
+fn a_column_list_names_the_columns_of_with() {
+    assert_eq!(cols("WITH w (p, q) AS (SELECT 1, s FROM t) SELECT * FROM w;"), "p:Int q:Text");
+}
+
+#[test]
+fn a_view_has_the_names_of_its_column_list() {
+    assert_eq!(cols("SELECT * FROM v;"), "x:Int");
+}
+
+// ---- types
+
+#[test]
+fn comparisons_and_logic_give_int() {
+    assert_eq!(cols("SELECT s = 'a', s IS NULL, s LIKE 'a', NOT 1, EXISTS (SELECT 1) FROM t;"), "?:Int ?:Int ?:Int ?:Int ?:Int");
+}
+
+#[test]
+fn concatenation_takes_any_type_and_gives_text() {
+    assert_eq!(cols("SELECT 1 || 2, s || a, NULL || NULL FROM t;"), "?:Text ?:Text ?:Text");
+}
+
+#[test]
+fn null_is_untyped_until_it_meets_a_type() {
+    assert_eq!(cols("SELECT NULL, COALESCE(NULL, NULL), CASE WHEN 1 THEN NULL END, COALESCE(NULL, 'a'), NULLIF(NULL, 1), -NULL;"), "?:Any ?:Any ?:Any ?:Text ?:Any ?:Int");
+}
+
+#[test]
+fn null_in_a_set_operation_takes_the_other_type() {
+    assert_eq!(cols("SELECT NULL UNION SELECT 'a' UNION SELECT NULL;"), "?:Text");
+}
+
+#[test]
+fn null_fits_every_operand() {
+    assert_eq!(check("SELECT NULL + 1, NULL = 'a', LENGTH(NULL), SUM(NULL), a IN (NULL), s IN (NULL) FROM t GROUP BY a, s;"), "ok");
+}
+
+#[test]
+fn min_and_max_have_the_type_of_their_argument() {
+    assert_eq!(cols("SELECT MIN(s), MAX(a), COUNT(s), SUM(a), AVG(a) FROM t;"), "?:Text ?:Int ?:Int ?:Int ?:Int");
+}
+
+#[test]
+fn window_functions_have_the_type_of_their_argument_or_int() {
+    assert_eq!(cols("SELECT LAG(s) OVER (), FIRST_VALUE(s) OVER (), LAST_VALUE(a) OVER (), RANK() OVER () FROM t;"), "?:Text ?:Text ?:Int ?:Int");
+}
+
+// ---- error: table
+
+#[test]
+fn an_unknown_table_is_a_table_error() {
+    assert_eq!(check("SELECT 1 FROM nope;"), "table");
+}
+
+#[test]
+fn an_unknown_qualifier_is_a_table_error() {
+    assert_eq!((check("SELECT x.a FROM t;"), check("SELECT x.* FROM t;")), ("table".to_string(), "table".to_string()));
+}
+
+#[test]
+fn a_table_with_an_alias_is_known_only_by_the_alias() {
+    assert_eq!((check("SELECT t.a FROM t k;"), check("SELECT k.a FROM t k;")), ("table".to_string(), "ok".to_string()));
+}
+
+#[test]
+fn changing_an_unknown_table_is_a_table_error() {
+    assert_eq!((check("INSERT INTO nope VALUES (1);"), check("UPDATE nope SET a = 1;"), check("DELETE FROM nope;")), ("table".to_string(), "table".to_string(), "table".to_string()));
+}
+
+#[test]
+fn changing_a_view_is_a_table_error() {
+    assert_eq!((check("INSERT INTO v VALUES (1);"), check("UPDATE v SET x = 1;"), check("DELETE FROM v;")), ("table".to_string(), "table".to_string(), "table".to_string()));
+}
+
+#[test]
+fn a_name_twice_in_with_is_a_table_error() {
+    assert_eq!(check("WITH w AS (SELECT 1), w AS (SELECT 2) SELECT 3;"), "table");
+}
+
+#[test]
+fn a_view_of_a_dropped_table_is_a_table_error() {
+    let mut cat = catalog();
+    cat.drop_name("t");
+    let got = match Parser::new("SELECT * FROM v;").statement() {
+        Ok(Statement::Select(q)) => Binder::new().query(&cat, &q).err(),
+        _ => None,
+    };
+    assert_eq!(got, Some("table".to_string()));
+}
+
+// ---- error: column
+
+#[test]
+fn an_unknown_column_is_a_column_error() {
+    assert_eq!((check("SELECT x FROM t;"), check("SELECT t.x FROM t;"), check("SELECT a;")), ("column".to_string(), "column".to_string(), "column".to_string()));
+}
+
+#[test]
+fn a_name_that_fits_two_sources_is_a_column_error() {
+    assert_eq!((check("SELECT id FROM t, u;"), check("SELECT t.id, b FROM t, u;")), ("column".to_string(), "ok".to_string()));
+}
+
+#[test]
+fn values_see_no_columns() {
+    assert_eq!(check("INSERT INTO u VALUES (b, 1);"), "column");
+}
+
+#[test]
+fn unknown_columns_of_insert_and_update_are_column_errors() {
+    assert_eq!((check("INSERT INTO u (x) VALUES (1);"), check("UPDATE u SET x = 1;")), ("column".to_string(), "column".to_string()));
+}
+
+#[test]
+fn an_order_key_of_a_set_operation_must_be_an_output_column() {
+    assert_eq!(check("SELECT a FROM t UNION SELECT b FROM u ORDER BY b;"), "column");
+}
+
+#[test]
+fn a_window_does_not_know_output_aliases() {
+    assert_eq!(check("SELECT a AS z, RANK() OVER (ORDER BY z) FROM t;"), "column");
+}
+
+#[test]
+fn a_query_in_with_does_not_see_enclosing_columns() {
+    assert_eq!(check("SELECT (WITH w AS (SELECT a) SELECT 1 FROM w) FROM t;"), "column");
+}
+
+#[test]
+fn on_sees_only_the_sources_so_far() {
+    assert_eq!(check("SELECT 1 FROM t JOIN u ON k.a = 1 JOIN t k ON 1;"), "table");
+}
+
+#[test]
+fn a_query_in_from_does_not_see_the_other_sources() {
+    assert_eq!(check("SELECT 1 FROM t, (SELECT a) x;"), "column");
+}
+
+// ---- error: type
+
+#[test]
+fn arithmetic_on_text_is_a_type_error() {
+    assert_eq!((check("SELECT 1 + 'a';"), check("SELECT s * 2 FROM t;"), check("SELECT -s FROM t;")), ("type".to_string(), "type".to_string(), "type".to_string()));
+}
+
+#[test]
+fn comparing_two_types_is_a_type_error() {
+    assert_eq!((check("SELECT 1 = 'a';"), check("SELECT 1 IN (2, 'a');"), check("SELECT 1 BETWEEN 0 AND 'a';")), ("type".to_string(), "type".to_string(), "type".to_string()));
+}
+
+#[test]
+fn in_query_of_another_type_is_a_type_error() {
+    assert_eq!(check("SELECT 1 IN (SELECT s FROM t);"), "type");
+}
+
+#[test]
+fn a_text_condition_is_a_type_error() {
+    assert_eq!((check("SELECT 1 FROM t WHERE s;"), check("SELECT 1 FROM t JOIN u ON s;"), check("SELECT 1 HAVING 'a';"), check("SELECT CASE WHEN 'a' THEN 1 END;")), ("type".to_string(), "type".to_string(), "type".to_string(), "type".to_string()));
+}
+
+#[test]
+fn logic_on_text_is_a_type_error() {
+    assert_eq!((check("SELECT 'a' AND 1;"), check("SELECT 1 OR 'a';"), check("SELECT NOT 'a';")), ("type".to_string(), "type".to_string(), "type".to_string()));
+}
+
+#[test]
+fn case_results_of_two_types_are_a_type_error() {
+    assert_eq!((check("SELECT CASE WHEN 1 THEN 1 ELSE 'a' END;"), check("SELECT CASE 1 WHEN 'a' THEN 1 END;")), ("type".to_string(), "type".to_string()));
+}
+
+#[test]
+fn arguments_of_the_wrong_type_are_type_errors() {
+    assert_eq!((check("SELECT LENGTH(1);"), check("SELECT ABS('a');"), check("SELECT SUBSTR('a', 'b', 1);"), check("SELECT COALESCE(1, 'a');")), ("type".to_string(), "type".to_string(), "type".to_string(), "type".to_string()));
+}
+
+#[test]
+fn like_on_integers_is_a_type_error() {
+    assert_eq!(check("SELECT 1 LIKE 'a';"), "type");
+}
+
+#[test]
+fn sum_of_text_is_a_type_error() {
+    assert_eq!((check("SELECT SUM(s) FROM t;"), check("SELECT AVG(s) OVER () FROM t;")), ("type".to_string(), "type".to_string()));
+}
+
+#[test]
+fn a_lag_default_of_another_type_is_a_type_error() {
+    assert_eq!(check("SELECT LAG(a, 1, 'x') OVER () FROM t;"), "type");
+}
+
+#[test]
+fn set_operation_columns_of_two_types_are_a_type_error() {
+    assert_eq!(check("SELECT a FROM t UNION SELECT s FROM t;"), "type");
+}
+
+#[test]
+fn stored_values_of_the_wrong_type_are_type_errors() {
+    assert_eq!((check("INSERT INTO u VALUES (1, 'a');"), check("INSERT INTO u SELECT s, 1 FROM t;"), check("UPDATE t SET s = 1;")), ("type".to_string(), "type".to_string(), "type".to_string()));
+}
+
+#[test]
+fn a_default_of_the_wrong_type_is_a_type_error() {
+    assert_eq!((check("CREATE TABLE z (a INT DEFAULT 'x');"), check("CREATE TABLE z (a TEXT DEFAULT -1);"), check("CREATE TABLE z (a INT DEFAULT NULL);")), ("type".to_string(), "type".to_string(), "ok".to_string()));
+}
+
+// ---- error: aggregate
+
+#[test]
+fn aggregates_outside_items_having_and_order_are_errors() {
+    assert_eq!((check("SELECT 1 FROM t WHERE COUNT(*) = 1;"), check("SELECT 1 FROM t JOIN u ON COUNT(*) = 1;"), check("SELECT 1 FROM t GROUP BY COUNT(*);")), ("aggregate".to_string(), "aggregate".to_string(), "aggregate".to_string()));
+}
+
+#[test]
+fn an_aggregate_inside_an_aggregate_is_an_error() {
+    assert_eq!(check("SELECT SUM(COUNT(*)) FROM t;"), "aggregate");
+}
+
+#[test]
+fn aggregates_in_values_and_set_are_errors() {
+    assert_eq!((check("INSERT INTO u VALUES (COUNT(*), 1);"), check("UPDATE u SET b = MAX(b);")), ("aggregate".to_string(), "aggregate".to_string()));
+}
+
+#[test]
+fn a_column_that_is_not_grouped_is_an_error() {
+    assert_eq!((check("SELECT s FROM t GROUP BY a;"), check("SELECT a, COUNT(*) FROM t;"), check("SELECT * FROM t GROUP BY a;"), check("SELECT 1 FROM t GROUP BY a ORDER BY s;")), ("aggregate".to_string(), "aggregate".to_string(), "aggregate".to_string(), "aggregate".to_string()));
+}
+
+#[test]
+fn expressions_over_grouped_columns_are_fine() {
+    assert_eq!(check("SELECT a + 1, t.a, SUM(id) FROM t GROUP BY a HAVING a > 1 AND MAX(s) > 'a' ORDER BY a * 2, MIN(id);"), "ok");
+}
+
+#[test]
+fn a_subquery_may_use_only_grouped_columns_of_a_grouped_query() {
+    assert_eq!((check("SELECT (SELECT a) FROM t GROUP BY a;"), check("SELECT (SELECT s) FROM t GROUP BY a;")), ("ok".to_string(), "aggregate".to_string()));
+}
+
+#[test]
+fn an_aggregate_in_a_subquery_belongs_to_the_subquery() {
+    assert_eq!(check("SELECT a FROM t WHERE a = (SELECT MAX(b) FROM u);"), "ok");
+}
+
+#[test]
+fn window_functions_outside_items_and_order_are_errors() {
+    assert_eq!((check("SELECT 1 FROM t WHERE RANK() OVER () = 1;"), check("SELECT 1 FROM t JOIN u ON RANK() OVER () = 1;"), check("SELECT 1 FROM t GROUP BY RANK() OVER ();"), check("SELECT 1 FROM t HAVING RANK() OVER () = 1;")), ("aggregate".to_string(), "aggregate".to_string(), "aggregate".to_string(), "aggregate".to_string()));
+}
+
+#[test]
+fn window_functions_in_values_and_set_are_errors() {
+    assert_eq!((check("INSERT INTO u VALUES (RANK() OVER (), 1);"), check("UPDATE u SET b = RANK() OVER ();")), ("aggregate".to_string(), "aggregate".to_string()));
+}
+
+#[test]
+fn a_window_function_inside_an_aggregate_or_window_is_an_error() {
+    assert_eq!((check("SELECT SUM(RANK() OVER ()) FROM t;"), check("SELECT SUM(RANK() OVER ()) OVER () FROM t;"), check("SELECT RANK() OVER (ORDER BY RANK() OVER ()) FROM t;")), ("aggregate".to_string(), "aggregate".to_string(), "aggregate".to_string()));
+}
+
+#[test]
+fn a_window_in_a_grouped_query_uses_grouped_columns_and_aggregates() {
+    assert_eq!((check("SELECT SUM(COUNT(*)) OVER (PARTITION BY a ORDER BY MAX(id)) FROM t GROUP BY a;"), check("SELECT RANK() OVER (ORDER BY s) FROM t GROUP BY a;")), ("ok".to_string(), "aggregate".to_string()));
+}
+
+#[test]
+fn a_window_function_alone_does_not_group() {
+    assert_eq!(check("SELECT s, COUNT(*) OVER () FROM t;"), "ok");
+}
+
+// ---- error: arity
+
+#[test]
+fn a_wrong_number_of_values_is_an_arity_error() {
+    assert_eq!((check("INSERT INTO u VALUES (1);"), check("INSERT INTO u (b) VALUES (1, 2);"), check("INSERT INTO u SELECT 1;")), ("arity".to_string(), "arity".to_string(), "arity".to_string()));
+}
+
+#[test]
+fn set_operations_need_the_same_number_of_columns() {
+    assert_eq!(check("SELECT 1 UNION SELECT 1, 2;"), "arity");
+}
+
+#[test]
+fn a_subquery_as_a_value_has_one_column() {
+    assert_eq!((check("SELECT (SELECT 1, 2);"), check("SELECT 1 IN (SELECT 1, 2);"), check("SELECT EXISTS (SELECT 1, 2);")), ("arity".to_string(), "arity".to_string(), "ok".to_string()));
+}
+
+#[test]
+fn a_wrong_number_of_arguments_is_an_arity_error() {
+    assert_eq!((check("SELECT LENGTH();"), check("SELECT SUBSTR('a', 1);"), check("SELECT COALESCE(1);"), check("SELECT NULLIF(1);"), check("SELECT COUNT();"), check("SELECT MAX(1, 2);")), ("arity".to_string(), "arity".to_string(), "arity".to_string(), "arity".to_string(), "arity".to_string(), "arity".to_string()));
+}
+
+#[test]
+fn a_wrong_number_of_window_arguments_is_an_arity_error() {
+    assert_eq!((check("SELECT RANK(1) OVER ();"), check("SELECT NTILE() OVER ();"), check("SELECT LAG() OVER ();"), check("SELECT LEAD(1, 1, 1, 1) OVER ();"), check("SELECT SUM() OVER ();")), ("arity".to_string(), "arity".to_string(), "arity".to_string(), "arity".to_string(), "arity".to_string()));
+}
+
+#[test]
+fn an_order_position_out_of_range_is_an_arity_error() {
+    assert_eq!((check("SELECT 1 ORDER BY 2;"), check("SELECT 1 ORDER BY 0;"), check("SELECT 1 UNION SELECT 2 ORDER BY 2;")), ("arity".to_string(), "arity".to_string(), "arity".to_string()));
+}
+
+#[test]
+fn a_column_list_of_the_wrong_length_is_an_arity_error() {
+    assert_eq!((check("WITH w (a, b) AS (SELECT 1) SELECT 1;"), check("CREATE VIEW z (a, b) AS SELECT 1;")), ("arity".to_string(), "arity".to_string()));
+}
+
+// ---- scopes
+
+#[test]
+fn an_inner_name_hides_an_outer_one() {
+    assert_eq!((cols("SELECT (SELECT a FROM (SELECT 'x' AS a) k) FROM t;"), check("SELECT (SELECT t.s FROM u t) FROM t;")), ("?:Text".to_string(), "column".to_string()));
+}
+
+#[test]
+fn a_query_that_uses_an_outer_column_is_correlated() {
+    let got = match bind("SELECT 1 FROM t, (SELECT 1 k) x WHERE a = 1;") {
+        Ok(q) => q.correlated,
+        Err(_) => true,
+    };
+    assert!(!got);
+}
+
+#[test]
+fn with_hides_a_table_and_an_outer_with() {
+    assert_eq!(cols("WITH t AS (SELECT 1 AS p) SELECT *, (WITH t AS (SELECT 'x') SELECT * FROM t) FROM t;"), "p:Int ?:Text");
+}
+
+#[test]
+fn a_name_inside_its_own_query_means_what_it_meant_outside() {
+    assert_eq!(cols("WITH t AS (SELECT s FROM t) SELECT * FROM t;"), "s:Text");
+}
+
+#[test]
+fn a_with_query_is_checked_when_it_is_not_used() {
+    assert_eq!(check("WITH w AS (SELECT nope FROM t) SELECT 1;"), "column");
+}
+
+#[test]
+fn a_view_does_not_see_with_names() {
+    assert_eq!(cols("WITH t AS (SELECT 'x' AS a) SELECT * FROM v;"), "x:Int");
+}
+
+#[test]
+fn a_recursive_step_has_the_types_of_the_first_select() {
+    assert_eq!((check("WITH RECURSIVE r AS (SELECT 1 AS n UNION SELECT n || 'a' FROM r) SELECT 1;"), check("WITH RECURSIVE r AS (SELECT 1 AS n UNION SELECT n, n FROM r) SELECT 1;")), ("type".to_string(), "arity".to_string()));
+}
+
+#[test]
+fn an_order_key_is_first_an_output_name_then_an_input_column() {
+    let got = match bind("SELECT a AS s, s AS k FROM t ORDER BY s, id, 2;") {
+        Ok(q) => q.order,
+        Err(_) => vec![],
+    };
+    assert_eq!(got, vec![0, 2, 1]);
+}
+
+// ---- the way to the rows
+
+#[test]
+fn an_equality_of_two_sources_becomes_a_pair() {
+    assert_eq!(sources("SELECT 1 FROM t, u WHERE a = b;"), "key-1 pairs0 filter0 on0 after0, key-1 pairs1 filter0 on0 after0");
+}
+
+#[test]
+fn an_equality_with_a_unique_column_uses_its_key() {
+    assert_eq!(sources("SELECT 1 FROM t WHERE id = 3 AND a > 1;"), "key0 pairs1 filter1 on0 after0");
+}
+
+#[test]
+fn an_equality_in_a_left_join_becomes_a_pair() {
+    assert_eq!(sources("SELECT 1 FROM t LEFT JOIN u ON a = b AND a > b AND b > 1;"), "key-1 pairs0 filter0 on0 after0, key-1 pairs1 filter1 on1 after0");
+}
+
+#[test]
+fn where_judges_a_left_join_after_it_is_made() {
+    assert_eq!(sources("SELECT 1 FROM t LEFT JOIN u ON a = b WHERE b IS NULL;"), "key-1 pairs0 filter0 on0 after0, key-1 pairs1 filter0 on0 after1");
+}

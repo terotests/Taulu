@@ -1,0 +1,349 @@
+; Window functions: adds a value of each to every row. One sort and one pass per
+; function; a frame is two places that only move forward.
+Import "value.rgr"
+Import "ast.rgr"
+Import "plan.rgr"
+Import "functions.rgr"
+Import "eval.rgr"
+Import "exec.rgr"
+
+; A row in its partition: its place among all rows, and its ORDER BY values.
+class WinRow {
+  def at:int 0
+  def sort:SortRow
+  def env:Env
+  ; the first and the last row with equal keys
+  def peerLo:int 0
+  def peerHi:int 0
+  ; the frame, empty when lo > hi
+  def lo:int 0
+  def hi:int 0
+}
+
+class Partition {
+  def rows:[WinRow]
+}
+
+class Column {
+  def vals:[Value]
+}
+
+class Window {
+  ; The rows followed by the value of each window function.
+  sfn add:[Row] (run:Run wins:[WinPlan] rows:[Row] outer@(optional):Env) {
+    def cols:[Column]
+    for wins w:WinPlan i {
+      push cols (Window.column(run w rows outer))
+    }
+    def out:[Row]
+    for rows r:Row j {
+      def made:Row (new Row)
+      for r.v v:Value k {
+        push made.v v
+      }
+      push out made
+    }
+    ; column by column: Rust copies `c` with its values each time round the outer loop
+    for cols c:Column k2 {
+      for out made:Row j {
+        push made.v (itemAt c.vals j)
+      }
+    }
+    return out
+  }
+
+  ; The values of one function, in the order of the rows.
+  sfn column:Column (run:Run w:WinPlan rows:[Row] outer@(optional):Env) {
+    def col:Column (new Column)
+    for rows r:Row i {
+      push col.vals (Val.nul())
+    }
+    def parts:[Partition] (Window.partitions(run w rows outer))
+    for parts p:Partition j {
+      if (run.error == "") {
+        def sorted:Partition (Window.ordered(w p))
+        Window.setPeers(w sorted)
+        Window.setFrames(w sorted)
+        def vals:[Value] (Window.values(run w sorted))
+        for sorted.rows wr:WinRow k {
+          set_at col.vals wr.at (itemAt vals k)
+        }
+      }
+    }
+    return col
+  }
+
+  sfn partitions:[Partition] (run:Run w:WinPlan rows:[Row] outer@(optional):Env) {
+    def parts:[Partition]
+    def places:[string:int]
+    for rows r:Row i {
+      def wr:WinRow (new WinRow)
+      def env:Env (Exec.envFor(r outer))
+      def sr:SortRow (new SortRow)
+      def vals:[Value]
+      for w.parts e:PExpr j {
+        push vals (Evaluator.value(run e env))
+      }
+      for w.order o:OrderPlan j2 {
+        def oe:PExpr (unwrap o.e)
+        push sr.keys (Evaluator.value(run oe env))
+      }
+      wr.at = i
+      wr.env = env
+      wr.sort = sr
+      def key:string (Val.rowKey(vals))
+      if (false == (has places key)) {
+        set places key (array_length parts)
+        push parts (new Partition)
+      }
+      def at:int (unwrap (get places key))
+      def p:Partition (itemAt parts at)
+      push p.rows wr
+    }
+    return parts
+  }
+
+  sfn ordered:Partition (w:WinPlan p:Partition) {
+    if ((array_length w.order) == 0) { return p }
+    def order:[OrderPlan] w.order
+    def out:Partition (new Partition)
+    out.rows = (Window.sorted(p.rows order))
+    return out
+  }
+  sfn sorted:[WinRow] (rows:[WinRow] order:[OrderPlan]) {
+    return (sort rows (fn:int (a:WinRow b:WinRow) {
+      return Window.compare(a b order)
+    }))
+  }
+  sfn compare:int (a:WinRow b:WinRow order:[OrderPlan]) {
+    def x:SortRow (unwrap a.sort)
+    def y:SortRow (unwrap b.sort)
+    return Exec.compareKeys(x y order)
+  }
+
+  sfn setPeers:void (w:WinPlan p:Partition) {
+    def n:int (array_length p.rows)
+    def lo:int 0
+    while (lo < n) {
+      def a:WinRow (itemAt p.rows lo)
+      def hi:int lo
+      def more:boolean true
+      while (more && ((hi + 1) < n)) {
+        def b:WinRow (itemAt p.rows (hi + 1))
+        more = (Window.compare(a b w.order) == 0)
+        if more { hi = (hi + 1) }
+      }
+      def k:int lo
+      while (k <= hi) {
+        def c:WinRow (itemAt p.rows k)
+        c.peerLo = lo
+        c.peerHi = hi
+        k = (k + 1)
+      }
+      lo = (hi + 1)
+    }
+  }
+
+  ; The place of a bound for row i of n.
+  sfn bound:int (kind:int k:int i:int n:int) {
+    switch kind {
+      case 0 { return 0 }
+      case 1 { return (i - k) }
+      case 2 { return i }
+      case 3 { return (i + k) }
+    }
+    return (n - 1)
+  }
+
+  sfn setFrames:void (w:WinPlan p:Partition) {
+    def n:int (array_length p.rows)
+    for p.rows r:WinRow i {
+      r.lo = (Window.bound(w.loKind w.loN i n))
+      r.hi = (Window.bound(w.hiKind w.hiN i n))
+      if w.toPeers { r.hi = r.peerHi }
+      if (r.lo < 0) { r.lo = 0 }
+      if (r.hi >= n) { r.hi = (n - 1) }
+    }
+  }
+
+  ; ---- the functions, over one partition in order ----
+
+  sfn values:[Value] (run:Run w:WinPlan p:Partition) {
+    switch w.op {
+      case Op.RowNumber { return Window.ranks(w p) }
+      case Op.Rank { return Window.ranks(w p) }
+      case Op.DenseRank { return Window.ranks(w p) }
+      case Op.Ntile { return Window.tiles(w p) }
+      case Op.Lag { return Window.shifted(run w p -1) }
+      case Op.Lead { return Window.shifted(run w p 1) }
+      case Op.FirstValue { return Window.edges(run w p) }
+      case Op.LastValue { return Window.edges(run w p) }
+      case Op.Min { return Window.extremes(run w p) }
+      case Op.Max { return Window.extremes(run w p) }
+    }
+    return Window.sums(run w p)
+  }
+
+  sfn inputs:[Value] (run:Run w:WinPlan p:Partition) {
+    def out:[Value]
+    if ((array_length w.args) == 0) { return out }
+    def e:PExpr (itemAt w.args 0)
+    for p.rows r:WinRow i {
+      def env:Env (unwrap r.env)
+      push out (Evaluator.value(run e env))
+    }
+    return out
+  }
+
+  ; The integer literal at place i of the arguments, 1 when it is left out.
+  sfn literal:int (w:WinPlan i:int) {
+    if (i >= (array_length w.args)) { return 1 }
+    def e:PExpr (itemAt w.args i)
+    def v:Value (unwrap e.value)
+    return v.i
+  }
+
+  sfn ranks:[Value] (w:WinPlan p:Partition) {
+    def out:[Value]
+    def dense:int 0
+    for p.rows r:WinRow i {
+      if (r.peerLo == i) { dense = (dense + 1) }
+      def n:int (i + 1)
+      if (w.op == Op.Rank) { n = (r.peerLo + 1) }
+      if (w.op == Op.DenseRank) { n = dense }
+      push out (Val.int(n))
+    }
+    return out
+  }
+
+  sfn tiles:[Value] (w:WinPlan p:Partition) {
+    def out:[Value]
+    def k:int (Window.literal(w 0))
+    def n:int (array_length p.rows)
+    def size:int (Funcs.quot(n k))
+    def larger:int (n - (size * k))
+    def tile:int 1
+    def left:int size
+    if (larger > 0) { left = (size + 1) }
+    for p.rows r:WinRow i {
+      if (left == 0) {
+        tile = (tile + 1)
+        left = size
+        if (tile <= larger) { left = (size + 1) }
+      }
+      push out (Val.int(tile))
+      left = (left - 1)
+    }
+    return out
+  }
+
+  ; LAG and LEAD
+  sfn shifted:[Value] (run:Run w:WinPlan p:Partition sign:int) {
+    def out:[Value]
+    def vals:[Value] (Window.inputs(run w p))
+    def n:int (array_length vals)
+    def by:int (Window.literal(w 1))
+    for p.rows r:WinRow i {
+      def at:int (i + (sign * by))
+      if ((at >= 0) && (at < n)) {
+        push out (itemAt vals at)
+      } {
+        if ((array_length w.args) > 2) {
+          def d:PExpr (itemAt w.args 2)
+          def env:Env (unwrap r.env)
+          push out (Evaluator.value(run d env))
+        } {
+          push out (Val.nul())
+        }
+      }
+    }
+    return out
+  }
+
+  ; FIRST_VALUE and LAST_VALUE
+  sfn edges:[Value] (run:Run w:WinPlan p:Partition) {
+    def out:[Value]
+    def vals:[Value] (Window.inputs(run w p))
+    for p.rows r:WinRow i {
+      if (r.lo > r.hi) {
+        push out (Val.nul())
+      } {
+        def at:int r.lo
+        if (w.op == Op.LastValue) { at = r.hi }
+        push out (itemAt vals at)
+      }
+    }
+    return out
+  }
+
+  ; COUNT, SUM and AVG: differences of running totals.
+  sfn sums:[Value] (run:Run w:WinPlan p:Partition) {
+    def out:[Value]
+    def vals:[Value] (Window.inputs(run w p))
+    def counts:[int]
+    def totals:[int]
+    def count:int 0
+    def total:int 0
+    push counts 0
+    push totals 0
+    for p.rows r:WinRow i {
+      if (w.op == Op.CountStar) {
+        count = (count + 1)
+      } {
+        def v:Value (itemAt vals i)
+        if (v.kind != 0) {
+          count = (count + 1)
+          total = (total + v.i)
+        }
+      }
+      push counts count
+      push totals total
+    }
+    for p.rows r2:WinRow i2 {
+      def st:AggState (new AggState)
+      if (r2.lo <= r2.hi) {
+        st.count = ((itemAt counts (r2.hi + 1)) - (itemAt counts r2.lo))
+        st.sum = ((itemAt totals (r2.hi + 1)) - (itemAt totals r2.lo))
+      }
+      push out (Exec.result(w.op st))
+    }
+    return out
+  }
+
+  ; MIN and MAX: `queue` has the places that can still be the best one, best
+  ; first; both ends of the frame only move forward.
+  sfn extremes:[Value] (run:Run w:WinPlan p:Partition) {
+    def out:[Value]
+    def vals:[Value] (Window.inputs(run w p))
+    def queue:[int]
+    def head:int 0
+    def taken:int 0
+    for p.rows r:WinRow i {
+      while (taken <= r.hi) {
+        def v:Value (itemAt vals taken)
+        if (v.kind != 0) {
+          def worse:boolean true
+          while (worse && ((array_length queue) > head)) {
+            def last:Value (itemAt vals (itemAt queue ((array_length queue) - 1)))
+            def c:int (Val.cmp(v last))
+            worse = (((w.op == Op.Min) && (c <= 0)) || ((w.op == Op.Max) && (c >= 0)))
+            if worse { removeLast queue }
+          }
+          push queue taken
+        }
+        taken = (taken + 1)
+      }
+      def dropping:boolean true
+      while (dropping && (head < (array_length queue))) {
+        dropping = ((itemAt queue head) < r.lo)
+        if dropping { head = (head + 1) }
+      }
+      if ((head < (array_length queue)) && (r.lo <= r.hi)) {
+        push out (itemAt vals (itemAt queue head))
+      } {
+        push out (Val.nul())
+      }
+    }
+    return out
+  }
+}

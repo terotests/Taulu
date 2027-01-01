@@ -1,0 +1,522 @@
+; A checked query, ready to run, the state of running it, and the choice of the
+; order in which its sources are joined.
+Import "value.rgr"
+Import "ast.rgr"
+Import "catalog.rgr"
+
+; A bound expression. Col is place `idx` in the row of the query `up` levels out.
+; Case and CaseOf keep the layout of ast.Expr.
+class PExpr {
+  def kind:EK EK.Const
+  def op:Op Op.None
+  def ty:int 0
+  def value:Value
+  def up:int 0
+  def idx:int 0
+  def args:[PExpr]
+  def hasElse:boolean false
+  def query@(optional):QueryPlan
+  ; while binding: the source and the column a Col came from, and whether it is
+  ; evaluated on the row of that source alone
+  def src:int -1
+  def col:int -1
+  def local:boolean false
+  ; Scalar: the value, when it is the same for every row
+  def ready:boolean false
+  ; InQuery: the members, likewise
+  def members@(optional):Members
+}
+
+class Members {
+  def keys:[string:boolean]
+  def count:int 0
+  def hasNull:boolean false
+}
+
+class HashTable {
+  def lists:[string:RowList]
+}
+
+; What kind of source: 0 table, 1 query, 2 WITH name, 3 the new rows of a
+; recursive WITH name.
+class SourcePlan {
+  def kind:int 0
+  def table@(optional):Table
+  def query@(optional):QueryPlan
+  def cte@(optional):CtePlan
+  def width:int 0
+  def left:boolean false
+  ; gives the same rows all through the statement
+  def stable:boolean true
+  ; conditions on the row of this source alone
+  def filters:[PExpr]
+  ; probe[i] (over the sources before) = build[i] (over this source alone)
+  def probe:[PExpr]
+  def build:[PExpr]
+  ; which of them is a UNIQUE column of a table, and the column
+  def uniqueKey:int -1
+  def uniqueCol:int -1
+  ; the rest of ON for LEFT JOIN, and the conditions of WHERE after the join
+  def match:[PExpr]
+  def after:[PExpr]
+  ; kept between runs when stable
+  def runs:int 0
+  def rows@(optional):RowList
+  def hash@(optional):HashTable
+}
+
+class AggPlan {
+  def op:Op Op.CountStar
+  def arg@(optional):PExpr
+  def distinct:boolean false
+}
+
+class OrderPlan {
+  ; an output column, or -1 and an expression
+  def out:int -1
+  def e@(optional):PExpr
+  def desc:boolean false
+}
+
+class WinPlan {
+  def op:Op Op.RowNumber
+  def args:[PExpr]
+  def parts:[PExpr]
+  def order:[OrderPlan]
+  def loKind:int 0
+  def loN:int 0
+  def hiKind:int 4
+  def hiN:int 0
+  ; up to the last peer of the current row
+  def toPeers:boolean false
+}
+
+; Sources in the order they are joined. A grouped query goes on with rows of
+; the group keys followed by the aggregates; window values are put after those.
+class SelectPlan {
+  def sources:[SourcePlan]
+  def filters:[PExpr]
+  def grouped:boolean false
+  def keys:[PExpr]
+  def aggs:[AggPlan]
+  def having@(optional):PExpr
+  def wins:[WinPlan]
+  def items:[PExpr]
+  def distinct:boolean false
+}
+
+class QueryPlan {
+  def names:[string]
+  def types:[int]
+  def selects:[SelectPlan]
+  def ops:[SetOpRef]
+  def order:[OrderPlan]
+  def limit:int -1
+  def offset:int 0
+  ; uses a column of an enclosing query
+  def correlated:boolean false
+  def done:boolean false
+  def rows:[Row]
+}
+
+class CtePlan {
+  def first:QueryPlan
+  def step@(optional):QueryPlan
+  def all:boolean false
+  def done:boolean false
+  def rows:[Row]
+  ; the new rows that the recursive name stands for now
+  def fresh:[Row]
+}
+
+class PExprList {
+  def items:[PExpr]
+}
+
+; places[i] is the column of the i-th value.
+class InsertPlan {
+  def table:Table
+  def places:[int]
+  def rows:[PExprList]
+  def query@(optional):QueryPlan
+}
+
+; UPDATE and DELETE: `rows` finds the rows.
+class ChangePlan {
+  def table:Table
+  def rows:SelectPlan
+  def cols:[int]
+  def sets:[PExpr]
+}
+
+; ---- running ----
+
+; The row of a query and of the queries around it.
+class Env {
+  def row:Row
+  def outer@(optional):Env
+}
+
+; "" or the error that stopped the statement.
+class Run {
+  def error:string ""
+}
+
+; ---- while binding ----
+
+; A source of FROM with the names and types of its columns.
+class Bound {
+  def name:string ""
+  def cols:[string]
+  def types:[int]
+  def plan:SourcePlan
+}
+
+; A name of WITH; `outer` is the name visible before it.
+class CteDef {
+  def name:string ""
+  def cols:[string]
+  def types:[int]
+  def plan:CtePlan
+  ; inside the step of its own recursive query
+  def working:boolean false
+  def outer@(optional):CteDef
+}
+
+; What an expression can see: the sources of one SELECT and the scopes around it.
+class Scope {
+  def parent@(optional):Scope
+  def ctes@(optional):CteDef
+  def sources:[Bound]
+  ; the group keys are set and columns have to be among them
+  def grouped:boolean false
+  def keys:[PExpr]
+  def allowAgg:boolean false
+  def allowWin:boolean false
+  def aggs:[AggPlan]
+  def wins:[WinPlan]
+  def winRefs:[PExpr]
+  ; every Col of this scope, for the places that JoinPlanner decides
+  def refs:[PExpr]
+  ; counters: columns of enclosing queries, subqueries
+  def outerUses:int 0
+  def subqueries:int 0
+  ; what the last lookup found wrong, "" when nothing
+  def error:string ""
+
+  sfn place:PExpr (src:int col:int ty:int) {
+    def e:PExpr (new PExpr)
+    e.kind = EK.Col
+    e.src = src
+    e.col = col
+    e.ty = ty
+    return e
+  }
+
+  ; Column `col` of source `src` of this scope, seen from `up` levels in.
+  fn ref:PExpr (src:int col:int up:int) {
+    def b:Bound (itemAt sources src)
+    def e:PExpr (Scope.place(src col (itemAt b.types col)))
+    e.up = up
+    if (false == grouped) {
+      push refs e
+      return e
+    }
+    def at:int -1
+    for keys k:PExpr i {
+      if ((k.up == 0) && ((k.src == src) && (k.col == col))) { at = i }
+    }
+    if (at < 0) { error = "aggregate" }
+    e.idx = at
+    return e
+  }
+
+  ; A column by its name, here or in a scope around.
+  fn column:PExpr (e:Expr) {
+    def s:Scope this
+    def up:int 0
+    def searching:boolean true
+    while searching {
+      def src:int -1
+      def col:int -1
+      def hits:int 0
+      def named:int 0
+      for s.sources b:Bound i {
+        if ((e.qual == "") || (e.qual == b.name)) {
+          named = (named + 1)
+          for b.cols c:string j {
+            if (c == e.name) {
+              hits = (hits + 1)
+              src = i
+              col = j
+            }
+          }
+        }
+      }
+      if (hits == 1) {
+        def p:PExpr (s.ref(src col up))
+        def problem:string s.error
+        if (problem != "") { error = problem }
+        return p
+      }
+      if ((hits > 1) || ((e.qual != "") && (named > 0))) {
+        error = "column"
+        return (new PExpr)
+      }
+      s.outerUses = (s.outerUses + 1)
+      up = (up + 1)
+      if (null? s.parent) {
+        searching = false
+      } {
+        def outer:Scope (unwrap s.parent)
+        s = outer
+      }
+    }
+    error = "table"
+    if (e.qual == "") { error = "column" }
+    return (new PExpr)
+  }
+
+  ; The names of the output columns of this SELECT.
+  fn outputNames:[string] (sel:Select) {
+    def names:[string]
+    for sel.items it:SelItem i {
+      if it.star {
+        for sources b:Bound k {
+          if ((it.qual == "") || (it.qual == b.name)) {
+            for b.cols c:string j {
+              push names c
+            }
+          }
+        }
+      } {
+        def e:Expr (unwrap it.e)
+        def n:string it.alias
+        if (n == "") {
+          n = "?"
+          if (e.kind == EK.Col) { n = e.name }
+        }
+        push names n
+      }
+    }
+    return names
+  }
+}
+
+; A condition joined by AND. Its columns are refs[start .. stop); for an equality
+; the left side ends at mid. `on` is the source whose LEFT JOIN it belongs to.
+class Conjunct {
+  def e:PExpr
+  def equal:boolean false
+  def start:int 0
+  def mid:int 0
+  def stop:int 0
+  ; the sides use outer columns or subqueries
+  def leftFree:boolean true
+  def rightFree:boolean true
+  def hasSub:boolean false
+  def hasOuter:boolean false
+  def on:int -1
+  def used:boolean false
+}
+
+; Chooses the order of the sources and where each condition is checked.
+class JoinPlanner {
+  def scope:Scope
+  def conjuncts:[Conjunct]
+  def placed:[boolean]
+  def order:[int]
+
+  ; Do all columns refs[a .. b) belong to placed sources or to k?
+  fn covered:boolean (a:int b:int k:int) {
+    def i:int a
+    while (i < b) {
+      def r:PExpr (itemAt scope.refs i)
+      if (r.src != k) {
+        if (false == (itemAt placed r.src)) { return false }
+      }
+      i = (i + 1)
+    }
+    return true
+  }
+  ; Are there columns in refs[a .. b), all of source k?
+  fn only:boolean (a:int b:int k:int) {
+    def i:int a
+    while (i < b) {
+      def r:PExpr (itemAt scope.refs i)
+      if (r.src != k) { return false }
+      i = (i + 1)
+    }
+    return (b > a)
+  }
+  fn setLocal:void (a:int b:int) {
+    def i:int a
+    while (i < b) {
+      def r:PExpr (itemAt scope.refs i)
+      r.local = true
+      i = (i + 1)
+    }
+  }
+
+  fn isLeft:boolean (k:int) {
+    def b:Bound (itemAt scope.sources k)
+    def sp:SourcePlan (unwrap b.plan)
+    return sp.left
+  }
+
+  ; 1 or 2: the left or right side is over source k alone and the other one over
+  ; the placed sources, so k can be found by a key. 0: neither.
+  fn keySide:int (c:Conjunct k:int) {
+    if (c.used || (false == c.equal)) { return 0 }
+    def home:int -1
+    if (this.isLeft(k)) { home = k }
+    if (c.on != home) { return 0 }
+    if (c.leftFree && (this.only(c.start c.mid k) && this.covered(c.mid c.stop -1))) { return 1 }
+    if (c.rightFree && (this.only(c.mid c.stop k) && this.covered(c.start c.mid -1))) { return 2 }
+    return 0
+  }
+
+  fn side:PExpr (c:Conjunct which:int) {
+    def e:PExpr (unwrap c.e)
+    return (itemAt e.args (which - 1))
+  }
+
+  ; The UNIQUE table column that an expression over source k is, or -1.
+  fn uniqueColumn:int (e:PExpr k:int) {
+    def b:Bound (itemAt scope.sources k)
+    def sp:SourcePlan (unwrap b.plan)
+    if ((e.kind != EK.Col) || (null? sp.table)) { return -1 }
+    def t:Table (unwrap sp.table)
+    def c:ColDef (itemAt t.cols e.col)
+    if c.unique { return e.col }
+    return -1
+  }
+
+  ; How good it is to take source k next.
+  fn score:int (k:int) {
+    def b:Bound (itemAt scope.sources k)
+    def sp:SourcePlan (unwrap b.plan)
+    def best:int 0
+    if ((sp.kind == 3) && ((array_length order) == 0)) { return 100 }
+    for conjuncts c:Conjunct i {
+      def w:int (this.keySide(c k))
+      def s:int 0
+      if (w > 0) {
+        def constant:boolean (c.mid == c.start)
+        if (w == 1) { constant = (c.stop == c.mid) }
+        s = 40
+        if constant { s = 30 }
+        if (this.uniqueColumn(this.side(c w) k) >= 0) { s = (s + 15) }
+      } {
+        if (this.only(c.start c.stop k)) { s = 10 }
+      }
+      if (s > best) { best = s }
+    }
+    return best
+  }
+
+  fn place:void (k:int) {
+    def b:Bound (itemAt scope.sources k)
+    def sp:SourcePlan (unwrap b.plan)
+    def n:int (array_length conjuncts)
+    def i:int 0
+    while (i < n) {
+      def c:Conjunct (itemAt conjuncts i)
+      if (false == c.used) { this.assign(c k sp) }
+      i = (i + 1)
+    }
+    set_at placed k true
+    push order k
+  }
+
+  fn assign:void (c:Conjunct k:int sp:SourcePlan) {
+    def e:PExpr (unwrap c.e)
+    def w:int (this.keySide(c k))
+    if (w > 0) {
+      def own:PExpr (this.side(c w))
+      def u:int (this.uniqueColumn(own k))
+      if ((u >= 0) && (sp.uniqueKey < 0)) {
+        sp.uniqueKey = (array_length sp.build)
+        sp.uniqueCol = u
+      }
+      push sp.build own
+      push sp.probe (this.side(c (3 - w)))
+      if (w == 1) { this.setLocal(c.start c.mid) } { this.setLocal(c.mid c.stop) }
+      c.used = true
+      return
+    }
+    def home:int -1
+    if sp.left { home = k }
+    if ((c.on == home) && (this.only(c.start c.stop k) && ((c.hasSub || c.hasOuter) == false))) {
+      push sp.filters e
+      this.setLocal(c.start c.stop)
+      c.used = true
+      return
+    }
+    if (c.on == k) {
+      push sp.match e
+      c.used = true
+      return
+    }
+    if ((c.on < 0) && ((c.hasSub == false) && this.covered(c.start c.stop k))) {
+      push sp.after e
+      c.used = true
+    }
+  }
+
+  ; Fills in sources and filters, and the places of all columns of the scope.
+  fn run:void (sel:SelectPlan) {
+    def n:int (array_length scope.sources)
+    def firstLeft:int n
+    def i:int (n - 1)
+    while (i >= 0) {
+      push placed false
+      if (this.isLeft(i)) { firstLeft = i }
+      i = (i - 1)
+    }
+    while ((array_length order) < n) {
+      def pick:int (array_length order)
+      if (pick < firstLeft) {
+        def best:int -1
+        def k:int 0
+        while (k < firstLeft) {
+          if (false == (itemAt placed k)) {
+            def s:int (this.score(k))
+            if (s > best) {
+              best = s
+              pick = k
+            }
+          }
+          k = (k + 1)
+        }
+      }
+      this.place(pick)
+    }
+    def offsets:[int]
+    for scope.sources any:Bound i2 {
+      push offsets 0
+    }
+    def width:int 0
+    for order o:int i3 {
+      def b:Bound (itemAt scope.sources o)
+      def sp:SourcePlan (unwrap b.plan)
+      set_at offsets o width
+      width = (width + sp.width)
+      push sel.sources sp
+    }
+    for conjuncts c:Conjunct i4 {
+      if (false == c.used) {
+        def e:PExpr (unwrap c.e)
+        push sel.filters e
+      }
+    }
+    for scope.refs r:PExpr i5 {
+      r.idx = r.col
+      if (false == r.local) { r.idx = (r.col + (itemAt offsets r.src)) }
+    }
+    if sel.grouped { width = ((array_length scope.keys) + (array_length scope.aggs)) }
+    for scope.winRefs w:PExpr i6 {
+      w.idx = (width + i6)
+    }
+  }
+}

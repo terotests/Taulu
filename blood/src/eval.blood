@@ -1,0 +1,195 @@
+/// The value of a bound expression for a row.
+namespace taulu
+
+/// The values of a subquery after IN.
+pub struct InSet { set: RowSet, has_null: bool }
+
+/// Rows of one source by the values of their keys; rows with a NULL key are left out.
+pub struct ScanIndex { table: HashTable, keys: Vec<Value>, ids: Vec<u32> }
+
+/// What a running statement keeps: the rows of the enclosing queries, the results of the
+/// subqueries that run once, and the indexes built for sources that are read again and again.
+pub struct Run {
+    outer: Vec<Vec<Value>>
+    values: Vec<Option<Value>>
+    sets: Vec<Option<InSet>>
+    indexes: Vec<Option<ScanIndex>>
+    scanned: Vec<bool>
+}
+
+pub fn Run.new(c: Common) -> Run {
+    let r = Run { outer: [], values: [], sets: [], indexes: [], scanned: [] }
+    for _ in 0..c.subs {
+        r.values.push(.None)
+        r.sets.push(.None)
+    }
+    for _ in 0..c.scans {
+        r.indexes.push(.None)
+        r.scanned.push(false)
+    }
+    r
+}
+
+/// The value of a column or a literal without copying it.
+priv fn peek(e: Expr, row: [Value]) -> Option<view Value> from { e, row } {
+    match e {
+        .Col(i) => .Some(row[i])
+        .Lit(v) => .Some(v)
+        _ => .None
+    }
+}
+
+priv fn compare_op(op: Op, a: Value, b: Value) -> Value {
+    if is_null(a) || is_null(b) { return .Null }
+    from_bool(match op {
+        .Eq => a == b
+        .Ne => a != b
+        .Lt => compare(a, b) is .Less
+        .Le => !(compare(a, b) is .Greater)
+        .Gt => compare(a, b) is .Greater
+        _ => !(compare(a, b) is .Less)
+    })
+}
+
+pub fn apply(op: Op, a: Value, b: Value) -> Value {
+    match op {
+        .Add => add(a, b)
+        .Sub => subtract(a, b)
+        .Mul => multiply(a, b)
+        .Div => divide(a, b)
+        .Rem => remainder(a, b)
+        .Concat => concat(a, b)
+        .Like => like(a, b)
+        .And => logic_and(a, b)
+        .Or => logic_or(a, b)
+        _ => compare_op(op, a, b)
+    }
+}
+
+pub fn eval(e: Expr, row: [Value], db: Catalog, mut run: Run) -> Value fails { SqlError } {
+    match e {
+        .Lit(v) => v.clone()
+        .Col(i) => row[i].clone()
+        .Outer { depth, slot } => run.outer[run.outer.len() - depth.to_u64()][slot].clone()
+        .Neg(a) => negate(eval(a, row, db, mut run)?)
+        .Not(a) => logic_not(eval(a, row, db, mut run)?)
+        .Bin { op, a, b } => {
+            if peek(a, row) is .Some(x) {
+                if peek(b, row) is .Some(y) { return apply(op, x, y) }
+            }
+            let x = eval(a, row, db, mut run)?
+            if op == .And && x is .Int(i) && i == 0 { return .Int(0) }
+            if op == .Or && passes(x) { return .Int(1) }
+            if peek(b, row) is .Some(y) { return apply(op, x, y) }
+            let y = eval(b, row, db, mut run)?
+            apply(op, x, y)
+        }
+        .IsNull(a) => from_bool(is_null(eval(a, row, db, mut run)?))
+        .InList { e: a, list } => {
+            let x = eval(a, row, db, mut run)?
+            let unknown = is_null(x)
+            for m in list {
+                let y = eval(m, row, db, mut run)?
+                if is_null(y) { unknown = true } else if x == y { return .Int(1) }
+            }
+            if unknown { .Null } else { .Int(0) }
+        }
+        .InQuery { e: a, sub } => {
+            let x = eval(a, row, db, mut run)?
+            if sub.correlated { return is_member(x, query_set(sub, row, db, mut run)?) }
+            if run.sets[sub.id] is .None {
+                let set = query_set(sub, row, db, mut run)?
+                run.sets[sub.id] = .Some(set)
+            }
+            if run.sets[sub.id] is .Some(set) { is_member(x, set) } else { .Null }
+        }
+        .Between { e: a, lo, hi } => {
+            let x = eval(a, row, db, mut run)?
+            let l = compare_op(.Ge, x, eval(lo, row, db, mut run)?)
+            logic_and(l, compare_op(.Le, x, eval(hi, row, db, mut run)?))
+        }
+        .Case { subject, whens, other } => {
+            let x: Value = if subject.is_empty() { .Null } else { eval(subject[0], row, db, mut run)? }
+            for w in whens {
+                let c = eval(w.cond, row, db, mut run)?
+                let hit = if subject.is_empty() { passes(c) } else { !is_null(x) && x == c }
+                if hit { return eval(w.result, row, db, mut run)? }
+            }
+            if other.is_empty() { .Null } else { eval(other[0], row, db, mut run)? }
+        }
+        .Scalar(sub) => {
+            if !sub.correlated && run.values[sub.id] is .Some(v) { return v.clone() }
+            let rows = sub_rows(sub, row, db, mut run, std.u64.MAX)?
+            if rows.len() > 1 { fail SqlError { kind: .Cardinality } }
+            let v: Value = if rows.is_empty() { .Null } else { rows[0][0].clone() }
+            if !sub.correlated { run.values[sub.id] = .Some(v.clone()) }
+            v
+        }
+        .Exists(sub) => {
+            if !sub.correlated && run.values[sub.id] is .Some(v) { return v.clone() }
+            let v = from_bool(!sub_rows(sub, row, db, mut run, 1)?.is_empty())
+            if !sub.correlated { run.values[sub.id] = .Some(v.clone()) }
+            v
+        }
+        .Call { func, args } => call(func, args, row, db, mut run)?
+    }
+}
+
+/// The rows of a subquery for the row of the query around it; `enough` rows will do.
+priv fn sub_rows(sub: Sub, row: [Value], db: Catalog, mut run: Run, enough: u64) -> Vec<Vec<Value>> fails { SqlError } {
+    run.outer.push(if sub.correlated { row.to_vec() } else { [] })
+    let rows = run_query(sub.q.view(), db, mut run, enough)?
+    run.outer.truncate(run.outer.len() - 1)
+    rows
+}
+
+priv fn query_set(sub: Sub, row: [Value], db: Catalog, mut run: Run) -> InSet fails { SqlError } {
+    let out = InSet { set: RowSet.new(1), has_null: false }
+    for r in move sub_rows(sub, row, db, mut run, std.u64.MAX)? {
+        if is_null(r[0]) { out.has_null = true }
+        let _ = out.set.insert(r)
+    }
+    out
+}
+
+/// `x IN set`: over no rows it is 0 even for NULL.
+pub fn is_member(x: Value, s: InSet) -> Value {
+    if s.set.rows.is_empty() { return .Int(0) }
+    if is_null(x) { return .Null }
+    if s.set.find([x.clone()]).is_some() { return .Int(1) }
+    if s.has_null { .Null } else { .Int(0) }
+}
+
+priv fn call(func: Func, args: Vec<Expr>, row: [Value], db: Catalog, mut run: Run) -> Value fails { SqlError } {
+    let x = eval(args[0], row, db, mut run)?
+    match func {
+        .Length => length(x)
+        .Upper => upper(x)
+        .Lower => lower(x)
+        .Abs => absolute(x)
+        .Substr => {
+            let start = eval(args[1], row, db, mut run)?
+            substr(x, start, eval(args[2], row, db, mut run)?)
+        }
+        .Coalesce => {
+            let i: u64 = 1
+            while is_null(x) && i < args.len() {
+                x = eval(args[i], row, db, mut run)?
+                i += 1
+            }
+            x
+        }
+        .Nullif => {
+            let y = eval(args[1], row, db, mut run)?
+            if !is_null(x) && x == y { .Null } else { x }
+        }
+    }
+}
+
+/// Whether `row` passes all of `conds`.
+pub fn passes_all(conds: Vec<Expr>, row: [Value], db: Catalog, mut run: Run) -> bool fails { SqlError } {
+    for c in conds {
+        if !passes(eval(c, row, db, mut run)?) { return false }
+    }
+    true
+}

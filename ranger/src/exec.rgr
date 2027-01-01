@@ -1,0 +1,543 @@
+; Running a query: sources and joins, filter, groups and aggregates, set
+; operations, WITH, order and limit. After an error (Run.error) the loops stop
+; early and the rows mean nothing.
+Import "value.rgr"
+Import "ast.rgr"
+Import "catalog.rgr"
+Import "plan.rgr"
+Import "eval.rgr"
+Import "window.rgr"
+
+; A row of the result with the values of its ORDER BY expressions.
+class SortRow {
+  def row:Row
+  def keys:[Value]
+}
+
+class SortRows {
+  def items:[SortRow]
+}
+
+class AggState {
+  def count:int 0
+  def sum:int 0
+  def best@(optional):Value
+  def seen:[string:boolean]
+}
+
+class Group {
+  def keys:[Value]
+  def states:[AggState]
+}
+
+class Exec {
+  sfn envFor:Env (row:Row outer@(optional):Env) {
+    def e:Env (new Env)
+    e.row = row
+    e.outer = outer
+    return e
+  }
+
+  ; ---- queries ----
+
+  ; The rows of a query; the caller looks at no more than `need` of them (-1: all).
+  ; A query without outer columns runs once.
+  sfn query:[Row] (run:Run q:QueryPlan outer@(optional):Env need:int) {
+    if q.done { return q.rows }
+    def most:int need
+    if ((q.limit >= 0) && ((need < 0) || (q.limit < need))) { most = q.limit }
+    if (most >= 0) { most = (most + q.offset) }
+    def rows:SortRows (Exec.combined(run q outer most))
+    def sorted:[SortRow] rows.items
+    if ((array_length q.order) > 0) { sorted = (Exec.sorted(rows.items q.order)) }
+    def stop:int (array_length sorted)
+    if ((q.limit >= 0) && ((q.offset + q.limit) < stop)) { stop = (q.offset + q.limit) }
+    def out:[Row]
+    def i:int q.offset
+    while (i < stop) {
+      def sr:SortRow (itemAt sorted i)
+      push out (unwrap sr.row)
+      i = (i + 1)
+    }
+    if (false == q.correlated) {
+      q.rows = out
+      q.done = true
+    }
+    return out
+  }
+
+  ; The selects joined by the set operations, before ORDER BY and LIMIT.
+  sfn combined:SortRows (run:Run q:QueryPlan outer@(optional):Env most:int) {
+    def n:int (array_length q.selects)
+    def first:SelectPlan (itemAt q.selects 0)
+    if (n == 1) {
+      if ((array_length q.order) > 0) { return Exec.select(run first q.order outer -1) }
+      return Exec.select(run first q.order outer most)
+    }
+    def noOrder:[OrderPlan]
+    def acc:SortRows (Exec.select(run first noOrder outer -1))
+    def i:int 1
+    while ((i < n) && (run.error == "")) {
+      def sel:SelectPlan (itemAt q.selects i)
+      def op:SetOpRef (itemAt q.ops (i - 1))
+      def right:SortRows (Exec.select(run sel noOrder outer -1))
+      acc = (Exec.setOperation(op.op acc right))
+      i = (i + 1)
+    }
+    for acc.items sr:SortRow j {
+      def r:Row (unwrap sr.row)
+      def keys:[Value]
+      for q.order o:OrderPlan k {
+        push keys (itemAt r.v o.out)
+      }
+      sr.keys = keys
+    }
+    return acc
+  }
+
+  sfn setOperation:SortRows (op:SetOp a:SortRows b:SortRows) {
+    if ((op == SetOp.Union) || (op == SetOp.UnionAll)) {
+      def all:SortRows (new SortRows)
+      for a.items x:SortRow i {
+        push all.items x
+      }
+      for b.items y:SortRow i2 {
+        push all.items y
+      }
+      if (op == SetOp.UnionAll) { return all }
+      return Exec.distinct(all)
+    }
+    def inRight:[string:boolean]
+    for b.items z:SortRow i3 {
+      def zr:Row (unwrap z.row)
+      set inRight (Val.rowKey(zr.v)) true
+    }
+    def wanted:boolean (op == SetOp.Intersect)
+    def out:SortRows (new SortRows)
+    for a.items w:SortRow i4 {
+      def wr:Row (unwrap w.row)
+      if ((has inRight (Val.rowKey(wr.v))) == wanted) { push out.items w }
+    }
+    return Exec.distinct(out)
+  }
+
+  sfn distinct:SortRows (a:SortRows) {
+    def seen:[string:boolean]
+    def out:SortRows (new SortRows)
+    for a.items x:SortRow i {
+      def r:Row (unwrap x.row)
+      def k:string (Val.rowKey(r.v))
+      if (false == (has seen k)) {
+        set seen k true
+        push out.items x
+      }
+    }
+    return out
+  }
+
+  sfn sorted:[SortRow] (rows:[SortRow] order:[OrderPlan]) {
+    return (sort rows (fn:int (a:SortRow b:SortRow) {
+      return Exec.compareKeys(a b order)
+    }))
+  }
+  sfn compareKeys:int (a:SortRow b:SortRow order:[OrderPlan]) {
+    def n:int (array_length order)
+    def i:int 0
+    while (i < n) {
+      def o:OrderPlan (itemAt order i)
+      def c:int (Val.order((itemAt a.keys i) (itemAt b.keys i)))
+      if (c != 0) {
+        if o.desc { return (0 - c) }
+        return c
+      }
+      i = (i + 1)
+    }
+    return 0
+  }
+
+  ; ---- one SELECT ----
+
+  ; At most `most` rows are needed when it is not negative.
+  sfn select:SortRows (run:Run s:SelectPlan order:[OrderPlan] outer@(optional):Env most:int) {
+    def need:int most
+    if (s.distinct || (s.grouped || ((array_length s.wins) > 0))) { need = -1 }
+    def rows:[Row] (Exec.source(run s outer need))
+    if s.grouped { rows = (Exec.grouped(run s rows outer)) }
+    if ((array_length s.wins) > 0) { rows = (Window.add(run s.wins rows outer)) }
+    def out:SortRows (new SortRows)
+    def n:int (array_length rows)
+    def i:int 0
+    while ((i < n) && (run.error == "")) {
+      def env:Env (Exec.envFor((itemAt rows i) outer))
+      def sr:SortRow (new SortRow)
+      def made:Row (new Row)
+      for s.items e:PExpr j {
+        push made.v (Evaluator.value(run e env))
+      }
+      sr.row = made
+      for order o:OrderPlan k {
+        if (o.out >= 0) {
+          push sr.keys (itemAt made.v o.out)
+        } {
+          def oe:PExpr (unwrap o.e)
+          push sr.keys (Evaluator.value(run oe env))
+        }
+      }
+      push out.items sr
+      i = (i + 1)
+    }
+    if s.distinct { return Exec.distinct(out) }
+    return out
+  }
+
+  ; The joined and filtered input rows. The rows of a single table are the rows
+  ; of the table itself, which UPDATE and DELETE rely on.
+  sfn source:[Row] (run:Run s:SelectPlan outer@(optional):Env need:int) {
+    def rows:[Row]
+    push rows (new Row)
+    def n:int (array_length s.sources)
+    def filtered:boolean ((array_length s.filters) > 0)
+    def i:int 0
+    while ((i < n) && (run.error == "")) {
+      def sp:SourcePlan (itemAt s.sources i)
+      def most:int -1
+      if ((i == (n - 1)) && (false == filtered)) { most = need }
+      rows = (Exec.join(run sp rows (i == 0) outer most))
+      i = (i + 1)
+    }
+    if (false == filtered) { return rows }
+    def out:[Row]
+    def total:int (array_length rows)
+    def j:int 0
+    while ((j < total) && ((run.error == "") && ((need < 0) || ((array_length out) < need)))) {
+      def r:Row (itemAt rows j)
+      if (Evaluator.passesAll(run s.filters Exec.envFor(r outer))) { push out r }
+      j = (j + 1)
+    }
+    return out
+  }
+
+  ; ---- sources ----
+
+  ; The rows of a source that pass its own filters.
+  sfn rowsOf:[Row] (run:Run sp:SourcePlan outer@(optional):Env) {
+    if (!null? sp.rows) {
+      def kept:RowList (unwrap sp.rows)
+      return kept.rows
+    }
+    def all:[Row]
+    switch sp.kind {
+      case 0 {
+        def t:Table (unwrap sp.table)
+        all = t.rows
+      }
+      case 1 {
+        def q:QueryPlan (unwrap sp.query)
+        def around@(optional):Env outer
+        all = (Exec.query(run q around -1))
+      }
+      case 2 {
+        def c:CtePlan (unwrap sp.cte)
+        all = (Exec.withRows(run c))
+      }
+      case 3 {
+        def c2:CtePlan (unwrap sp.cte)
+        all = c2.fresh
+      }
+    }
+    def out:RowList (new RowList)
+    def plain:boolean ((array_length sp.filters) == 0)
+    for all r:Row i {
+      if r.live {
+        if (plain || Evaluator.passesAll(run sp.filters Exec.envFor(r outer))) { push out.rows r }
+      }
+    }
+    if sp.stable { sp.rows = out }
+    return out.rows
+  }
+
+  ; The rows of a WITH name, computed at the first use.
+  sfn withRows:[Row] (run:Run c:CtePlan) {
+    if c.done { return c.rows }
+    def none@(optional):Env
+    def first:QueryPlan (unwrap c.first)
+    def start:[Row] (Exec.query(run first none -1))
+    c.done = true
+    if (null? c.step) {
+      c.rows = start
+      return c.rows
+    }
+    def step:QueryPlan (unwrap c.step)
+    def seen:[string:boolean]
+    def found:[Row] start
+    while (((array_length found) > 0) && (run.error == "")) {
+      def fresh:[Row]
+      for found r:Row i {
+        def isNew:boolean true
+        if (false == c.all) {
+          def k:string (Val.rowKey(r.v))
+          isNew = (false == (has seen k))
+          set seen k true
+        }
+        if isNew {
+          push fresh r
+          push c.rows r
+        }
+      }
+      c.fresh = fresh
+      step.done = false
+      found = (Exec.query(run step none -1))
+    }
+    return c.rows
+  }
+
+  sfn buildHash:HashTable (run:Run sp:SourcePlan rows:[Row]) {
+    def h:HashTable (new HashTable)
+    def none@(optional):Env
+    for rows r:Row i {
+      def k:string (Exec.joinKey(run sp.build Exec.envFor(r none)))
+      if (k != "") {
+        if (has h.lists k) {
+          def l:RowList (unwrap (get h.lists k))
+          push l.rows r
+        } {
+          def made:RowList (new RowList)
+          push made.rows r
+          set h.lists k made
+        }
+      }
+    }
+    return h
+  }
+
+  ; "" when one of the values is NULL: it equals nothing.
+  sfn joinKey:string (run:Run list:[PExpr] env:Env) {
+    def vals:[Value]
+    def n:int (array_length list)
+    def i:int 0
+    while (i < n) {
+      def e:PExpr (itemAt list i)
+      def v:Value (Evaluator.value(run e env))
+      if (v.kind == 0) { return "" }
+      push vals v
+      i = (i + 1)
+    }
+    return Val.rowKey(vals)
+  }
+
+  ; The rows of `sp` that have the key of the row before, by a UNIQUE column.
+  sfn uniqueMatch:[Row] (run:Run sp:SourcePlan env:Env outer@(optional):Env) {
+    def out:[Row]
+    def t:Table (unwrap sp.table)
+    if (t.liveRows == 0) { return out }
+    def p:PExpr (itemAt sp.probe sp.uniqueKey)
+    def v:Value (Evaluator.value(run p env))
+    if (v.kind == 0) { return out }
+    def hit@(optional):Row (t.lookup(sp.uniqueCol v))
+    if (null? hit) { return out }
+    def r:Row (unwrap hit)
+    def own:Env (Exec.envFor(r outer))
+    if (Evaluator.passesAll(run sp.filters own) == false) { return out }
+    if ((array_length sp.probe) > 1) {
+      def a:string (Exec.joinKey(run sp.probe env))
+      if ((a == "") || (a != Exec.joinKey(run sp.build own))) { return out }
+    }
+    push out r
+    return out
+  }
+
+  sfn joined:Row (a:Row b@(optional):Row width:int) {
+    def r:Row (new Row)
+    for a.v x:Value i {
+      push r.v x
+    }
+    if (!null? b) {
+      def right:Row (unwrap b)
+      for right.v y:Value i2 {
+        push r.v y
+      }
+      return r
+    }
+    def k:int 0
+    while (k < width) {
+      push r.v (Val.nul())
+      k = (k + 1)
+    }
+    return r
+  }
+
+  ; Each row of `before` with the matching rows of a source. Equalities are found
+  ; by the UNIQUE index, else by hashing, which pays when there are many rows
+  ; before or the source is stable and asked again.
+  sfn join:[Row] (run:Run sp:SourcePlan before:[Row] first:boolean outer@(optional):Env most:int) {
+    def out:[Row]
+    def n:int (array_length before)
+    def keyed:boolean ((array_length sp.probe) > 0)
+    def unique:boolean (sp.uniqueKey >= 0)
+    def rows:[Row]
+    def table@(optional):HashTable
+    def none@(optional):Row
+    if (n == 0) { return out }
+    if (false == unique) {
+      rows = (Exec.rowsOf(run sp outer))
+      if (keyed && ((n > 1) || (sp.stable && (sp.runs > 0)))) {
+        table = sp.hash
+        if (null? table) {
+          table = (Exec.buildHash(run sp rows))
+          if sp.stable { sp.hash = table }
+        }
+      }
+      sp.runs = (sp.runs + 1)
+    }
+    def scanning:boolean (keyed && ((false == unique) && (null? table)))
+    def anyRows:boolean (unique || ((array_length rows) > 0))
+    def i:int 0
+    while ((i < n) && ((run.error == "") && ((most < 0) || ((array_length out) < most)))) {
+      def a:Row (itemAt before i)
+      def env:Env (Exec.envFor(a outer))
+      def candidates:[Row]
+      def key:string ""
+      if unique {
+        candidates = (Exec.uniqueMatch(run sp env outer))
+      } {
+        if (keyed && anyRows) { key = (Exec.joinKey(run sp.probe env)) }
+        if (!null? table) {
+          def h:HashTable (unwrap table)
+          if (has h.lists key) {
+            def l:RowList (unwrap (get h.lists key))
+            candidates = l.rows
+          }
+        } {
+          if ((false == keyed) || (key != "")) { candidates = rows }
+        }
+      }
+      def matched:boolean false
+      def total:int (array_length candidates)
+      def j:int 0
+      while ((j < total) && ((run.error == "") && ((most < 0) || ((array_length out) < most)))) {
+        def b:Row (itemAt candidates j)
+        def right@(optional):Row b
+        def fits:boolean true
+        if scanning { fits = (key == Exec.joinKey(run sp.build Exec.envFor(b outer))) }
+        if fits {
+          def r:Row b
+          if (false == first) { r = (Exec.joined(a right sp.width)) }
+          env.row = r
+          if (Evaluator.passesAll(run sp.match env)) {
+            matched = true
+            if (Evaluator.passesAll(run sp.after env)) { push out r }
+          }
+        }
+        j = (j + 1)
+      }
+      if (sp.left && (false == matched)) {
+        def lone:Row (Exec.joined(a none sp.width))
+        env.row = lone
+        if (Evaluator.passesAll(run sp.after env)) { push out lone }
+      }
+      i = (i + 1)
+    }
+    return out
+  }
+
+  ; ---- groups ----
+
+  ; A row of the keys and the aggregates for each group that passes HAVING.
+  sfn grouped:[Row] (run:Run s:SelectPlan rows:[Row] outer@(optional):Env) {
+    def groups:[Group]
+    def places:[string:int]
+    def keyed:boolean ((array_length s.keys) > 0)
+    if (false == keyed) { push groups (Exec.newGroup(s)) }
+    def n:int (array_length rows)
+    def i:int 0
+    while ((i < n) && (run.error == "")) {
+      def env:Env (Exec.envFor((itemAt rows i) outer))
+      def at:int 0
+      if keyed {
+        def vals:[Value]
+        for s.keys k:PExpr j {
+          push vals (Evaluator.value(run k env))
+        }
+        def name:string (Val.rowKey(vals))
+        if (has places name) {
+          at = (unwrap (get places name))
+        } {
+          at = (array_length groups)
+          def made:Group (Exec.newGroup(s))
+          made.keys = vals
+          push groups made
+          set places name at
+        }
+      }
+      def g:Group (itemAt groups at)
+      for s.aggs a:AggPlan j2 {
+        def st:AggState (itemAt g.states j2)
+        Exec.addTo(st a run env)
+      }
+      i = (i + 1)
+    }
+    def out:[Row]
+    for groups g2:Group i2 {
+      def r:Row (new Row)
+      for g2.keys v:Value j3 {
+        push r.v v
+      }
+      for s.aggs a2:AggPlan j4 {
+        push r.v (Exec.result(a2.op (itemAt g2.states j4)))
+      }
+      if (null? s.having) {
+        push out r
+      } {
+        def h:PExpr (unwrap s.having)
+        if (Evaluator.passes(run h Exec.envFor(r outer))) { push out r }
+      }
+    }
+    return out
+  }
+
+  sfn newGroup:Group (s:SelectPlan) {
+    def g:Group (new Group)
+    for s.aggs a:AggPlan i {
+      push g.states (new AggState)
+    }
+    return g
+  }
+
+  sfn addTo:void (st:AggState a:AggPlan run:Run env:Env) {
+    if (a.op == Op.CountStar) {
+      st.count = (st.count + 1)
+      return
+    }
+    def e:PExpr (unwrap a.arg)
+    def v:Value (Evaluator.value(run e env))
+    if (v.kind == 0) { return }
+    if a.distinct {
+      def k:string (Val.key(v))
+      if (has st.seen k) { return }
+      set st.seen k true
+    }
+    Exec.accumulate(st a.op v)
+  }
+
+  ; One more value that is not NULL.
+  sfn accumulate:void (st:AggState op:Op v:Value) {
+    st.count = (st.count + 1)
+    st.sum = (st.sum + v.i)
+    if ((op != Op.Min) && (op != Op.Max)) { return }
+    if (null? st.best) {
+      st.best = v
+      return
+    }
+    def b:Value (unwrap st.best)
+    def c:int (Val.cmp(v b))
+    if (((op == Op.Min) && (c < 0)) || ((op == Op.Max) && (c > 0))) { st.best = v }
+  }
+
+  sfn result:Value (op:Op st:AggState) {
+    if ((op == Op.CountStar) || (op == Op.Count)) { return Val.int(st.count) }
+    if (st.count == 0) { return Val.nul() }
+    if (op == Op.Sum) { return Val.int(st.sum) }
+    if (op == Op.Avg) { return Val.int(Funcs.quot(st.sum st.count)) }
+    return (unwrap st.best)
+  }
+}
