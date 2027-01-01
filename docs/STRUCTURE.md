@@ -21,8 +21,10 @@ Code is in `src/`, one module per file, with these names in every language
 | `eval` | the value of a bound expression for a row, subqueries included | the above, `exec` |
 | `exec` | running a query: sources, joins, filter, groups and aggregates, set operations, WITH, order and limit | the above, `eval`, `window` |
 | `window` | window functions over the rows of a query | the above, `eval` |
-| `engine` | each statement, transactions, and the printed result; `run(script) -> output` | the above |
-| `main` | reads `input.sql`, calls `engine`, prints | `engine` |
+| `vfs` | the database file as the operating system gives it: open or create, read from an offset, append, cut at a length, flush to disk, take and let go of the shared or exclusive lock. Nothing else in the program touches files | – |
+| `journal` | the file format: encoding a transaction's changes as a record, reading the records after an offset (a torn last one left out), applying a record to the catalog | `value`, `catalog`, `vfs` |
+| `engine` | each statement, transactions, locking and committing to the journal, and the printed result; `run(script) -> output`, and the same with a database file | the above |
+| `main` | reads `input.sql` and the optional database path, calls `engine`, prints | `engine` |
 
 Where a language does not allow the cycle `eval`–`exec`–`window`, solve it within these
 files. A module that would be empty in a language still exists if it has something to say;
@@ -35,13 +37,16 @@ Tests are in `tests/`, one file per module, named `<module>_test.<ext>` (Blood:
 `#[cfg(test)] #[path = "../tests/…"]`). `ast`, `plan` and `main` have none.
 
 - A test calls the functions of its module directly, not the whole program. Only
-  `engine_test` runs scripts and compares the printed result.
+  `engine_test` runs scripts and compares the printed result; `vfs_test` and `engine_test` may use files in a temporary folder.
 - Each test has a name that says what must hold, and checks one thing.
 - Every rule of SPEC.md is checked in the test of the module that carries it out, and every error
   kind in the test of the module that finds it.
 - `parser_test` checks precedence and every statement form; `binder_test` all its error
   kinds and the output names; `eval_test` NULL in every operator; `exec_test` each join
-  kind, grouping, set operations and WITH; `window_test` every function and frame form.
+  kind, grouping, set operations and WITH; `window_test` every function and frame form;
+  `journal_test` every op and value form, a torn record of each kind, and that applying
+  what a transaction wrote gives the same tables; `engine_test` that a script run in
+  parts against one file gives what it gives in one run.
 - A failing test makes the command exit with an error and prints its name, what was
   expected and what came.
 
