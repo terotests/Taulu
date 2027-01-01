@@ -387,13 +387,18 @@ fn Rows.pick(r: Rows, picks: [u64]) -> Rows {
     out
 }
 
-fn Rows.distinct(r: Rows) -> Rows {
-    let seen: Set<Vec<Val>> = Set.new()
+/// The rows not in `seen` yet, each once; they are added to it.
+fn Rows.unseen(r: Rows, mut seen: Set<Vec<Val>>) -> Rows {
     let picks: Vec<u64> = []
     for i in 0..r.n {
         if seen.insert(r.row(i)) { picks.push(i) }
     }
     r.pick(picks)
+}
+
+fn Rows.distinct(r: Rows) -> Rows {
+    let seen: Set<Vec<Val>> = Set.new()
+    r.unseen(mut seen)
 }
 
 fn combine(op: SetOp, move l: Rows, move r: Rows) -> Rows {
@@ -430,7 +435,32 @@ fn key_order(r: Rows, keys: [Key], a: u64, b: u64) -> Ordering {
     a.cmp(b)
 }
 
+/// Makes `r` the rows of slot `rel`.
+fn Run.fill(mut x: Run, rel: u64, move r: Rows) {
+    x.db.rels[rel].n = r.n
+    x.db.rels[rel].cells = move r.cells
+    x.db.rels[rel].indexes = []
+}
+
+/// Rows of `first UNION [ALL] step`, where `step` reads the newest rows from slot `fresh`.
+fn Run.recurse(mut x: Run, a: Ast, q: u64) -> Rows fails { SqlError } {
+    let distinct = a.queries[q].ops[0] == SetOp.Union
+    let seen: Set<Vec<Val>> = Set.new()
+    let r = x.select(a, a.queries[q].sels[0], q, false)?
+    if distinct { r = r.unseen(mut seen) }
+    let all = Rows { w: r.w, cells: [], keys: [] }
+    while r.n > 0 {
+        for v in r.cells { all.cells.push(v.clone()) }
+        all.n += r.n
+        x.fill(a.queries[q].fresh, move r)
+        r = x.select(a, a.queries[q].sels[1], q, false)?
+        if distinct { r = r.unseen(mut seen) }
+    }
+    all
+}
+
 pub fn Run.query(mut x: Run, a: Ast, q: u64) -> Rows fails { SqlError } {
+    if a.queries[q].fresh != NONE { return x.recurse(a, q)? }
     let ns = a.queries[q].sels.len()
     let r = x.select(a, a.queries[q].sels[0], q, ns == 1)?
     for i in 1..ns {
@@ -543,14 +573,21 @@ fn Run.emit(mut x: Run, a: Ast, s: u64, q: u64, single: bool, mut out: Rows) fai
     out.n += 1
 }
 
+/// Runs the query of a source in FROM.
+fn Run.source(mut x: Run, a: Ast, q: u64) -> Rows fails { SqlError } {
+    if !a.queries[q].apart { return x.query(a, q)? }
+    let frames = std.mem.replace(mut x.frames, [])
+    let r = x.query(a, q)?
+    x.frames = move frames
+    r
+}
+
 pub fn Run.select(mut x: Run, a: Ast, s: u64, q: u64, single: bool) -> Rows fails { SqlError } {
     for src in a.sels[s].sources {
         if src.q != NONE && (a.queries[src.q].correlated || !x.memos[src.q].ready) {
-            let r = x.query(a, src.q)?
+            let r = x.source(a, src.q)?
             x.memos[src.q].ready = true
-            x.db.rels[src.rel].n = r.n
-            x.db.rels[src.rel].cells = move r.cells
-            x.db.rels[src.rel].indexes = []
+            x.fill(src.rel, move r)
         }
     }
     let lv = x.frames.len()

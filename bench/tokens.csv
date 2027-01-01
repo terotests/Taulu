@@ -3,3 +3,7 @@ round,lang,run,start,final_ctx_tokens,tool_calls,seconds,lines_after
 0,rgr,4,empty,138017,17,381,2645
 0,rs,4,empty,197223,23,629,3242
 0,rust,4,empty,111951,5,390,2386
+1,blood,1,existing,120025,9,181,2812
+1,rgr,1,existing,104900,13,169,2997
+1,rs,1,existing,130621,13,200,3571
+1,rust,1,existing,106794,7,172,2599

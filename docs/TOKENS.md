@@ -18,3 +18,19 @@ Five agents per language; mean net tokens. All 20 programs passed every test.
 The repository starts from the fourth program of each language, because all four of
 those keep the parser, the name and type analysis and the execution apart.
 `bench/tokens.csv` lists those four.
+
+## Round 1: WITH, recursive queries and views
+
+One agent per language, starting from the code in this repository
+([the task](rounds/1-with-views.md)). All four were right the first time:
+13,582 statements against SQLite, no wrong answer (the `.rgr` JavaScript build: 3,316).
+
+| | Blood | Ranger .rgr | Ranger .rs | Rust |
+| --- | --- | --- | --- | --- |
+| Net tokens | 72,000 | 57,000 | 83,000 | 59,000 |
+| Time | 3.0 min | 2.8 min | 3.3 min | 2.9 min |
+| Lines added | 217 | 352 | 329 | 213 |
+
+The Ranger agents only had to make the JavaScript build (and cargo for `.rs`) work.
+Afterwards one line of the `.rgr` source needed a change for the Rust target; the
+other targets worked as they were.

@@ -72,10 +72,16 @@ impl Parser<'_> {
     }
 
     fn stmt(&mut self) -> Res<Stmt> {
-        if self.is_kw_at(0, "select") {
+        if self.at_query() {
             return Ok(Stmt::Query(self.query()?));
         }
         if self.kw("create") {
+            if self.kw("view") {
+                let name = self.name()?;
+                let columns = self.opt_names()?;
+                self.need_kw("as")?;
+                return Ok(Stmt::CreateView(Named { name, columns, query: self.query()? }));
+            }
             self.need_kw("table")?;
             let name = self.name()?;
             self.need_sym("(")?;
@@ -88,19 +94,16 @@ impl Parser<'_> {
             return Ok(Stmt::Create(name, cols));
         }
         if self.kw("drop") {
+            if self.kw("view") {
+                return Ok(Stmt::DropView(self.name()?));
+            }
             self.need_kw("table")?;
             return Ok(Stmt::Drop(self.name()?));
         }
         if self.kw("insert") {
             self.need_kw("into")?;
             let name = self.name()?;
-            let cols = if self.sym("(") {
-                let cols = self.list(Self::name)?;
-                self.need_sym(")")?;
-                Some(cols)
-            } else {
-                None
-            };
+            let cols = self.opt_names()?;
             let source = if self.kw("values") {
                 InsertSource::Values(self.list(|p| {
                     p.need_sym("(")?;
@@ -138,6 +141,16 @@ impl Parser<'_> {
             return Ok(Stmt::Rollback);
         }
         Err(Error::Syntax)
+    }
+
+    /// An optional column list: `(c, ...)`.
+    fn opt_names(&mut self) -> Res<Option<Vec<String>>> {
+        if !self.sym("(") {
+            return Ok(None);
+        }
+        let names = self.list(Self::name)?;
+        self.need_sym(")")?;
+        Ok(Some(names))
     }
 
     fn opt_where(&mut self) -> Res<Option<Expr>> {
@@ -193,7 +206,28 @@ impl Parser<'_> {
         Some(v)
     }
 
+    /// Whether a query starts here.
+    fn at_query(&self) -> bool {
+        self.is_kw_at(0, "select") || self.is_kw_at(0, "with")
+    }
+
+    fn with_entry(&mut self) -> Res<Named> {
+        let name = self.name()?;
+        let columns = self.opt_names()?;
+        self.need_kw("as")?;
+        self.need_sym("(")?;
+        let query = self.query()?;
+        self.need_sym(")")?;
+        Ok(Named { name, columns, query })
+    }
+
     fn query(&mut self) -> Res<Query> {
+        let mut with = Vec::new();
+        let mut recursive = false;
+        if self.kw("with") {
+            recursive = self.kw("recursive");
+            with = self.list(Self::with_entry)?;
+        }
         let first = self.select()?;
         let mut rest = Vec::new();
         loop {
@@ -225,7 +259,7 @@ impl Parser<'_> {
                 offset = self.int()? as usize;
             }
         }
-        Ok(Query { first, rest, order, limit, offset })
+        Ok(Query { with, recursive, first, rest, order, limit, offset })
     }
 
     fn order_key(&mut self) -> Res<(Key, bool)> {
@@ -372,7 +406,7 @@ impl Parser<'_> {
         let not = self.kw("not");
         if self.kw("in") {
             self.need_sym("(")?;
-            let e = if self.is_kw_at(0, "select") {
+            let e = if self.at_query() {
                 Expr::InQuery(l, Box::new(self.query()?), not)
             } else {
                 Expr::InList(l, self.list(Self::expr)?, not)
@@ -445,7 +479,7 @@ impl Parser<'_> {
             return Ok(Expr::Lit(v));
         }
         if self.sym("(") {
-            let e = if self.is_kw_at(0, "select") {
+            let e = if self.at_query() {
                 Expr::Scalar(Box::new(self.query()?))
             } else {
                 self.expr()?

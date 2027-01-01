@@ -3,12 +3,23 @@ transactions and errors are modelled here. Only the tests use SQLite, never the 
 import re, random, sqlite3, sys, copy
 import collections
 MSG=collections.Counter()
-I,T='INT','TEXT'
+I,T='INT','TEXT'; T_=T
 TXT=['','a','b','ab','Ab','B','abc','x y',"it's",'a;b','a--b','10','9','zz','ABC','_','a%']
 class G:
   def __init__(s,seed):
-    s.r=random.Random(seed); s.tabs={}; s.out=[]; s.db=sqlite3.connect(':memory:',isolation_level=None); s.snap=None; s.n=0; s.tags=set()
+    s.r=random.Random(seed); s.tabs={}; s.out=[]; s.db=sqlite3.connect(':memory:',isolation_level=None); s.snap=None; s.n=0; s.tags=set(); s.views={}; s.ctes=[]
   # ---- schema/state
+  def rel(s):
+    """what FROM can name now: {name: [(column, type)]}"""
+    d={t:[(c['n'],c['t']) for c in x['cols']] for t,x in s.tabs.items()}; d.update({v:x['cols'] for v,x in s.views.items()})
+    for l in s.ctes: d.update(l)
+    return d
+  def pick(s):
+    d=s.rel(); new=[n for n in d if n not in s.tabs or any(n in l for l in s.ctes)]
+    t=s.r.choice(new) if new and s.r.random()<.5 else s.r.choice(list(d))
+    if any(t in l for l in s.ctes): s.tags.add('with')
+    elif t in s.views: s.tags.add('view')
+    return t,d[t]
   def q(s,sql):
     return [tuple(r) for r in s.db.execute(sql).fetchall()]
   def put(s,t,rows):
@@ -23,11 +34,13 @@ class G:
       nn=[v for v in vs if v is not None]
       if c['uq'] and len(set(nn))!=len(nn): return False
     return True
-  def state(s): return {t:(copy.deepcopy(d),s.rows(t)) for t,d in s.tabs.items()}
+  def state(s): return {t:(copy.deepcopy(d),s.rows(t)) for t,d in s.tabs.items()},dict(s.views)
   def restore(s,st):
+    for v in s.views: s.db.execute(f'DROP VIEW {v}')
     for t in list(s.tabs): s.db.execute(f'DROP TABLE {t}')
-    s.tabs={}
-    for t,(d,rows) in st.items(): s.mk(t,d); s.put(t,rows)
+    s.tabs={}; s.views=dict(st[1])
+    for t,(d,rows) in st[0].items(): s.mk(t,d); s.put(t,rows)
+    for v in s.views.values(): s.db.execute(s.sq(v['sql']))
   def mk(s,t,d):
     s.tabs[t]=d; s.db.execute(f"CREATE TABLE {t} ({', '.join(c['n']+' '+c['t'] for c in d['cols'])})")
   # ---- text noise
@@ -112,6 +125,12 @@ class G:
       return f'{k}({s.ex(inner,I,d)[0]})'
     return f"{r.choice(['MIN','MAX'])}({s.ex(inner,T,d)[0]})"
   def scalar(s,sc,t,d):
+    if s.r.random()>=.06 or len(s.ctes)>1: return s.scalar0(sc,t,d)
+    w=s.cte(False)
+    try: q=s.scalar0(sc,t,d)
+    finally: s.ctes.pop()
+    return '('+w+q[1:]
+  def scalar0(s,sc,t,d):
     s.tags.add('scalar subquery')
     src,lv=s.frm(1 if s.r.random()<.8 else 2)
     if s.r.random()<.75:
@@ -150,12 +169,12 @@ class G:
     if derive and s.r.random()<.18:
       s.tags.add('derived table'); q,cols=s.core(1,alias=True)
       return f'({q}) AS {a}',[(a,c,t) for c,t in cols]
-    t=s.r.choice(list(s.tabs)); 
-    return f"{t} {s.r.choice(['','AS '])}{a}",[(a,c['n'],c['t']) for c in s.tabs[t]['cols']]
+    t,C=s.pick()
+    return f"{t} {s.r.choice(['','AS '])}{a}",[(a,c,y) for c,y in C]
   def frm(s,n):
     if n==1 and s.r.random()<.5:
       # unaliased
-      t=s.r.choice(list(s.tabs)); return t,[(t,c['n'],c['t']) for c in s.tabs[t]['cols']]
+      t,C=s.pick(); return t,[(t,c,y) for c,y in C]
     x,lv=s.src()
     for _ in range(n-1):
       y,l2=s.src(); k=s.r.choices([',','CROSS JOIN','JOIN','INNER JOIN','LEFT JOIN','LEFT OUTER JOIN'],[1,1,4,1,4,1])[0]
@@ -211,7 +230,46 @@ class G:
     if not amb: return f(isc)
     z=[[c for c in isc[0]]+[(c[0]+'__x',c[1],'?') for c in amb]]
     return f(z)
+  def cte(s,top=True):
+    """opens a WITH list; the caller pops s.ctes"""
+    r=s.r; here={}; s.ctes.append(here); parts=[]; rec=False
+    for _ in range(r.choice([1,1,2,3]) if top else 1):
+      s.n+=1; free=[t for t in s.tabs if t not in here and not any(re.search(rf'\b{t}\b',x) for x in parts)]
+      nm=r.choice(free) if free and r.random()<.12 else f"{r.choice('uvw')}{s.n}"
+      if r.random()<.3: q,cols=s.recursive(nm); rec=True
+      else:
+        q,cols=s.core(0 if r.random()<.5 else 1,alias=True); 
+        if r.random()<.25: q+=f' ORDER BY {", ".join(str(i+1) for i in range(len(cols)))} LIMIT {r.randint(1,4)}'
+      cl=''
+      if r.random()<.35:
+        if 'n' != cols[0][0]: cols=[(f'k{i+1}',t) for i,(c,t) in enumerate(cols)]
+        cl=f" ({', '.join(c for c,_ in cols)})"
+      parts.append(f"{nm}{cl} AS ({q})"); here[nm]=cols
+      # SQLite does not check a name that is never used, the spec does
+      s.q(s.sq(f"WITH RECURSIVE {', '.join(parts)} SELECT 1 FROM {nm} LIMIT 1")) if len(s.ctes)==1 else s.nested(parts,nm)
+    return f"WITH {'RECURSIVE ' if rec or r.random()<.1 else ''}{', '.join(parts)} "
+  def nested(s,parts,nm):
+    outer=[f"{n} AS (SELECT {', '.join(('1' if t==I else chr(39)*2)+' AS '+c for c,t in C)})" for l in s.ctes[:-1] for n,C in l.items()]
+    s.q(s.sq(f"WITH {', '.join(outer)} SELECT (WITH RECURSIVE {', '.join(parts)} SELECT 1 FROM {nm} LIMIT 1)"))
+  def recursive(s,nm):
+    r=s.r; s.tags.add('recursive'); u=r.choice(['UNION','UNION ALL']); k=r.random(); d=s.rel(); s.n+=1; a=f'z{s.n}'
+    T=[(t,[c for c,y in C if y==I],C) for t,C in d.items() if t!=nm and any(y==I for _,y in C)]
+    if k<.35 or not T: 
+      q=f"SELECT {s.lit(I,0)} AS n, {s.lit(T_,0)} AS p {u} SELECT n + {r.randint(1,3)}, p || {r.choice(['n',chr(39)+'x'+chr(39),'LENGTH(p)'])} FROM {nm} WHERE n < {r.randint(3,12)}"
+      return q,[('n',I),('p',T_)]
+    t,ic,C=r.choice(T); i=r.choice(ic)
+    if k<.55: return f"SELECT {i} AS n FROM {t} UNION SELECT (n * {r.randint(1,3)} + {r.randint(0,4)}) % {r.choice([5,7,9])} FROM {nm}{r.choice(['',' WHERE n IS NOT NULL',f' {a} WHERE {a}.n < 6'])}",[('n',I)]
+    j=r.choice(ic); cnd=f'{a}.{j} = {nm}.n + {r.randint(1,2)}' if r.random()<.6 else f'{a}.{j} {r.choice(["<",">"])} {nm}.n'
+    jn=f"{nm} JOIN {t} {a} ON {cnd}" if r.random()<.7 else f"{t} {a}, {nm}"
+    wh=f'{nm}.d < {r.randint(1,2)}'+('' if 'JOIN' in jn else f' AND {cnd}')
+    return f"SELECT {i} AS n, 0 AS d FROM {t} {u} SELECT {a}.{i}, d + 1 FROM {jn} WHERE {wh}",[('n',I),('d',I)]
   def query(s):
+    if s.r.random()>=.25: return s.query0()
+    w=s.cte()
+    try: q,o=s.query0()
+    finally: s.ctes.pop()
+    return w+q,o
+  def query0(s):
     r=s.r; k=r.random()
     if k<.03: 
       e=s.ex([[]],r.choice([I,T]),3)[0]; return f'SELECT {e} AS v',True
@@ -274,8 +332,8 @@ class G:
       s.tags=set()
       try:
         q,o=s.query(); cur=s.db.execute(s.sq(q)); rows=[tuple(x) for x in cur.fetchall()]; cols=[c[0].lower() for c in cur.description]
-      except (IndexError,ValueError): continue
-      except sqlite3.OperationalError as x: MSG[re.sub(r': \w+','',str(x))]+=1; continue
+      except (IndexError,ValueError): s.ctes=[]; continue
+      except sqlite3.OperationalError as x: s.ctes=[]; MSG[re.sub(r': \w+','',str(x))]+=1; continue
       if s.big(rows) or len(rows)>60: continue
       if not rows and s.r.random()<.75: continue
       hdr=[c if re.fullmatch(r'[a-z_]\w*',c) and c!='null' else '?' for c in cols]
@@ -321,6 +379,35 @@ class G:
     sql=s.noise(f'INSERT INTO {t}{cl}{body}')
     if s.ok_rows(t,old+full): s.put(t,old+full); s.emit(sql,[f'inserted {len(full)}'],'insert')
     else: s.emit(sql,['error: constraint'],'constraint')
+  def view(s):
+    r=s.r
+    if s.views and r.random()<.35:
+      v=r.choice(list(s.views)); s.dropview(v); return
+    nm=[v for v in ['v_one','v_two','big','totals'] if v not in s.views]
+    if not nm: return
+    v=r.choice(nm); s.tags=set(); q=''
+    if r.random()<.2: q=s.cte(); 
+    try: b,cols=s.core(1,alias=True)
+    finally: 
+      if q: s.ctes.pop()
+    q+=b; cl=''
+    if r.random()<.3: cols=[(f'm{i+1}',t) for i,(c,t) in enumerate(cols)]; cl=f" ({', '.join(c for c,_ in cols)})"
+    sql=f'CREATE VIEW {v}{cl} AS {q}'
+    rows=s.q(s.sq(q))
+    if len(rows)>40 or s.big(rows): return
+    s.db.execute(s.sq(sql)); s.views[v]=dict(cols=cols,sql=sql); s.emit(s.noise(sql),['ok'],'view')
+  def dropview(s,v):
+    dep=s.deps(v); s.db.execute(f'DROP VIEW {v}'); del s.views[v]; s.emit(f'DROP VIEW {v}',['ok'],'view'); s.orphans(dep)
+  def deps(s,n): return [v for v,x in s.views.items() if v!=n and re.search(rf'\b{n}\b',x['sql'])]
+  def orphans(s,dep):
+    # a broken view answers with an error until it is dropped
+    for v in dep:
+      if v in s.views:
+        names=s.rel(); body=s.views[v]['sql']
+        try: s.db.execute(f'SELECT * FROM {v}'); alive=True
+        except sqlite3.OperationalError: alive=False
+        if not alive: s.tags={'err view'}; s.emit(f'SELECT 1 FROM {v}',['error: table'],'error')
+        s.dropview(v)
   def update(s):
     r=s.r; t=r.choice(list(s.tabs)); C=s.tabs[t]['cols']; lv=[[(t,c['n'],c['t']) for c in C]]
     ix=r.sample(range(len(C)),r.randint(1,min(2,len(C)))); es=[]
@@ -360,6 +447,14 @@ class G:
      ('arity',f'SELECT {i} FROM {t} UNION SELECT {i}, {i} FROM {t}'),('arity',f"INSERT INTO {t} VALUES ({', '.join(['NULL']*(L+1))})"),('arity',f'SELECT {i} FROM {t} ORDER BY 2'),('arity',f'SELECT {i} IN (SELECT * FROM {t}) FROM {t}'),('arity',f"SELECT LENGTH('a', 'b')"),('arity',f'SELECT (SELECT {i}, {i} FROM {t})'),('arity',f'INSERT INTO {t} ({i}) SELECT {i}, {i} FROM {t}'),('arity','SELECT COALESCE(1)'),
      ('syntax',f'SELECT FROM {t}'),('syntax',f'SELECT {n} FROM {t} WHERE'),('syntax',f'SELECT ({n} FROM {t}'),('syntax',f'SELEC {n} FROM {t}'),('syntax',f'SELECT {n}, FROM {t}'),('syntax',f'INSERT INTO {t} VALUES 1'),('syntax',f'SELECT {n} FROM {t} LIMIT'),('syntax',f'UPDATE {t} {n} = 1'),('syntax',f'SELECT 1 +'),('syntax',f'SELECT CASE END FROM {t}'),('syntax',f'SELECT {n} FROM {t} ORDER {n}'),('syntax','SELECT 1 2'),('syntax',f'CREATE TABLE q (a FLOAT)'),('syntax',f'DELETE {t}'),('syntax',f'SELECT {n} FROM {t} JOIN {t} b'),
     ]
+    E+=[('table',f'WITH w AS (SELECT 1 AS x), w AS (SELECT 2 AS x) SELECT x FROM w'),('table',f'WITH w AS (SELECT x FROM w) SELECT x FROM w'),('table',f'CREATE VIEW {t} AS SELECT 1 AS x'),('table',f'DROP VIEW {t}'),('table','CREATE VIEW vbad AS SELECT * FROM nosuch'),('table','SELECT (WITH w AS (SELECT 1 AS x) SELECT x FROM w) FROM w'),
+     ('column',f'WITH w (x) AS (SELECT {i} FROM {t}) SELECT {i} FROM w'),('column',f'SELECT (WITH w AS (SELECT {i} AS x) SELECT x FROM w) FROM {t}'),('column',f'CREATE VIEW vbad AS SELECT nope FROM {t}'),
+     ('arity',f'WITH w (x, y) AS (SELECT {i} FROM {t}) SELECT x FROM w'),('arity',f'CREATE VIEW vbad (x) AS SELECT {i}, {i} FROM {t}'),('arity','WITH RECURSIVE w (x) AS (SELECT 1 UNION ALL SELECT x, x FROM w) SELECT x FROM w'),
+     ('type',f"WITH w AS (SELECT 1 + 'a' AS x) SELECT 1"),('type',"WITH RECURSIVE w (x) AS (SELECT 1 UNION ALL SELECT 'a' FROM w WHERE x < 1) SELECT x FROM w"),('type',f"WITH w AS (SELECT {i} AS x FROM {t}) SELECT x || 'a' + 1 FROM w"),
+     ('aggregate',f'CREATE VIEW vbad AS SELECT {n}, COUNT(*) AS k FROM {t}'),
+     ('syntax',f'WITH w AS SELECT 1 SELECT 1'),('syntax',f'WITH w AS (SELECT 1)'),('syntax',f'SELECT 1 UNION WITH w AS (SELECT 1) SELECT 1'),('syntax',f'CREATE VIEW vbad SELECT 1'),('syntax','WITH RECURSIVE SELECT 1')]
+    if s.views:
+      v=r.choice(list(s.views)); E+=[('table',f'DROP TABLE {v}'),('table',f'DELETE FROM {v}'),('table',f'CREATE TABLE {v} (a INT)'),('table',f'CREATE VIEW {v} AS SELECT 1 AS x'),('table',f'INSERT INTO {v} SELECT * FROM {v}'),('table',f'UPDATE {v} SET {s.views[v]["cols"][0][0]} = NULL')]*2
     if nr>1: E+=[('cardinality',f'SELECT (SELECT {n} FROM {t})')]*3+[('cardinality',f'UPDATE {t} SET {n} = (SELECT {n} FROM {t})')]*2
     E+=[('transaction','BEGIN')]*3 if s.snap is not None else [('transaction',r.choice(['COMMIT','ROLLBACK']))]*3
     ks=sorted({k for k,_ in E}); k=r.choice(ks); q=r.choice([q for kk,q in E if kk==k]); s.tags={'err '+k}
@@ -373,9 +468,12 @@ class G:
       for t in s.tabs: s.dump(t)
   def run(s,n):
     for _ in range(s.r.randint(2,3)): s.create()
-    for _ in range(3): s.insert(s.r.randint(3,6))
+    for _ in range(3):
+      try: s.insert(s.r.randint(3,6))
+      except sqlite3.OperationalError: s.tags=set(); s.ctes=[]
     while len(s.out)<n:
-      k=s.r.choices(['sel','ins','upd','del','bad','txn','create','drop'],[60,7,7,4,14,3,1,1])[0]
+      k=s.r.choices(['sel','ins','upd','del','bad','txn','create','drop','view'],[60,7,7,4,14,3,1,1,5])[0]
+      s.ctes=[]
       try: s.step(k)
       except sqlite3.OperationalError as x: MSG['dml '+re.sub(r': \w+','',str(x))]+=1; s.tags=set()
     for t in s.tabs: s.dump(t)
@@ -388,8 +486,9 @@ class G:
       elif k=='bad': s.bad()
       elif k=='txn': s.txn()
       elif k=='create': s.create()
+      elif k=='view': s.view()
       elif len(s.tabs)>2:
-        t=s.r.choice(list(s.tabs)); s.db.execute(f'DROP TABLE {t}'); del s.tabs[t]; s.emit(f'DROP TABLE {t}',['ok'],'drop')
+        t=s.r.choice(list(s.tabs)); dep=s.deps(t); s.db.execute(f'DROP TABLE {t}'); del s.tabs[t]; s.emit(f'DROP TABLE {t}',['ok'],'drop'); s.orphans(dep)
 def script(out): return '\n'.join(o['sql']+';' for o in out)+'\n'
 if __name__=='__main__':
   import collections; c=collections.Counter(); e=collections.Counter()

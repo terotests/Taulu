@@ -12,3 +12,4 @@ Each has a workaround in this repository.
 | `.rgr` | Rust | a method named `func` is declared as `func` and called as `_func` | the method is named `callFn` |
 | `.rgr` | Python | `idiv` and `%` round down for negative numbers, the other targets towards zero | `Exec.quot` |
 | `.rgr` | Scala | `continue` in a `for` loop is not supported | not built |
+| `.rgr` | Rust | `this.f((itemAt this.cx.list i))`: the list stays borrowed during the call, and rustc refuses it when `f` changes `this` | the item in a local first |

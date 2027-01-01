@@ -30,7 +30,7 @@ ranger() {
     python) # deeply nested SQL needs more frames than Python's default
         sed -i '/^from __future__/a import sys; sys.setrecursionlimit(20000)' main.py
         echo "python3 $d/main.py" > run;;
-    php) echo "php -d memory_limit=4G $d/main.php" > run;;
+    php) echo "php -d xdebug.mode=off -d memory_limit=4G $d/main.php" > run;;
     java) javac -nowarn -d classes ./*.java && echo "java -Xss64m -cp $d/classes $(grep -l 'void main(' ./*.java | xargs basename -s .java)" > run;;
   esac
 }

@@ -1,10 +1,11 @@
 //! Name resolution, type and aggregate checks: AST to executable plan.
 
 use crate::ast::{self, AggFn, BinOp, Expr, Func, Item, Key, SetOp, SourceKind};
-use crate::db::Tables;
+use crate::db::{Relation, Relations};
 use crate::exec::{InSet, SourceData};
 use crate::value::{Error, Map, Res, Row, Ty, Value};
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// A bound expression. Columns name their frame by distance (0 = own query).
@@ -33,9 +34,15 @@ pub struct Agg {
     pub arg: Option<E>,
 }
 
+/// The rows a recursive query's step sees under the query's own name.
+pub type NewRows = Rc<RefCell<Rc<Vec<Row>>>>;
+
+#[derive(Clone)]
 pub enum Input {
     Table(Rc<Vec<Row>>),
-    Query(Query),
+    /// Shared by all uses of a WITH name or view, so that it runs once.
+    Query(Rc<Query>),
+    NewRows(NewRows),
 }
 
 pub struct Source {
@@ -67,6 +74,8 @@ pub struct Select {
 pub struct Query {
     pub first: Select,
     pub rest: Vec<(SetOp, Select)>,
+    /// Set when `rest` is the step of a recursive query, which reads this.
+    pub new_rows: Option<NewRows>,
     /// Column of the (extended) row, and whether descending.
     pub order: Vec<(usize, bool)>,
     pub limit: Option<usize>,
@@ -92,9 +101,22 @@ struct Scope {
     used: usize,
 }
 
+/// A WITH name or a view, ready to be used in FROM.
+pub struct Bound {
+    input: Input,
+    columns: Columns,
+    /// Whether it can fail when run.
+    fallible: bool,
+    used: bool,
+}
+
 pub struct Binder<'a> {
-    tables: &'a Tables,
+    relations: &'a Relations,
     scopes: Vec<Scope>,
+    /// The visible WITH names, innermost last.
+    with: Vec<(String, Bound)>,
+    /// The views used so far.
+    views: HashMap<String, Bound>,
     /// Outermost scope used since this was last reset.
     outermost: usize,
     /// Number of subqueries bound so far that can fail when run.
@@ -135,6 +157,13 @@ fn find_probe(conds: &[E], src: usize) -> Option<(usize, E)> {
     })
 }
 
+/// The columns of a query used as a source, renamed by a column list.
+fn named_columns(list: Option<&Vec<String>>, names: &[String], types: &[Ty]) -> Res<Columns> {
+    let names = list.map_or(names, |l| l);
+    arity(names.len() == types.len())?;
+    Ok(names.iter().cloned().zip(types.iter().copied()).collect())
+}
+
 fn want(t: Ty, expected: Ty) -> Res<()> {
     t.unify(expected).map(|_| ())
 }
@@ -144,8 +173,15 @@ fn arity(ok: bool) -> Res<()> {
 }
 
 impl<'a> Binder<'a> {
-    pub fn new(tables: &'a Tables) -> Self {
-        Binder { tables, scopes: Vec::new(), outermost: usize::MAX, fallible: 0 }
+    pub fn new(relations: &'a Relations) -> Self {
+        Binder {
+            relations,
+            scopes: Vec::new(),
+            with: Vec::new(),
+            views: HashMap::new(),
+            outermost: usize::MAX,
+            fallible: 0,
+        }
     }
 
     /// Opens the scope of UPDATE, DELETE (one source) or VALUES (none).
@@ -163,13 +199,82 @@ impl<'a> Binder<'a> {
         Ok(e)
     }
 
+    /// Binds the query of a WITH entry or a view. It sees no enclosing columns.
+    pub fn named(&mut self, n: &ast::Named, recursive: bool) -> Res<Bound> {
+        let scopes = std::mem::take(&mut self.scopes);
+        let (outermost, fallible) = (self.outermost, self.fallible);
+        let q = self.query_as(&n.query, recursive.then_some(n))?;
+        let columns = named_columns(n.columns.as_ref(), &q.names, &q.types)?;
+        let can_fail = self.fallible > fallible;
+        self.scopes = scopes;
+        self.outermost = outermost;
+        // Each use counts, not the definition.
+        self.fallible = fallible;
+        Ok(Bound { input: Input::Query(Rc::new(q)), columns, fallible: can_fail, used: false })
+    }
+
+    /// The source that a name in FROM stands for.
+    fn relation(&mut self, name: &str) -> Res<(Input, Columns)> {
+        let bound = match self.with.iter().rposition(|(n, _)| n == name) {
+            Some(i) => &mut self.with[i].1,
+            None => match self.relations.get(name).ok_or(Error::Table)? {
+                Relation::Table(t) => return Ok((Input::Table(t.rows.clone()), t.columns())),
+                Relation::View(v) => {
+                    if !self.views.contains_key(name) {
+                        let with = std::mem::take(&mut self.with);
+                        let bound = self.named(v, false)?;
+                        self.with = with;
+                        self.views.insert(name.to_string(), bound);
+                    }
+                    self.views.get_mut(name).ok_or(Error::Table)?
+                }
+            },
+        };
+        bound.used = true;
+        self.fallible += bound.fallible as usize;
+        Ok((bound.input.clone(), bound.columns.clone()))
+    }
+
     pub fn query(&mut self, q: &ast::Query) -> Res<Query> {
+        self.query_as(q, None)
+    }
+
+    /// Binds a query; `own` is its entry when it may read its own name.
+    fn query_as(&mut self, q: &ast::Query, own: Option<&ast::Named>) -> Res<Query> {
+        let outer_names = self.with.len();
+        let mut listed = HashSet::new();
+        if !q.with.iter().all(|n| listed.insert(&n.name)) {
+            return Err(Error::Table);
+        }
+        for n in &q.with {
+            let bound = self.named(n, q.recursive)?;
+            self.with.push((n.name.clone(), bound));
+        }
         let height = self.scopes.len();
         let saved = std::mem::replace(&mut self.outermost, usize::MAX);
         let simple = q.rest.is_empty();
         let mut order = Vec::new();
         let (first, names, mut types) =
             self.select(&q.first, if simple { Some((&q.order, &mut order)) } else { None })?;
+        // Only `first UNION [ALL] step` can read its own name, and only in the step.
+        let own = own.filter(|n| {
+            matches!(q.rest[..], [(SetOp::Union | SetOp::UnionAll, _)])
+                && q.order.is_empty()
+                && q.limit.is_none()
+                && !listed.contains(&n.name)
+        });
+        let mut new_rows = None;
+        if let Some(n) = own {
+            let rows = NewRows::default();
+            let bound = Bound {
+                input: Input::NewRows(rows.clone()),
+                columns: named_columns(n.columns.as_ref(), &names, &types)?,
+                fallible: false,
+                used: false,
+            };
+            self.with.push((n.name.clone(), bound));
+            new_rows = Some(rows);
+        }
         let mut rest = Vec::new();
         for (op, s) in &q.rest {
             let (s, _, ts) = self.select(s, None)?;
@@ -179,6 +284,10 @@ impl<'a> Binder<'a> {
             }
             rest.push((*op, s));
         }
+        if own.is_some() && self.with.last().is_some_and(|(_, b)| !b.used) {
+            new_rows = None;
+        }
+        self.with.truncate(outer_names);
         if !simple {
             for (key, desc) in &q.order {
                 let i = output_key(key, &names)?.ok_or(match key {
@@ -193,6 +302,7 @@ impl<'a> Binder<'a> {
         Ok(Query {
             first,
             rest,
+            new_rows,
             order,
             limit: q.limit,
             offset: q.offset,
@@ -214,14 +324,11 @@ impl<'a> Binder<'a> {
         let mut inputs = Vec::new();
         for src in &s.from {
             inputs.push(match &src.kind {
-                SourceKind::Table(t) => {
-                    let t = self.tables.get(t).ok_or(Error::Table)?;
-                    (Input::Table(t.rows.clone()), t.columns())
-                }
+                SourceKind::Table(t) => self.relation(t)?,
                 SourceKind::Query(q) => {
                     let q = self.query(q)?;
-                    let cols = q.names.iter().cloned().zip(q.types.iter().copied()).collect();
-                    (Input::Query(q), cols)
+                    let cols = named_columns(None, &q.names, &q.types)?;
+                    (Input::Query(Rc::new(q)), cols)
                 }
             });
         }

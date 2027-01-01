@@ -8,8 +8,15 @@ fn column_index(r: Rel, name: str) -> u64 fails { SqlError } {
 }
 
 fn need_table(d: Db, name: str) -> u64 fails { SqlError } {
+    need_kind(d, name, false)?
+}
+
+/// The table, or the view, called `name`.
+fn need_kind(d: Db, name: str, view: bool) -> u64 fails { SqlError } {
     let .Some(t) = d.find(name) else { fail SqlError.Table }
-    t
+    let i: u64 = t
+    if d.rels[i].view.is_some() != view { fail SqlError.Table }
+    i
 }
 
 fn create(mut z: Analyzer, name: str, cols: Vec<ColDef>) fails { SqlError } {
@@ -26,6 +33,15 @@ fn create(mut z: Analyzer, name: str, cols: Vec<ColDef>) fails { SqlError } {
         want(t, cols[i].ty)?
     }
     z.db.rels.push(Rel { name: name.clone(), cols: cols.clone(), cells: [], indexes: [] })
+    z.db.tables += 1
+}
+
+fn create_view(mut z: Analyzer, name: str, view: View, q: u64) fails { SqlError } {
+    if z.db.find(name).is_some() { fail SqlError.Table }
+    z.query(q)?
+    // The check has left its slots behind the stored relations.
+    z.db.rels.truncate(z.db.tables)
+    z.db.rels.push(Rel { name: name.clone(), cols: [], cells: [], indexes: [], view: .Some(view.clone()) })
     z.db.tables += 1
 }
 
@@ -274,8 +290,12 @@ fn execute(mut z: Analyzer, st: Stmt, mut out: std.bytes.Bytes) fails { SqlError
             create(mut z, name, cols)?
             out.push_str("ok\n")
         }
-        .Drop(name) => {
-            let t = need_table(z.db, name)?
+        .CreateView { name, view, q } => {
+            create_view(mut z, name, view, q)?
+            out.push_str("ok\n")
+        }
+        .Drop { name, view } => {
+            let t = need_kind(z.db, name, view)?
             let _ = try z.db.rels.remove(t)
             z.db.tables -= 1
             out.push_str("ok\n")
@@ -312,7 +332,7 @@ fn statement(mut p: Parser, end: u64, mut z: Analyzer, mut out: std.bytes.Bytes)
 pub fn run_script(d: [u8]) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     let p = Parser { toks: lex(d), at: 0, ast: Ast.new() }
-    let z = Analyzer { ast: Ast.new(), db: Db.new(), levels: [], open: [] }
+    let z = Analyzer { ast: Ast.new(), db: Db.new(), names: [], views: [], levels: [], open: [] }
     let start: u64 = 0
     while p.toks[start].k != TokKind.End {
         let end = start
@@ -320,6 +340,8 @@ pub fn run_script(d: [u8]) -> std.bytes.Bytes {
         if end > start {
             p.at = start
             p.ast = Ast.new()
+            z.names = []
+            z.views = []
             z.levels = []
             z.open = []
             match (try statement(mut p, end, mut z, mut out)) {

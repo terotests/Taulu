@@ -9,17 +9,24 @@ pub struct Index {
     next: Vec<u64>
 }
 
-/// A relation: a stored table, or the slot of a subquery in FROM.
+/// A view is kept as the tokens of its query and parsed into each statement that uses it.
+pub struct View {
+    labels: Vec<str>
+    toks: Vec<Tok>
+}
+
+/// A relation: a stored table, a view (it has no columns or rows here), or the slot of a query in FROM.
 pub struct Rel {
     name: str
     cols: Vec<ColDef>
     cells: Vec<Val>
     n: u64 = 0
     indexes: Vec<Index>
+    view: Option<View> = .None
 }
 
 pub struct Db {
-    /// Tables first; slots for FROM subqueries follow while a statement runs.
+    /// Tables and views first; slots for queries in FROM follow while a statement runs.
     rels: Vec<Rel>
     tables: u64
     saved: Vec<Rel>
@@ -40,7 +47,7 @@ pub fn Db.find(d: Db, name: str) -> Option<u64> {
 pub fn Db.snapshot(d: Db) -> Vec<Rel> {
     let out: Vec<Rel> = []
     for i in 0..d.tables {
-        out.push(Rel { name: d.rels[i].name.clone(), cols: d.rels[i].cols.clone(), cells: d.rels[i].cells.clone(), n: d.rels[i].n, indexes: [] })
+        out.push(Rel { name: d.rels[i].name.clone(), cols: d.rels[i].cols.clone(), cells: d.rels[i].cells.clone(), n: d.rels[i].n, indexes: [], view: d.rels[i].view.clone() })
     }
     out
 }

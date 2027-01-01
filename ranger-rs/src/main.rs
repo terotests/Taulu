@@ -124,7 +124,7 @@ fn is_alpha(c: i64) -> bool {
 }
 
 fn keywords() -> HashMap<String, bool> {
-    let all = "create table primary key not null unique default drop insert into values select update set where delete from begin commit rollback distinct as join cross inner left outer on group by having union all except intersect order asc desc limit offset case when then else end and or in is between like exists int text";
+    let all = "create table primary key not null unique default drop insert into values select update set where delete from begin commit rollback distinct as join cross inner left outer on group by having union all except intersect order asc desc limit offset case when then else end and or in is between like exists int text with recursive view";
     let mut m: HashMap<String, bool> = HashMap::new();
     for w in all.split(' ') {
         m.insert(w.to_string(), true);
@@ -249,11 +249,20 @@ enum Ex {
 }
 
 struct Query {
+    withs: Vec<With>,
     cores: Vec<Core>,
     ops: Vec<i64>,
     order: Vec<OrdKey>,
     limit: i64,
     offset: i64,
+}
+
+// One name of a WITH list. rec: RECURSIVE stands before the list.
+struct With {
+    name: String,
+    cols: Vec<String>,
+    q: Query,
+    rec: bool,
 }
 
 const SET_UNION: i64 = 0;
@@ -310,6 +319,8 @@ enum Stmt {
     Rollback,
     Create(String, Vec<ColDef>),
     DropT(String),
+    CreateView(String, Vec<String>, Rc<Query>),
+    DropView(String),
     InsertV(String, Vec<String>, Vec<Vec<Ex>>),
     InsertQ(String, Vec<String>, Box<Query>),
     Update(String, Vec<String>, Vec<Ex>, Vec<Ex>),
@@ -443,7 +454,7 @@ impl Parser {
     }
 
     fn stmt_body(&mut self) -> Result<Stmt, String> {
-        if self.is_kw("select") {
+        if self.at_query() {
             let q = self.query()?;
             return Ok(Stmt::Select(Box::new(q)));
         }
@@ -460,8 +471,14 @@ impl Parser {
             return self.create();
         }
         if self.kw("drop") {
-            self.need_kw("table")?;
+            let is_view = self.kw("view");
+            if !is_view {
+                self.need_kw("table")?;
+            }
             let t = self.name()?;
+            if is_view {
+                return Ok(Stmt::DropView(t));
+            }
             return Ok(Stmt::DropT(t));
         }
         if self.kw("insert") {
@@ -504,6 +521,13 @@ impl Parser {
     }
 
     fn create(&mut self) -> Result<Stmt, String> {
+        if self.kw("view") {
+            let v = self.name()?;
+            let cols = self.opt_names()?;
+            self.need_kw("as")?;
+            let q = self.query()?;
+            return Ok(Stmt::CreateView(v, cols, Rc::new(q)));
+        }
         self.need_kw("table")?;
         let t = self.name()?;
         self.need_sym("(")?;
@@ -579,21 +603,27 @@ impl Parser {
         Ok(ColDef { name: name, t: t, pk: pk, notnull: notnull, uniq: uniq, def: def })
     }
 
-    fn insert(&mut self) -> Result<Stmt, String> {
-        self.need_kw("into")?;
-        let t = self.name()?;
-        let mut cols: Vec<String> = Vec::new();
+    // [(name, ...)]
+    fn opt_names(&mut self) -> Result<Vec<String>, String> {
+        let mut out: Vec<String> = Vec::new();
         if self.sym("(") {
             loop {
                 let c = self.name()?;
-                cols.push(c);
+                out.push(c);
                 if !self.sym(",") {
                     break;
                 }
             }
             self.need_sym(")")?;
         }
-        if self.is_kw("select") {
+        Ok(out)
+    }
+
+    fn insert(&mut self) -> Result<Stmt, String> {
+        self.need_kw("into")?;
+        let t = self.name()?;
+        let cols = self.opt_names()?;
+        if self.at_query() {
             let q = self.query()?;
             return Ok(Stmt::InsertQ(t, cols, Box::new(q)));
         }
@@ -625,7 +655,32 @@ impl Parser {
 
     // ---- queries
 
+    fn at_query(&self) -> bool {
+        self.is_kw("select") || self.is_kw("with")
+    }
+
+    fn with_list(&mut self) -> Result<Vec<With>, String> {
+        let mut out: Vec<With> = Vec::new();
+        if self.kw("with") {
+            let rec = self.kw("recursive");
+            loop {
+                let name = self.name()?;
+                let cols = self.opt_names()?;
+                self.need_kw("as")?;
+                self.need_sym("(")?;
+                let q = self.query()?;
+                self.need_sym(")")?;
+                out.push(With { name: name, cols: cols, q: q, rec: rec });
+                if !self.sym(",") {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn query(&mut self) -> Result<Query, String> {
+        let withs = self.with_list()?;
         let mut cores: Vec<Core> = Vec::new();
         let mut ops: Vec<i64> = Vec::new();
         loop {
@@ -670,7 +725,7 @@ impl Parser {
                 offset = self.number()?;
             }
         }
-        Ok(Query { cores: cores, ops: ops, order: order, limit: limit, offset: offset })
+        Ok(Query { withs: withs, cores: cores, ops: ops, order: order, limit: limit, offset: offset })
     }
 
     fn core(&mut self) -> Result<Core, String> {
@@ -839,7 +894,7 @@ impl Parser {
         let neg = self.kw("not");
         if self.kw("in") {
             self.need_sym("(")?;
-            if self.is_kw("select") {
+            if self.at_query() {
                 let q = self.query()?;
                 self.need_sym(")")?;
                 return Ok(Ex::InQ(bx(l), Box::new(q), neg));
@@ -943,7 +998,7 @@ impl Parser {
             return Ok(Ex::Lit(Val::Null));
         }
         if self.sym("(") {
-            if self.is_kw("select") {
+            if self.at_query() {
                 let q = self.query()?;
                 self.need_sym(")")?;
                 return Ok(Ex::Sub(Box::new(q)));
@@ -1078,10 +1133,16 @@ struct AggSpec {
     arg: BE,
 }
 
+// Where the rows of a source come from.
+const S_TABLE: i64 = 0; // at: index in tables
+const S_QUERY: i64 = 1; // the source's own query, in sub
+const S_DEF: i64 = 2; // a WITH name or a view; at: index in defs
+const S_WORK: i64 = 3; // the new rows of a recursive query; at: its uid
+
 struct BSrc {
     join: i64,
-    // table index, or -1 for a query
-    ti: i64,
+    from: i64,
+    at: i64,
     sub: Vec<BQuery>,
     width: usize,
     uid: i64,
@@ -1118,6 +1179,8 @@ struct BQuery {
     uid: i64,
     // uses no column of an enclosing query, so one run per statement is enough
     closed: bool,
+    // `first UNION [ALL] step`, where step reads the rows of this query
+    rec: bool,
     cores: Vec<BCore>,
     ops: Vec<i64>,
     ords: Vec<BOrd>,
@@ -1309,16 +1372,32 @@ struct Table {
     idx_ok: bool,
 }
 
+// A view is bound anew by each statement that uses it.
+struct View {
+    name: String,
+    cols: Vec<String>,
+    q: Rc<Query>,
+}
+
 // What a scope allows at the moment.
 const M_PRE: i64 = 0; // WHERE, ON, GROUP BY: columns, no aggregates
 const M_PLAIN: i64 = 1; // items of a query that is not grouped
 const M_GROUPED: i64 = 2; // items, HAVING, ORDER BY of a grouped query
 const M_ARG: i64 = 3; // inside an aggregate
 
+#[derive(Clone)]
 struct ScopeSrc {
     name: String,
     cols: Vec<String>,
     types: Vec<i64>,
+}
+
+// What a name in FROM stands for: src has the name and the columns.
+#[derive(Clone)]
+struct Named {
+    from: i64,
+    at: i64,
+    src: ScopeSrc,
 }
 
 struct Scope {
@@ -1365,10 +1444,21 @@ struct Ent {
 
 struct Engine {
     tables: Vec<Table>,
+    views: Vec<View>,
     snap: Vec<Table>,
+    snap_views: Vec<View>,
     in_tx: bool,
     // binder
     scopes: Vec<Scope>,
+    // the WITH names, innermost last
+    withs: Vec<Named>,
+    // scopes and WITH names below these are out of sight
+    scope_floor: usize,
+    with_floor: usize,
+    // the views this statement has used so far
+    used: Vec<Named>,
+    // the queries of WITH names and views; each runs at most once
+    defs: Vec<Rc<BQuery>>,
     min_ref: i64,
     next_uid: i64,
     // executor, per statement
@@ -1376,6 +1466,8 @@ struct Engine {
     frames: Vec<Frame>,
     results: HashMap<i64, Rc<RowSet>>,
     scans: HashMap<i64, Rc<RowSet>>,
+    // the new rows of each recursive query that is running
+    work: HashMap<i64, Rc<RowSet>>,
     indexes: HashMap<i64, Rc<Index>>,
     insets: HashMap<i64, Rc<InSet>>,
 }
@@ -1394,6 +1486,56 @@ fn copy_tables(from: &Vec<Table>) -> Vec<Table> {
         out.push(Table { name: t.name.clone(), cols: t.cols.clone(), rows: rows, idx: idx, idx_ok: false });
     }
     out
+}
+
+fn copy_views(from: &Vec<View>) -> Vec<View> {
+    let mut out: Vec<View> = Vec::new();
+    for v in from.iter() {
+        out.push(View { name: v.name.clone(), cols: v.cols.clone(), q: Rc::clone(&v.q) });
+    }
+    out
+}
+
+// The last one of that name, from index floor on, or -1.
+fn find_named(l: &Vec<Named>, floor: usize, name: &str) -> i64 {
+    let mut i: i64 = l.len() as i64 - 1;
+    while i >= floor as i64 {
+        if l[i as usize].src.name == name {
+            return i;
+        }
+        i -= 1;
+    }
+    -1
+}
+
+// Does the query of a WITH RECURSIVE name read that name? Only the second
+// SELECT of a set operation can, in its own FROM.
+fn reads_itself(w: &With) -> bool {
+    if !w.rec || w.q.cores.len() != 2 {
+        return false;
+    }
+    for inner in w.q.withs.iter() {
+        if inner.name == w.name {
+            return false;
+        }
+    }
+    for s in w.q.cores[1].srcs.iter() {
+        if s.sub.len() == 0 && s.table == w.name {
+            return true;
+        }
+    }
+    false
+}
+
+// The column names of a WITH name or a view.
+fn header(cols: &Vec<String>, names: &Vec<String>) -> Result<Vec<String>, String> {
+    if cols.len() == 0 {
+        return Ok(names.clone());
+    }
+    if cols.len() != names.len() {
+        return Err(kind("arity"));
+    }
+    Ok(cols.clone())
 }
 
 fn kind(s: &str) -> String {
@@ -1503,15 +1645,23 @@ impl Engine {
     fn new() -> Engine {
         Engine {
             tables: Vec::new(),
+            views: Vec::new(),
             snap: Vec::new(),
+            snap_views: Vec::new(),
             in_tx: false,
             scopes: Vec::new(),
+            withs: Vec::new(),
+            scope_floor: 0,
+            with_floor: 0,
+            used: Vec::new(),
+            defs: Vec::new(),
             min_ref: 0,
             next_uid: 0,
             failed: false,
             frames: Vec::new(),
             results: HashMap::new(),
             scans: HashMap::new(),
+            work: HashMap::new(),
             indexes: HashMap::new(),
             insets: HashMap::new(),
         }
@@ -1519,12 +1669,18 @@ impl Engine {
 
     fn reset(&mut self) {
         self.scopes = Vec::new();
+        self.withs = Vec::new();
+        self.scope_floor = 0;
+        self.with_floor = 0;
+        self.used = Vec::new();
+        self.defs = Vec::new();
         self.min_ref = 1000000;
         self.next_uid = 0;
         self.failed = false;
         self.frames = Vec::new();
         self.results = HashMap::new();
         self.scans = HashMap::new();
+        self.work = HashMap::new();
         self.indexes = HashMap::new();
         self.insets = HashMap::new();
     }
@@ -1543,6 +1699,25 @@ impl Engine {
             i += 1;
         }
         -1
+    }
+
+    fn view_index(&self, name: &str) -> i64 {
+        let mut i: usize = 0;
+        while i < self.views.len() {
+            if self.views[i].name == name {
+                return i as i64;
+            }
+            i += 1;
+        }
+        -1
+    }
+
+    // Tables and views share their names.
+    fn need_free(&self, name: &str) -> Result<bool, String> {
+        if self.table_index(name) >= 0 || self.view_index(name) >= 0 {
+            return Err(kind("table"));
+        }
+        Ok(true)
     }
 
     fn need_table(&self, name: &str) -> Result<usize, String> {
@@ -1610,7 +1785,7 @@ impl Engine {
 
     fn resolve(&mut self, tbl: &str, name: &str) -> Result<BT, String> {
         let mut k: i64 = self.scopes.len() as i64 - 1;
-        while k >= 0 {
+        while k >= self.scope_floor as i64 {
             let ku = k as usize;
             let mut hits: i64 = 0;
             let mut named = false;
@@ -1876,7 +2051,79 @@ impl Engine {
         Ok(BT { e: BE::AggRef(at), t: t })
     }
 
+    // Binds the query of a WITH name or a view: it sees no columns of the
+    // queries around it. The result is what the name stands for.
+    fn define(&mut self, name: &str, cols: &Vec<String>, q: &Query, rec: bool) -> Result<Named, String> {
+        let floor = self.scope_floor;
+        self.scope_floor = self.scopes.len();
+        let b = self.bind_named(q, name, cols, rec)?;
+        self.scope_floor = floor;
+        let src = ScopeSrc { name: name.to_string(), cols: b.names.clone(), types: b.types.clone() };
+        let at = self.defs.len() as i64;
+        self.defs.push(Rc::new(b));
+        Ok(Named { from: S_DEF, at: at, src: src })
+    }
+
+    // Brings the names of a WITH list in sight, one after the other.
+    fn bind_withs(&mut self, l: &Vec<With>) -> Result<bool, String> {
+        let mut own: Vec<String> = Vec::new();
+        for w in l.iter() {
+            if own.contains(&w.name) {
+                return Err(kind("table"));
+            }
+            own.push(w.name.clone());
+            let d = self.define(&w.name, &w.cols, &w.q, reads_itself(w))?;
+            self.withs.push(d);
+        }
+        Ok(true)
+    }
+
+    fn use_view(&mut self, name: &str) -> Result<Named, String> {
+        let seen = find_named(&self.used, 0, name);
+        if seen >= 0 {
+            return Ok(self.used[seen as usize].clone());
+        }
+        let vi = self.view_index(name);
+        if vi < 0 {
+            return Err(kind("table"));
+        }
+        let cols = self.views[vi as usize].cols.clone();
+        let q = Rc::clone(&self.views[vi as usize].q);
+        let d = self.define_view(name, &cols, &q)?;
+        self.used.push(d.clone());
+        Ok(d)
+    }
+
+    // A view does not see the WITH names of the query that uses it.
+    fn define_view(&mut self, name: &str, cols: &Vec<String>, q: &Query) -> Result<Named, String> {
+        let floor = self.with_floor;
+        self.with_floor = self.withs.len();
+        let d = self.define(name, cols, q, false)?;
+        self.with_floor = floor;
+        Ok(d)
+    }
+
+    fn find_source(&mut self, name: &str) -> Result<Named, String> {
+        let w = find_named(&self.withs, self.with_floor, name);
+        if w >= 0 {
+            return Ok(self.withs[w as usize].clone());
+        }
+        let ti = self.table_index(name);
+        if ti >= 0 {
+            return Ok(Named { from: S_TABLE, at: ti, src: self.table_scope_src(ti as usize, name) });
+        }
+        self.use_view(name)
+    }
+
     fn bind_query(&mut self, q: &Query) -> Result<BQuery, String> {
+        self.bind_named(q, "", &Vec::new(), false)
+    }
+
+    // cols, when there are any, name the output columns. With rec the second
+    // SELECT may read the rows of the query itself by its name.
+    fn bind_named(&mut self, q: &Query, name: &str, cols: &Vec<String>, rec: bool) -> Result<BQuery, String> {
+        let outer_withs = self.withs.len();
+        self.bind_withs(&q.withs)?;
         let uid = self.uid();
         let base = self.scopes.len() as i64;
         let outer_min = self.min_ref;
@@ -1892,6 +2139,10 @@ impl Engine {
             if cores.len() == 0 {
                 names = b.names.clone();
                 types = b.types.clone();
+                if rec {
+                    let src = ScopeSrc { name: name.to_string(), cols: header(cols, &names)?, types: types.clone() };
+                    self.withs.push(Named { from: S_WORK, at: uid, src: src });
+                }
             } else {
                 if b.types.len() != types.len() {
                     return Err(kind("arity"));
@@ -1925,7 +2176,11 @@ impl Engine {
         if outer_min < self.min_ref {
             self.min_ref = outer_min;
         }
-        Ok(BQuery { uid: uid, closed: closed, cores: cores, ops: ops, ords: ords, names: names, types: types, limit: q.limit, offset: q.offset })
+        while self.withs.len() > outer_withs {
+            self.withs.pop();
+        }
+        names = header(cols, &names)?;
+        Ok(BQuery { uid: uid, closed: closed, rec: rec, cores: cores, ops: ops, ords: ords, names: names, types: types, limit: q.limit, offset: q.offset })
     }
 
     // The output column an ORDER BY key means, or -1 for an expression.
@@ -1956,28 +2211,33 @@ impl Engine {
         }
     }
 
-    fn bind_source(&mut self, s: &Src, base: i64) -> Result<BSrc, String> {
+    // Binds a source; its columns go to views.
+    fn bind_source(&mut self, s: &Src, views: &mut Vec<ScopeSrc>) -> Result<BSrc, String> {
         let uid = self.uid();
-        let mut ti: i64 = -1;
-        let mut width: usize = 0;
+        let mut from: i64 = S_QUERY;
+        let mut at: i64 = -1;
+        let mut view = ScopeSrc { name: s.alias.clone(), cols: Vec::new(), types: Vec::new() };
         let mut sub: Vec<BQuery> = Vec::new();
         if s.sub.len() == 0 {
-            let at = self.need_table(&s.table)?;
-            ti = at as i64;
-            width = self.tables[at].cols.len();
+            let d = self.find_source(&s.table)?;
+            from = d.from;
+            at = d.at;
+            view.cols = d.src.cols.clone();
+            view.types = d.src.types.clone();
         } else {
             // the scope of this query is not pushed yet: its other sources
             // are out of sight, enclosing queries are not
             let q = self.bind_query(&s.sub[0])?;
-            width = q.types.len();
+            view.cols = q.names.clone();
+            view.types = q.types.clone();
             sub.push(q);
         }
-        if base < 0 {
-            return Err(kind("table"));
-        }
+        let width = view.types.len();
+        views.push(view);
         Ok(BSrc {
             join: s.join,
-            ti: ti,
+            from: from,
+            at: at,
             sub: sub,
             width: width,
             uid: uid,
@@ -1993,22 +2253,16 @@ impl Engine {
         let outer_min = self.min_ref;
         self.min_ref = 1000000;
         let mut srcs: Vec<BSrc> = Vec::new();
+        let mut views: Vec<ScopeSrc> = Vec::new();
         for s in c.srcs.iter() {
-            let b = self.bind_source(s, base)?;
+            let b = self.bind_source(s, &mut views)?;
             srcs.push(b);
         }
         self.push_scope();
         let top = self.scopes.len() - 1;
         let mut ons: Vec<Vec<BE>> = Vec::new();
         let mut k: usize = 0;
-        while k < srcs.len() {
-            let mut view = ScopeSrc { name: c.srcs[k].alias.clone(), cols: Vec::new(), types: Vec::new() };
-            if srcs[k].ti >= 0 {
-                view = self.table_scope_src(srcs[k].ti as usize, &c.srcs[k].alias);
-            } else {
-                view.cols = srcs[k].sub[0].names.clone();
-                view.types = srcs[k].sub[0].types.clone();
-            }
+        for view in views {
             self.scopes[top].srcs.push(view);
             let on = self.bind_conds(&c.srcs[k].on)?;
             ons.push(on);
@@ -2434,6 +2688,9 @@ impl Engine {
                 return Rc::clone(r);
             }
         }
+        if q.rec {
+            return self.run_recursive(q);
+        }
         let first = self.run_core(&q.cores[0]);
         let mut rows = first.rows;
         let keys = first.keys;
@@ -2484,6 +2741,56 @@ impl Engine {
         res
     }
 
+    // `first UNION [ALL] step`: step runs on the new rows until none come.
+    fn run_recursive(&mut self, q: &BQuery) -> Rc<RowSet> {
+        let all = q.ops[0] == SET_UNION_ALL;
+        let mut seen: HashMap<String, bool> = HashMap::new();
+        let mut rows: Vec<Rc<Row>> = Vec::new();
+        let mut step: usize = 0;
+        let mut go = true;
+        while go {
+            let got = self.run_core(&q.cores[step]);
+            let mut fresh: Vec<Rc<Row>> = Vec::new();
+            for r in got.rows.iter() {
+                let mut is_new = true;
+                if !all {
+                    let k = row_key(r);
+                    is_new = !seen.contains_key(&k);
+                    if is_new {
+                        seen.insert(k, true);
+                    }
+                }
+                if is_new {
+                    rows.push(Rc::clone(r));
+                    fresh.push(Rc::clone(r));
+                }
+            }
+            step = 1;
+            // after a failure the values are not right and might never end
+            go = fresh.len() > 0 && !self.failed;
+            self.work.insert(q.uid, Rc::new(RowSet { rows: fresh }));
+        }
+        let res = Rc::new(RowSet { rows: rows });
+        self.results.insert(q.uid, Rc::clone(&res));
+        res
+    }
+
+    fn source_rows(&mut self, s: &BSrc) -> Rc<RowSet> {
+        if s.from == S_TABLE {
+            return self.scan_table(s.at);
+        }
+        if s.from == S_DEF {
+            let q = Rc::clone(&self.defs[s.at as usize]);
+            return self.run_query(&q);
+        }
+        if s.from == S_WORK {
+            if let Some(r) = self.work.get(&s.at) {
+                return Rc::clone(r);
+            }
+        }
+        self.run_query(&s.sub[0])
+    }
+
     fn scan_table(&mut self, ti: i64) -> Rc<RowSet> {
         if let Some(r) = self.scans.get(&ti) {
             return Rc::clone(r);
@@ -2516,7 +2823,7 @@ impl Engine {
     }
 
     fn index_for(&mut self, s: &BSrc, at: usize, set: &Rc<RowSet>) -> Rc<Index> {
-        let stable = s.ti >= 0 || s.sub[0].closed;
+        let stable = s.from == S_TABLE || s.from == S_DEF || (s.from == S_QUERY && s.sub[0].closed);
         if stable {
             if let Some(ix) = self.indexes.get(&s.uid) {
                 return Rc::clone(ix);
@@ -2714,13 +3021,8 @@ impl Engine {
         // sources first: they do not see this query's frame
         let mut sets: Vec<Rc<RowSet>> = Vec::new();
         for s in c.srcs.iter() {
-            if s.ti >= 0 {
-                let r = self.scan_table(s.ti);
-                sets.push(r);
-            } else {
-                let r = self.run_query(&s.sub[0]);
-                sets.push(r);
-            }
+            let r = self.source_rows(s);
+            sets.push(r);
         }
         let no_aggs = Rc::new(Row { v: Vec::new() });
         self.frames.push(Frame { t: Rc::new(Tup { r: Vec::new() }), aggs: no_aggs });
@@ -2787,6 +3089,7 @@ impl Engine {
                     return Err(kind("transaction"));
                 }
                 self.snap = copy_tables(&self.tables);
+                self.snap_views = copy_views(&self.views);
                 self.in_tx = true;
                 Ok(kind("ok"))
             }
@@ -2795,6 +3098,7 @@ impl Engine {
                     return Err(kind("transaction"));
                 }
                 self.snap = Vec::new();
+                self.snap_views = Vec::new();
                 self.in_tx = false;
                 Ok(kind("ok"))
             }
@@ -2803,7 +3107,9 @@ impl Engine {
                     return Err(kind("transaction"));
                 }
                 self.tables = copy_tables(&self.snap);
+                self.views = copy_views(&self.snap_views);
                 self.snap = Vec::new();
+                self.snap_views = Vec::new();
                 self.in_tx = false;
                 Ok(kind("ok"))
             }
@@ -2811,6 +3117,20 @@ impl Engine {
             Stmt::DropT(t) => {
                 let ti = self.need_table(t)?;
                 self.tables.remove(ti);
+                Ok(kind("ok"))
+            }
+            Stmt::CreateView(v, cols, q) => {
+                self.need_free(v)?;
+                self.define_view(v, cols, q)?;
+                self.views.push(View { name: v.clone(), cols: cols.clone(), q: Rc::clone(q) });
+                Ok(kind("ok"))
+            }
+            Stmt::DropView(v) => {
+                let vi = self.view_index(v);
+                if vi < 0 {
+                    return Err(kind("table"));
+                }
+                self.views.remove(vi as usize);
                 Ok(kind("ok"))
             }
             Stmt::InsertV(t, cols, rows) => self.insert_values(t, cols, rows),
@@ -2846,9 +3166,7 @@ impl Engine {
     }
 
     fn create(&mut self, t: &str, cols: &Vec<ColDef>) -> Result<String, String> {
-        if self.table_index(t) >= 0 {
-            return Err(kind("table"));
-        }
+        self.need_free(t)?;
         let mut idx: Vec<KeySet> = Vec::new();
         let mut names: HashMap<String, bool> = HashMap::new();
         for c in cols.iter() {

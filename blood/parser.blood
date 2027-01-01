@@ -133,7 +133,7 @@ fn Parser.comparison(mut p: Parser) -> u64 fails { SqlError } {
     }
     if p.eat_word("in") {
         p.need_sym("(")?
-        if p.is_word("select") {
+        if p.at_query() {
             let q = p.query()?
             p.need_sym(")")?
             let e = p.node(.InQuery, [l], neg)
@@ -228,7 +228,7 @@ fn Parser.primary(mut p: Parser) -> u64 fails { SqlError } {
         .Name => p.name_expr()?,
         .Sym => {
             p.need_sym("(")?
-            if p.is_word("select") {
+            if p.at_query() {
                 return p.sub_node(.Scalar)?
             }
             let e = p.expr()?
@@ -332,7 +332,32 @@ pub fn has_agg(a: Ast, e: u64) -> bool {
     false
 }
 
-fn Parser.query(mut p: Parser) -> u64 fails { SqlError } {
+fn Parser.at_query(p: Parser) -> bool {
+    p.is_word("select") || p.is_word("with")
+}
+
+/// A WITH list, when there is one.
+fn Parser.with_list(mut p: Parser) -> Vec<Cte> fails { SqlError } {
+    let out: Vec<Cte> = []
+    let more = p.eat_word("with")
+    let recursive = more && p.eat_word("recursive")
+    while more {
+        let name = p.name()?
+        let labels = p.column_list()?
+        p.need_word("as")?
+        p.need_sym("(")?
+        let q = p.query()?
+        p.need_sym(")")?
+        p.ast.queries[q].labels = move labels
+        if recursive { p.ast.queries[q].own_name = name.clone() }
+        out.push(Cte { name, q })
+        more = p.eat_sym(",")
+    }
+    out
+}
+
+pub fn Parser.query(mut p: Parser) -> u64 fails { SqlError } {
+    let ctes = p.with_list()?
     let sels: Vec<u64> = []
     let ops: Vec<SetOp> = []
     let first = p.select()?
@@ -369,7 +394,7 @@ fn Parser.query(mut p: Parser) -> u64 fails { SqlError } {
             offset = p.int()?.to_u64()
         }
     }
-    p.ast.queries.push(Query { sels, ops, keys, limit, offset, cols: [] })
+    p.ast.queries.push(Query { ctes, sels, ops, keys, limit, offset, labels: [], cols: [] })
     p.ast.queries.len() - 1
 }
 
@@ -419,7 +444,7 @@ fn Parser.item(mut p: Parser) -> Item fails { SqlError } {
 
 fn Parser.source(mut p: Parser, join: Join) -> Source fails { SqlError } {
     if p.eat_sym("(") {
-        if !p.is_word("select") { fail SqlError.Syntax }
+        if !p.at_query() { fail SqlError.Syntax }
         let q = p.query()?
         p.need_sym(")")?
         let alias = p.alias(true)?
@@ -535,18 +560,35 @@ fn Parser.column_def(mut p: Parser) -> ColDef fails { SqlError } {
     c
 }
 
-fn Parser.name_list(mut p: Parser, mut out: Vec<str>) fails { SqlError } {
-    let more = true
+/// `(c, ...)`, or nothing.
+fn Parser.column_list(mut p: Parser) -> Vec<str> fails { SqlError } {
+    let out: Vec<str> = []
+    let paren = p.eat_sym("(")
+    let more = paren
     while more {
         let n = p.name()?
         out.push(move n)
         more = p.eat_sym(",")
     }
+    if paren { p.need_sym(")")? }
+    out
+}
+
+fn Parser.create_view(mut p: Parser) -> Stmt fails { SqlError } {
+    let name = p.name()?
+    let labels = p.column_list()?
+    p.need_word("as")?
+    let start = p.at
+    let q = p.query()?
+    p.ast.queries[q].labels = labels.clone()
+    let toks = p.toks.slice(start, p.at)
+    toks.push(Tok { k: .End })
+    Stmt.CreateView { name, view: View { labels, toks }, q }
 }
 
 /// Parses one statement up to, not including, its `;`.
 pub fn Parser.statement(mut p: Parser) -> Stmt fails { SqlError } {
-    if p.is_word("select") {
+    if p.at_query() {
         let q = p.query()?
         return .Select(q)
     }
@@ -554,6 +596,7 @@ pub fn Parser.statement(mut p: Parser) -> Stmt fails { SqlError } {
     if p.eat_word("commit") { return .Commit }
     if p.eat_word("rollback") { return .Rollback }
     if p.eat_word("create") {
+        if p.eat_word("view") { return p.create_view()? }
         p.need_word("table")?
         let name = p.name()?
         p.need_sym("(")?
@@ -571,20 +614,17 @@ pub fn Parser.statement(mut p: Parser) -> Stmt fails { SqlError } {
         return Stmt.Create { name, cols }
     }
     if p.eat_word("drop") {
-        p.need_word("table")?
+        let view = p.eat_word("view")
+        if !view { p.need_word("table")? }
         let name = p.name()?
-        return .Drop(name)
+        return Stmt.Drop { name, view }
     }
     if p.eat_word("insert") {
         p.need_word("into")?
         let name = p.name()?
-        let cols: Vec<str> = []
-        if p.eat_sym("(") {
-            p.name_list(mut cols)?
-            p.need_sym(")")?
-        }
+        let cols = p.column_list()?
         let rows: Vec<Vec<u64>> = []
-        if p.is_word("select") {
+        if p.at_query() {
             let q = p.query()?
             return Stmt.Insert { name, cols, rows, q }
         }

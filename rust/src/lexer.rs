@@ -18,7 +18,7 @@ const KEYWORDS: &[&str] = &[
     "rollback", "distinct", "group", "by", "having", "union", "all", "except", "intersect",
     "order", "asc", "desc", "limit", "offset", "as", "cross", "join", "inner", "on", "left",
     "outer", "and", "or", "is", "in", "between", "like", "case", "when", "then", "else", "end",
-    "exists", "int", "text",
+    "exists", "int", "text", "with", "recursive", "view",
 ];
 
 const SYMBOLS: &[&str] = &[

@@ -194,7 +194,14 @@ pub struct Key {
     desc: bool
 }
 
+/// One `name [(c, ...)] AS (query)` of a WITH list; the query holds the column list.
+pub struct Cte {
+    name: str
+    q: u64
+}
+
 pub struct Query {
+    ctes: Vec<Cte>
     sels: Vec<u64>
     ops: Vec<SetOp>
     keys: Vec<Key>
@@ -202,6 +209,14 @@ pub struct Query {
     offset: u64 = 0
     /// True when it reads a column of an enclosing query.
     correlated: bool = false
+    /// Query of a WITH name or a view: sees no enclosing columns and runs in frames of its own.
+    apart: bool = false
+    /// The column list given to it, or empty.
+    labels: Vec<str>
+    /// The WITH RECURSIVE name it may read itself, or "".
+    own_name: str = ""
+    /// Slot of the newest rows when it does read itself, or NONE.
+    fresh: u64 = NONE
     cols: Vec<OutCol>
 }
 
@@ -237,7 +252,8 @@ pub struct Assign {
 
 pub enum Stmt {
     Create { name: str, cols: Vec<ColDef> }
-    Drop { name: str }
+    CreateView { name: str, view: View, q: u64 }
+    Drop { name: str, view: bool }
     Insert { name: str, cols: Vec<str>, rows: Vec<Vec<u64>>, q: u64 }
     Update { name: str, sets: Vec<Assign>, cond: u64 }
     Delete { name: str, cond: u64 }

@@ -100,7 +100,17 @@ pub enum Key {
     Expr(Expr),
 }
 
+/// A named query: an entry of WITH, or a view.
+pub struct Named {
+    pub name: String,
+    pub columns: Option<Vec<String>>,
+    pub query: Query,
+}
+
 pub struct Query {
+    pub with: Vec<Named>,
+    /// Whether the WITH list is RECURSIVE.
+    pub recursive: bool,
     pub first: Select,
     pub rest: Vec<(SetOp, Select)>,
     /// Key and whether it is descending.
@@ -125,6 +135,8 @@ pub enum InsertSource {
 pub enum Stmt {
     Create(String, Vec<ColumnDef>),
     Drop(String),
+    CreateView(Named),
+    DropView(String),
     Insert(String, Option<Vec<String>>, InsertSource),
     Update(String, Vec<(String, Expr)>, Option<Expr>),
     Delete(String, Option<Expr>),

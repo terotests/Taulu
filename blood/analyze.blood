@@ -19,9 +19,20 @@ struct Open {
     base: u64
 }
 
+/// A name FROM can use: query `q` (NONE for stored rows) fills slot `rel`, once per statement.
+struct Named {
+    name: str
+    q: u64
+    rel: u64
+}
+
 pub struct Analyzer {
     ast: Ast
     db: Db
+    /// WITH names in scope, innermost last.
+    names: Vec<Named>
+    /// Views this statement has used so far.
+    views: Vec<Named>
     levels: Vec<Level>
     open: Vec<Open>
 }
@@ -259,7 +270,82 @@ pub fn Analyzer.cond(mut z: Analyzer, e: u64) fails { SqlError } {
     }
 }
 
+/// A new slot for the rows of a query.
+fn Analyzer.slot(mut z: Analyzer, cols: Vec<OutCol>) -> u64 {
+    let defs: Vec<ColDef> = []
+    for c in cols { defs.push(ColDef { name: c.name.clone(), ty: c.ty }) }
+    z.db.rels.push(Rel { name: "", cols: defs, cells: [], indexes: [] })
+    z.db.rels.len() - 1
+}
+
+/// Names `cols` by the column list of query `q`, if it has one.
+fn Analyzer.label(z: Analyzer, q: u64, mut cols: Vec<OutCol>) fails { SqlError } {
+    let n = z.ast.queries[q].labels.len()
+    if n == 0 { return }
+    arity(n == cols.len())?
+    for c in 0..n { cols[c].name = z.ast.queries[q].labels[c].clone() }
+}
+
+/// Analyses the query of a WITH name or a view, out of sight of the enclosing columns.
+pub fn Analyzer.define(mut z: Analyzer, name: str, q: u64) -> Named fails { SqlError } {
+    let levels = std.mem.replace(mut z.levels, [])
+    let open = std.mem.replace(mut z.open, [])
+    z.ast.queries[q].apart = true
+    z.query(q)?
+    z.levels = move levels
+    z.open = move open
+    let cols = z.ast.queries[q].cols.clone()
+    Named { name: name.clone(), q, rel: z.slot(cols) }
+}
+
+fn Analyzer.use_view(mut z: Analyzer, name: str, v: View) -> Named fails { SqlError } {
+    for w in z.views {
+        if w.name == name { return w.clone() }
+    }
+    let p = Parser { toks: v.toks.clone(), at: 0, ast: std.mem.replace(mut z.ast, Ast.new()) }
+    let q = p.query()?
+    z.ast = move p.ast
+    z.ast.queries[q].labels = v.labels.clone()
+    let names = std.mem.replace(mut z.names, [])
+    let w = z.define(name, q)?
+    z.names = move names
+    z.views.push(w.clone())
+    w
+}
+
+/// What `name` means in FROM: the innermost WITH name, else a table or a view.
+fn Analyzer.find_source(mut z: Analyzer, name: str) -> Named fails { SqlError } {
+    let i = z.names.len()
+    while i > 0 {
+        i -= 1
+        if z.names[i].name == name { return z.names[i].clone() }
+    }
+    let .Some(r) = z.db.find(name) else { fail SqlError.Table }
+    let rel: u64 = r
+    if z.db.rels[rel].view.clone() is .Some(v) { return z.use_view(name, v)? }
+    Named { name: name.clone(), q: NONE, rel }
+}
+
+fn Analyzer.with_list(mut z: Analyzer, q: u64) fails { SqlError } {
+    let ctes = z.ast.queries[q].ctes.clone()
+    for i in 0..ctes.len() {
+        for j in 0..i {
+            if ctes[i].name == ctes[j].name { fail SqlError.Table }
+        }
+        let w = z.define(ctes[i].name, ctes[i].q)?
+        z.names.push(move w)
+    }
+}
+
+/// True for the form `first UNION [ALL] step` under WITH RECURSIVE.
+fn may_recurse(q: Query) -> bool {
+    !q.own_name.is_empty() && q.sels.len() == 2 && (q.ops[0] is .Union | .UnionAll) && q.keys.is_empty() && q.limit == NONE
+}
+
 pub fn Analyzer.query(mut z: Analyzer, q: u64) fails { SqlError } {
+    let scope = z.names.len()
+    z.with_list(q)?
+    let fresh = NONE
     z.open.push(Open { q, base: z.levels.len() })
     let ns = z.ast.queries[q].sels.len()
     let cols: Vec<OutCol> = []
@@ -268,7 +354,16 @@ pub fn Analyzer.query(mut z: Analyzer, q: u64) fails { SqlError } {
         z.select(s, q, ns == 1)?
         if i == 0 {
             cols = z.ast.sels[s].cols.clone()
+            if may_recurse(z.ast.queries[q]) {
+                let named = cols.clone()
+                z.label(q, mut named)?
+                fresh = z.slot(named)
+                z.names.push(Named { name: z.ast.queries[q].own_name.clone(), q: NONE, rel: fresh })
+            }
         } else {
+            for src in z.ast.sels[s].sources {
+                if fresh != NONE && src.rel == fresh { z.ast.queries[q].fresh = fresh }
+            }
             arity(cols.len() == z.ast.sels[s].cols.len())?
             for c in 0..cols.len() {
                 cols[c].ty = unify(cols[c].ty, z.ast.sels[s].cols[c].ty)?
@@ -280,8 +375,10 @@ pub fn Analyzer.query(mut z: Analyzer, q: u64) fails { SqlError } {
             if !z.output_key(q, i, cols)? { fail SqlError.Column }
         }
     }
+    z.label(q, mut cols)?
     z.ast.queries[q].cols = move cols
     z.open.truncate(z.open.len() - 1)
+    z.names.truncate(scope)
 }
 
 /// Settles key `i` when it names an output column; false when it is an expression.
@@ -375,15 +472,13 @@ pub fn Analyzer.select(mut z: Analyzer, s: u64, q: u64, single: bool) fails { Sq
         let rel: u64 = 0
         if sub != NONE {
             z.query(sub)?
-            let cols: Vec<ColDef> = []
-            for c in z.ast.queries[sub].cols {
-                cols.push(ColDef { name: c.name.clone(), ty: c.ty })
-            }
-            rel = z.db.rels.len()
-            z.db.rels.push(Rel { name: "", cols, cells: [], indexes: [] })
+            let cols = z.ast.queries[sub].cols.clone()
+            rel = z.slot(cols)
         } else {
-            let .Some(r) = z.db.find(z.ast.sels[s].sources[i].table) else { fail SqlError.Table }
-            rel = r
+            let table = z.ast.sels[s].sources[i].table.clone()
+            let w = z.find_source(table)?
+            z.ast.sels[s].sources[i].q = w.q
+            rel = w.rel
         }
         z.ast.sels[s].sources[i].rel = rel
         names.push(z.ast.sels[s].sources[i].alias.clone())

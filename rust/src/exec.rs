@@ -1,7 +1,7 @@
 //! Evaluation of bound expressions and queries.
 
 use crate::ast::{AggFn, BinOp, Func, SetOp};
-use crate::bind::{Agg, Index, Input, Query, Select, Source, E};
+use crate::bind::{Agg, Index, Input, NewRows, Query, Select, Source, E};
 use crate::value::{Error, Map, Res, Row, Set, Value};
 use std::cell::{Cell, OnceCell};
 use std::cmp::Ordering;
@@ -297,8 +297,14 @@ pub fn run_query(q: &Query, parent: Option<&Frame>) -> Res<Rc<Vec<Row>>> {
     if let Some(rows) = q.cache.get() {
         return Ok(rows.clone());
     }
-    let mut rows = run_select(&q.first, parent)?;
-    for (op, s) in &q.rest {
+    let first = run_select(&q.first, parent)?;
+    let (mut rows, rest) = match (&q.new_rows, &q.rest[..]) {
+        (Some(new_rows), [(op, step)]) => {
+            (run_recursive(first, *op, step, new_rows, parent)?, &[][..])
+        }
+        (_, rest) => (first, rest),
+    };
+    for (op, s) in rest {
         let right = run_select(s, parent)?;
         match op {
             SetOp::UnionAll => rows.extend(right),
@@ -341,6 +347,29 @@ pub fn run_query(q: &Query, parent: Option<&Frame>) -> Res<Rc<Vec<Row>>> {
         let _ = q.cache.set(rows.clone());
     }
     Ok(rows)
+}
+
+/// The result of a recursive query, from the rows of its first SELECT.
+fn run_recursive(
+    mut new: Vec<Row>,
+    op: SetOp,
+    step: &Select,
+    new_rows: &NewRows,
+    parent: Option<&Frame>,
+) -> Res<Vec<Row>> {
+    let mut all = Vec::new();
+    let mut seen: Set<Row> = Set::default();
+    loop {
+        if op == SetOp::Union {
+            new.retain(|r| seen.insert(r.clone()));
+        }
+        if new.is_empty() {
+            return Ok(all);
+        }
+        all.extend(new.iter().cloned());
+        new_rows.replace(Rc::new(new));
+        new = run_select(step, parent)?;
+    }
 }
 
 fn dedup(rows: &mut Vec<Row>) {
@@ -462,6 +491,7 @@ fn source_data(s: &Source, parent: Option<&Frame>) -> Res<Rc<SourceData>> {
     let (rows, keep) = match &s.input {
         Input::Table(rows) => (rows.clone(), true),
         Input::Query(q) => (run_query(q, parent)?, !q.correlated),
+        Input::NewRows(rows) => (rows.borrow().clone(), false),
     };
     let data = Rc::new(SourceData { rows, probes: Cell::new(0), index: OnceCell::new() });
     if keep {

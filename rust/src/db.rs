@@ -1,6 +1,6 @@
 //! The database, and the statements that change it.
 
-use crate::ast::{ColumnDef, Expr, InsertSource, Stmt};
+use crate::ast::{ColumnDef, Expr, InsertSource, Named, Stmt};
 use crate::bind::Binder;
 use crate::exec::{eval, passes, run_query, Frame};
 use crate::lexer::{lex, Tok};
@@ -18,7 +18,14 @@ pub struct Table {
     unique: Vec<Set<Value>>,
 }
 
-pub type Tables = HashMap<String, Rc<Table>>;
+/// What a name in the database stands for.
+#[derive(Clone)]
+pub enum Relation {
+    Table(Rc<Table>),
+    View(Rc<Named>),
+}
+
+pub type Relations = HashMap<String, Relation>;
 
 impl Table {
     pub fn columns(&self) -> Vec<(String, Ty)> {
@@ -35,9 +42,9 @@ impl Table {
 
 #[derive(Default)]
 struct Db {
-    tables: Tables,
-    /// The tables as they were at BEGIN.
-    saved: Option<Tables>,
+    relations: Relations,
+    /// The tables and views as they were at BEGIN.
+    saved: Option<Relations>,
 }
 
 pub fn run_script(src: &[u8]) -> String {
@@ -62,14 +69,22 @@ fn has_duplicates<'a>(names: impl Iterator<Item = &'a String>) -> bool {
 
 impl Db {
     fn table(&self, name: &str) -> Res<&Rc<Table>> {
-        self.tables.get(name).ok_or(Error::Table)
+        match self.relations.get(name) {
+            Some(Relation::Table(t)) => Ok(t),
+            _ => Err(Error::Table),
+        }
+    }
+
+    /// Checks that CREATE may use the name.
+    fn check_free(&self, name: &str) -> Res<()> {
+        if self.relations.contains_key(name) { Err(Error::Table) } else { Ok(()) }
     }
 
     /// Runs a statement; writes to `out` only when it succeeds.
     fn run(&mut self, stmt: Stmt, out: &mut String) -> Res<()> {
         match stmt {
             Stmt::Query(q) => {
-                let q = Binder::new(&self.tables).query(&q)?;
+                let q = Binder::new(&self.relations).query(&q)?;
                 let rows = run_query(&q, None)?;
                 out.push_str(&q.names.join("|"));
                 out.push('\n');
@@ -101,9 +116,7 @@ impl Db {
                 return Ok(());
             }
             Stmt::Create(name, defs) => {
-                if self.tables.contains_key(&name) {
-                    return Err(Error::Table);
-                }
+                self.check_free(&name)?;
                 if has_duplicates(defs.iter().map(|d| &d.name)) {
                     return Err(Error::Column);
                 }
@@ -112,22 +125,34 @@ impl Db {
                 }
                 let unique = vec![Set::default(); defs.len()];
                 let table = Table { defs: Rc::new(defs), rows: Rc::default(), unique };
-                self.tables.insert(name, Rc::new(table));
+                self.relations.insert(name, Relation::Table(Rc::new(table)));
             }
             Stmt::Drop(name) => {
-                self.tables.remove(&name).ok_or(Error::Table)?;
+                self.table(&name)?;
+                self.relations.remove(&name);
+            }
+            Stmt::CreateView(view) => {
+                self.check_free(&view.name)?;
+                Binder::new(&self.relations).named(&view, false)?;
+                self.relations.insert(view.name.clone(), Relation::View(Rc::new(view)));
+            }
+            Stmt::DropView(name) => {
+                if !matches!(self.relations.get(&name), Some(Relation::View(_))) {
+                    return Err(Error::Table);
+                }
+                self.relations.remove(&name);
             }
             Stmt::Begin => {
                 if self.saved.is_some() {
                     return Err(Error::Transaction);
                 }
-                self.saved = Some(self.tables.clone());
+                self.saved = Some(self.relations.clone());
             }
             Stmt::Commit => {
                 self.saved.take().ok_or(Error::Transaction)?;
             }
             Stmt::Rollback => {
-                self.tables = self.saved.take().ok_or(Error::Transaction)?;
+                self.relations = self.saved.take().ok_or(Error::Transaction)?;
             }
         }
         out.push_str("ok\n");
@@ -159,7 +184,7 @@ impl Db {
             }
             Ok(())
         };
-        let mut binder = Binder::new(&self.tables);
+        let mut binder = Binder::new(&self.relations);
         let input: Vec<Row> = match &source {
             InsertSource::Values(rows) => {
                 binder.open(None);
@@ -182,6 +207,8 @@ impl Db {
                 run_query(&q, None)?.to_vec()
             }
         };
+        // Its plans share the rows, which are about to change.
+        drop(binder);
         let defaults: Vec<Value> = table.defs.iter().map(|d| d.default.clone()).collect();
         let mut added = Vec::with_capacity(input.len());
         for r in &input {
@@ -212,7 +239,10 @@ impl Db {
     }
 
     fn table_mut(&mut self, name: &str) -> Res<&mut Table> {
-        self.tables.get_mut(name).map(Rc::make_mut).ok_or(Error::Table)
+        match self.relations.get_mut(name) {
+            Some(Relation::Table(t)) => Ok(Rc::make_mut(t)),
+            _ => Err(Error::Table),
+        }
     }
 
     fn update(
@@ -228,7 +258,7 @@ impl Db {
         let mut changed = Vec::new();
         let mut unique = Vec::new();
         {
-            let mut binder = Binder::new(&self.tables);
+            let mut binder = Binder::new(&self.relations);
             binder.open(Some((name.to_string(), table.columns())));
             let mut bound = Vec::new();
             for (c, e) in sets {
@@ -287,7 +317,7 @@ impl Db {
         let mut keep = Vec::new();
         let mut gone = Vec::new();
         {
-            let mut binder = Binder::new(&self.tables);
+            let mut binder = Binder::new(&self.relations);
             binder.open(Some((name.to_string(), table.columns())));
             let filter: Vec<_> =
                 filter.map(|e| binder.condition(e)).transpose()?.into_iter().collect();
