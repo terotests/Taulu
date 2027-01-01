@@ -66,6 +66,9 @@ pub struct Step {
     keys: Vec<KeyPair>
     /// The unique column that the only key looks up.
     unique: Option<u32>
+    /// The index of the table (its place among the table's indexes) that the keys look up, in
+    /// the order of its columns.
+    named: Option<u32>
     /// The rest of a LEFT JOIN's ON.
     on: Vec<Expr>
     filter: Vec<Expr>
@@ -235,28 +238,54 @@ pub fn plan_joins(db: Catalog, move steps: Vec<Step>, move pool: Vec<Conjunct>, 
     out
 }
 
-/// Uses the table's own index when a key is a unique column; the other keys become conditions.
+/// Finds the rows of a table through an index when the keys give a value to each of its columns:
+/// a unique column first, then a UNIQUE index, then the index with the most columns. The keys it
+/// does not use become conditions; without an index all keys are hashed.
 priv fn set_keys(db: Catalog, mut step: Step, move keys: Vec<KeyPair>) {
-    if step.kind is .Table(id) {
-        for k in keys {
-            if step.unique is .None && k.build is .Col(slot) {
-                let col = slot - step.offset.to_u32()
-                if db.tables[id].cols[col].unique { step.unique = .Some(col) }
-            }
-        }
-    }
-    let .Some(col) = step.unique else {
+    let chosen: Vec<u64> = []
+    if step.kind is .Table(id) { chosen = pick_index(db.tables[id], mut step, keys) }
+    if chosen.is_empty() {
         step.keys = keys
         return
     }
+    for i in chosen { step.keys.push(keys[i].clone()) }
+    for i in 0..keys.len() {
+        if chosen.contains(i) { continue }
+        let cond: Expr = .Bin { op: .Eq, a: keys[i].build.clone(), b: keys[i].probe.clone() }
+        if step.left { step.on.push(cond) } else { step.filter.push(cond) }
+    }
+}
+
+/// The key that gives a value to column `col` of the step's source.
+priv fn key_of(step: Step, keys: Vec<KeyPair>, col: u32) -> Option<u64> {
     let own = col + step.offset.to_u32()
-    for k in move keys {
-        if step.keys.is_empty() && k.build is .Col(slot) && slot == own {
-            step.keys.push(k)
-        } else if step.left {
-            step.on.push(.Bin { op: .Eq, a: k.build, b: k.probe })
-        } else {
-            step.filter.push(.Bin { op: .Eq, a: k.build, b: k.probe })
+    keys.find_index { k => k.build is .Col(slot) && slot == own }
+}
+
+/// The keys that an index of `t` looks up, in the order of its columns; none when no index fits.
+priv fn pick_index(t: TableData, mut step: Step, keys: Vec<KeyPair>) -> Vec<u64> {
+    for k in t.keys {
+        if key_of(step, keys, k.col) is .Some(i) {
+            step.unique = .Some(k.col)
+            return [i]
         }
     }
+    let best: Vec<u64> = []
+    let best_unique = false
+    for at in 0..t.indexes.len() {
+        let ix = t.indexes[at]
+        if !ix.live { continue }
+        let found: Vec<u64> = []
+        for c in ix.cols {
+            let .Some(i) = key_of(step, keys, c) else { break }
+            found.push(i)
+        }
+        if found.len() < ix.cols.len() { continue }
+        if best.is_empty() || ix.unique && !best_unique || ix.unique == best_unique && found.len() > best.len() {
+            best = found
+            best_unique = ix.unique
+            step.named = .Some(at.to_u32())
+        }
+    }
+    best
 }

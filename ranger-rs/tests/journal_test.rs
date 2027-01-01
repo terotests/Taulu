@@ -301,3 +301,60 @@ fn applying_what_a_transaction_wrote_gives_the_same_tables() {
     }
     assert_eq!(got, want);
 }
+
+// ---- indexes
+
+#[test]
+fn create_and_drop_index_are_written_as_schema_ops_and_read_back() {
+    let payload = format!("{}{}", schema_op("CREATE UNIQUE INDEX i ON n (a, s)"), schema_op("DROP INDEX i"));
+    assert_eq!(read_all(&file(vec![&payload])), "Q CREATE UNIQUE INDEX i ON n (a, s),Q DROP INDEX i");
+}
+
+/// For each live index of table `t`: its columns and the slots of every key, sorted.
+fn index_contents(c: &Catalog, t: usize) -> string {
+    let table = &c.tables[t];
+    let mut out: Vec<string> = Vec::new();
+    for k in 0..table.keys.len() {
+        if !table.keys[k].live {
+            continue;
+        }
+        let mut found: Vec<string> = Vec::new();
+        for s in 0..table.rows.len() {
+            if table.alive[s] {
+                let vals = table.key_values(k as int, &table.rows[s]);
+                let mut slots: Vec<string> = Vec::new();
+                for x in table.lookup(k as int, &vals, -1) {
+                    slots.push(format!("{}", show(&table.rows[x as usize].v[0])));
+                }
+                slots.sort();
+                found.push(slots.join(","));
+            }
+        }
+        found.sort();
+        out.push(format!("{:?}:{}", table.keys[k].cols, found.join(" ")));
+    }
+    out.join(" ")
+}
+
+#[test]
+fn applying_rows_keeps_the_indexes_of_a_table_up_to_date() {
+    let mut a = catalog();
+    a.create_index("na", 1, vec![0], false, true);
+    a.create_index("nas", 1, vec![0, 1], true, true);
+    a.end_statement(true);
+    apply_file(&mut a, &file(vec!["+ n I1 T1:a\n+ n I1 T1:b\n+ n I2 N\n+ n I1 N\n", "- n I1 T1:a\n+ n I3 T1:a\n- n I2 N\n"]));
+    let mut b = catalog();
+    apply_file(&mut b, &file(vec!["+ n I1 T1:b\n+ n I1 N\n+ n I3 T1:a\n"]));
+    b.create_index("na", 1, vec![0], false, true);
+    b.create_index("nas", 1, vec![0, 1], true, true);
+    assert_eq!(index_contents(&a, 1), index_contents(&b, 1));
+}
+
+#[test]
+fn a_remove_finds_its_row_through_a_unique_index() {
+    let mut c = catalog();
+    c.create_index("nas", 1, vec![1, 0], true, true);
+    c.end_statement(true);
+    apply_file(&mut c, &file(vec!["+ n I1 T1:a\n+ n I2 T1:a\n+ n I1 T1:b\n", "- n I2 T1:a\n"]));
+    assert_eq!((table(&c, 1), index_contents(&c, 1)), ("1|a 1|b".to_string(), "[1, 0]:1 1".to_string()));
+}

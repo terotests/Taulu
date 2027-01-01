@@ -44,6 +44,7 @@ struct Engine {
     end: int,
     pending: string,
     locked: bool,
+    loading: bool,
 }
 
 fn is_schema(s: &Statement) -> bool {
@@ -52,6 +53,8 @@ fn is_schema(s: &Statement) -> bool {
         Statement::CreateView(_) => true,
         Statement::DropTable(_) => true,
         Statement::DropView(_) => true,
+        Statement::CreateIndex(_) => true,
+        Statement::DropIndex(_) => true,
         _ => false,
     }
 }
@@ -70,7 +73,7 @@ fn context(b: &Binder) -> Ctx {
 
 impl Engine {
     fn new() -> Engine {
-        Engine { cat: Catalog::new(), file: false, disk: Disk { fd: -1 }, end: 0, pending: String::new(), locked: false }
+        Engine { cat: Catalog::new(), file: false, disk: Disk { fd: -1 }, end: 0, pending: String::new(), locked: false, loading: false }
     }
 
     /// Everything the script prints.
@@ -233,7 +236,9 @@ impl Engine {
                             applier.finish(&mut self.cat);
                             let mut parser = Parser::new(&format!("{};", op.text));
                             if let Ok(s) = parser.statement() {
+                                self.loading = true;
                                 let _ = self.step(&s);
+                                self.loading = false;
                             }
                         } else {
                             applier.apply(&mut self.cat, op);
@@ -301,6 +306,19 @@ impl Engine {
                     return Err(fail("table"));
                 }
                 self.cat.drop_name(name);
+                done(true)
+            }
+            Statement::CreateIndex(c) => {
+                let plan = Binder::new().index(&self.cat, c)?;
+                // a file was checked when it was written
+                if !self.cat.create_index(&c.name, plan.table, plan.cols, c.unique, !self.loading) {
+                    return Err(fail("constraint"));
+                }
+                done(true)
+            }
+            Statement::DropIndex(name) => {
+                Binder::new().drop_index(&self.cat, name)?;
+                self.cat.drop_index(name);
                 done(true)
             }
             Statement::Begin => done(self.cat.begin()),

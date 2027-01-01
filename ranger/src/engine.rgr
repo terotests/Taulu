@@ -22,6 +22,8 @@ class Engine {
   ; the ops of the statement that is running and of the open transaction
   def stmtOps:[string]
   def txOps:[string]
+  ; applying what the file says: CREATE UNIQUE INDEX is not checked again
+  def replaying:boolean false
 
   Constructor () {
     cat = (new Catalog)
@@ -117,7 +119,9 @@ class Engine {
         def ps:Parser (new Parser(op.text))
         def st:Stmt (ps.nextStmt())
         error = ""
+        replaying = true
         def ignored:string (this.execute(st))
+        replaying = false
         if (ignored != "ok") { error = "" }
         i = (i + 1)
       }
@@ -249,8 +253,10 @@ class Engine {
         }
         return "ok"
       }
+      case SK.CreateIndex { return this.createIndex(st b) }
       case SK.DropTable { return this.drop(st b) }
       case SK.DropView { return this.drop(st b) }
+      case SK.DropIndex { return this.drop(st b) }
     }
     return this.transaction(st)
   }
@@ -262,6 +268,20 @@ class Engine {
       cat.drop(st.name)
       this.logQuery(st)
     }
+    return "ok"
+  }
+
+  fn createIndex:string (st:Stmt b:Binder) {
+    def ix:Index (b.createIndex(st))
+    error = b.error
+    if (error != "") { return "ok" }
+    def home:Entry (cat.find(ix.table))
+    def t:Table (unwrap home.table)
+    if (false == cat.addIndex(t ix (false == replaying))) {
+      error = "constraint"
+      return ""
+    }
+    this.logQuery(st)
     return "ok"
   }
 

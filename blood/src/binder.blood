@@ -510,6 +510,7 @@ priv fn bind_source(mut b: Binder, db: Catalog, s: Source) -> BoundSource fails 
                     let (plan, cols) = bind_view(mut b, db, db.views[id].q, db.views[id].cols)?
                     add_temp(mut b, move plan, move cols)
                 }
+                .Index { .. } => fail bad(.Table)
             }
         }
     }
@@ -536,7 +537,7 @@ priv fn add_source(mut b: Binder, mut scope: Scope, mut steps: Vec<Step>, name: 
     b.common.scans += 1
     steps.push(Step {
         kind: s.kind, derived: s.derived, offset, width, used: [], left, scan: b.common.scans - 1,
-        keys: [], unique: .None, on: [], filter: [],
+        keys: [], unique: .None, named: .None, on: [], filter: [],
     })
     scope.sources.push(ScopeSource { name: name.clone(), offset, cols: s.cols })
 }
@@ -709,4 +710,18 @@ pub fn check_columns(cols: Vec<ColumnDef>) fails { SqlError } {
             .Text(_) => need_type(cols[i].ty, .Text)?
         }
     }
+}
+
+/// The table and the columns of CREATE INDEX, checked in this order: the name is free, the table
+/// is a table, the columns are columns of it (none twice).
+pub fn bind_index(db: Catalog, name: str, table: str, cols: Vec<str>) -> (u32, Vec<u32>) fails { SqlError } {
+    if db.entry(name).is_some() { fail bad(.Table) }
+    let id = db.table_id(table)?
+    let out: Vec<u32> = []
+    for c in cols {
+        let .Some(i) = db.tables[id].cols.find_index({ x => x.name == c }) else { fail bad(.Column) }
+        if out.contains(i.to_u32()) { fail bad(.Column) }
+        out.push(i.to_u32())
+    }
+    (id, out)
 }

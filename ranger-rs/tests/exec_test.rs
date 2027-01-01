@@ -474,3 +474,188 @@ fn both_limits_apply_together() {
 fn an_endless_recursion_in_exists_stops_at_the_first_row() {
     assert_eq!(ordered("SELECT EXISTS (WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT n FROM r WHERE n = 7 LIMIT 1);"), "1");
 }
+
+// ---- indexes
+
+/// a (id INT UNIQUE, g INT, s TEXT) with ids 0..99, g = id % 10 (NULL for 99),
+/// s = 'x' || id % 4; b (k INT, v INT) with k = i % 20, v = i for i in 0..40.
+/// With `indexes`: `ag` on a (g), `ags` on a (g, s) and `bk` on b (k).
+fn big(indexes: bool) -> Catalog {
+    let mut c = Catalog::new();
+    c.create_table("a", vec![column("id", Ty::Int, true), column("g", Ty::Int, false), column("s", Ty::Text, false)]);
+    c.create_table("b", vec![column("k", Ty::Int, false), column("v", Ty::Int, false)]);
+    for i in 0..100 {
+        let g = if i == 99 { Value::Null } else { Value::Int(i % 10) };
+        c.insert(0, &row(vec![Value::Int(i), g, text(&format!("x{}", i % 4))]));
+    }
+    for i in 0..40 {
+        c.insert(1, &row(vec![Value::Int(i % 20), Value::Int(i)]));
+    }
+    if indexes {
+        c.create_index("ag", 0, vec![1], false, true);
+        c.create_index("ags", 0, vec![1, 2], false, true);
+        c.create_index("bk", 1, vec![0], false, true);
+    }
+    c.end_statement(true);
+    c
+}
+
+/// The rows of a query, sorted, and the number of rows read from tables.
+fn counted(cat: &Catalog, src: &str) -> (string, int) {
+    let mut b = Binder::new();
+    let plan = match Parser::new(src).statement() {
+        Ok(Statement::Select(q)) => b.query(cat, &q),
+        _ => Err("syntax".to_string()),
+    };
+    match plan {
+        Ok(q) => {
+            let mut ctx = Ctx::new(b.queries, b.sources, b.works);
+            let mut out: Vec<string> = Vec::new();
+            for r in run(&mut ctx, cat, &q, -1).list.iter() {
+                out.push(line(r));
+            }
+            out.sort();
+            (out.join(" "), ctx.read)
+        }
+        Err(e) => (e, 0),
+    }
+}
+
+/// The rows with the indexes and without them, and the rows read with them.
+fn compared(src: &str) -> (string, string, int) {
+    let (with, read) = counted(&big(true), src);
+    let (without, _) = counted(&big(false), src);
+    (with, without, read)
+}
+
+#[test]
+fn an_equality_on_an_indexed_column_reads_only_the_rows_found() {
+    let (a, b, read) = compared("SELECT id FROM a WHERE g = 3;");
+    assert_eq!((a.clone(), read), (b, 10));
+}
+
+#[test]
+fn an_equality_written_the_other_way_round_uses_the_index_too() {
+    let (a, b, read) = compared("SELECT id FROM a WHERE 3 = g;");
+    assert_eq!((a.clone(), read), (b, 10));
+}
+
+#[test]
+fn the_other_terms_are_checked_on_the_rows_found() {
+    let (a, b, read) = compared("SELECT id FROM a WHERE g = 3 AND id > 50 AND s <> 'x1';");
+    assert_eq!((a.clone(), a, read), (b, "63 83".to_string(), 10));
+}
+
+#[test]
+fn an_index_of_two_columns_needs_an_equality_on_both() {
+    let (a, b, read) = compared("SELECT id FROM a WHERE s = 'x1' AND g = 3;");
+    assert_eq!((a.clone(), a, read), (b, "13 33 53 73 93".to_string(), 5));
+}
+
+#[test]
+fn an_equality_with_an_expression_of_literals_uses_the_index() {
+    let (a, b, read) = compared("SELECT id FROM a WHERE g = 1 + 2 AND s = 'x' || 1;");
+    assert_eq!((a.clone(), read), (b, 5));
+}
+
+#[test]
+fn an_equality_with_null_finds_no_rows_and_reads_none() {
+    let (a, b, read) = compared("SELECT id FROM a WHERE g = NULL;");
+    assert_eq!((a.clone(), a, read), (b, "".to_string(), 0));
+}
+
+#[test]
+fn without_an_equality_the_table_is_scanned() {
+    let (a, b, read) = compared("SELECT id FROM a WHERE g > 8;");
+    assert_eq!((a.clone(), read), (b, 100));
+}
+
+#[test]
+fn a_join_finds_the_rows_of_the_source_on_its_right_through_its_index() {
+    let (a, b, read) = compared("SELECT a.id, b.v FROM a JOIN b ON b.k = a.id WHERE a.id < 5;");
+    // a is scanned, then b is found through bk: 2 rows for each of 5 rows of a
+    assert_eq!((a.clone(), read), (b, 100 + 5 * 2));
+}
+
+#[test]
+fn a_left_join_through_an_index_keeps_rows_without_a_partner() {
+    let (a, b, _) = compared("SELECT a.id, b.v FROM a LEFT JOIN b ON b.k = a.g AND b.v > 30 WHERE a.id > 95;");
+    assert_eq!((a.clone(), a), (b, "96|NULL 97|NULL 98|NULL 99|NULL".to_string()));
+}
+
+#[test]
+fn a_correlated_subquery_finds_its_rows_through_an_index() {
+    let (a, b, read) = compared("SELECT COUNT(*) FROM b WHERE (SELECT COUNT(*) FROM a WHERE a.g = b.k) > 0;");
+    // 40 rows of b; k < 10 for 20 of them, each finding the 10 rows of a with
+    // that g (9 for g = 9, as a.g of id 99 is NULL)
+    assert_eq!((a.clone(), a, read), (b, "20".to_string(), 40 + 18 * 10 + 2 * 9));
+}
+
+#[test]
+fn a_correlated_subquery_without_an_index_reads_its_table_once() {
+    let (a, b, read) = compared("SELECT COUNT(*) FROM a WHERE (SELECT MAX(id) FROM a x WHERE x.s = a.s) > 97;");
+    assert_eq!((a.clone(), a, read), (b, "50".to_string(), 200));
+}
+
+#[test]
+fn a_correlated_lookup_without_an_index_checks_other_outer_terms_on_the_rows_found() {
+    let (a, b, read) = compared("SELECT COUNT(*) FROM a WHERE EXISTS (SELECT 1 FROM a x WHERE x.s = a.s AND x.id > a.id + 90);");
+    assert_eq!((a.clone(), a, read), (b, "8".to_string(), 200));
+}
+
+#[test]
+fn a_correlated_lookup_in_a_view_or_with_name_reads_it_once() {
+    let src = "WITH w AS (SELECT s, id FROM a) SELECT COUNT(*) FROM a WHERE (SELECT MAX(id) FROM w WHERE w.s = a.s) > 97;";
+    let (a, b, read) = compared(src);
+    assert_eq!((a.clone(), a, read), (b, "50".to_string(), 200));
+}
+
+#[test]
+fn a_query_inside_with_uses_an_index() {
+    let (a, b, read) = compared("WITH w AS (SELECT id FROM a WHERE g = 4) SELECT COUNT(*) FROM w;");
+    assert_eq!((a.clone(), read), (b, 10));
+}
+
+#[test]
+fn a_key_of_a_unique_column_is_used_like_an_index() {
+    let (a, b, read) = compared("SELECT g FROM a WHERE id = 42;");
+    assert_eq!((a.clone(), a, read), (b, "2".to_string(), 1));
+}
+
+/// The ids an UPDATE or DELETE of a with this WHERE is about, and the rows read.
+fn changed(cat: &Catalog, cond: &str) -> (string, int) {
+    let src = format!("DELETE FROM a WHERE {};", cond);
+    let mut b = Binder::new();
+    match Parser::new(&src).statement() {
+        Ok(Statement::Delete(d)) => match b.change(cat, &d.table, &d.cond, &vec![]) {
+            Ok(plan) => {
+                let mut ctx = Ctx::new(b.queries, b.sources, b.works);
+                let mut out: Vec<string> = Vec::new();
+                for slot in matching_slots(&mut ctx, cat, &plan.select) {
+                    out.push(show(&cat.tables[0].rows[slot as usize].v[0]));
+                }
+                out.sort();
+                (out.join(" "), ctx.read)
+            }
+            Err(e) => (e, 0),
+        },
+        _ => ("syntax".to_string(), 0),
+    }
+}
+
+#[test]
+fn update_and_delete_find_their_rows_through_an_index() {
+    let (a, read) = changed(&big(true), "g = 7 AND s = 'x3'");
+    let (b, _) = changed(&big(false), "g = 7 AND s = 'x3'");
+    assert_eq!((a.clone(), a, read), (b, "27 47 67 7 87".to_string(), 5));
+}
+
+#[test]
+fn an_index_gives_no_rows_that_were_deleted_or_changed() {
+    let mut c = big(true);
+    c.delete(0, 3);
+    c.update(0, &vec![13], &vec![row(vec![Value::Int(13), Value::Int(4), text("x1")])]);
+    c.end_statement(true);
+    let (a, read) = counted(&c, "SELECT id FROM a WHERE g = 3;");
+    assert_eq!((a, read), ("23 33 43 53 63 73 83 93".to_string(), 8));
+}

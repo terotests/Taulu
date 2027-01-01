@@ -16,10 +16,10 @@ pub enum Token {
 }
 
 /// Sorted, for binary search.
-const KEYWORDS: [&str; 66] = [
+const KEYWORDS: [&str; 67] = [
     "ALL", "AND", "AS", "ASC", "BEGIN", "BETWEEN", "BY", "CASE", "COMMIT", "CREATE", "CROSS",
     "CURRENT", "DEFAULT", "DELETE", "DESC", "DISTINCT", "DROP", "ELSE", "END", "EXCEPT",
-    "EXISTS", "FOLLOWING", "FROM", "GROUP", "HAVING", "IN", "INNER", "INSERT", "INT",
+    "EXISTS", "FOLLOWING", "FROM", "GROUP", "HAVING", "IN", "INDEX", "INNER", "INSERT", "INT",
     "INTERSECT", "INTO", "IS", "JOIN", "KEY", "LEFT", "LIKE", "LIMIT", "NOT", "NULL", "OFFSET",
     "ON", "OR", "ORDER", "OUTER", "OVER", "PARTITION", "PRECEDING", "PRIMARY", "RECURSIVE",
     "ROLLBACK", "ROW", "ROWS", "SELECT", "SET", "TABLE", "TEXT", "THEN", "UNBOUNDED", "UNION",

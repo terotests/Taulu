@@ -689,12 +689,35 @@ class Binder {
     return v
   }
 
+  ; The index of CREATE INDEX, still empty; UNIQUE is checked when it is filled.
+  fn createIndex:Index (st:Stmt) {
+    def ix:Index (new Index)
+    ix.name = st.name
+    ix.table = st.table
+    ix.unique = st.unique
+    if (cat.exists(st.name)) { this.fail("table") }
+    def e:Entry (cat.find(st.table))
+    if (null? e.table) {
+      this.fail("table")
+      return ix
+    }
+    def t:Table (unwrap e.table)
+    ix.cols = (this.places(t st.cols))
+    return ix
+  }
+
   fn drop:void (st:Stmt) {
     def e:Entry (cat.find(st.name))
-    if (st.kind == SK.DropTable) {
-      if (null? e.table) { this.fail("table") }
-    } {
-      if (null? e.view) { this.fail("table") }
+    switch st.kind {
+      case SK.DropTable {
+        if (null? e.table) { this.fail("table") }
+      }
+      case SK.DropView {
+        if (null? e.view) { this.fail("table") }
+      }
+      case SK.DropIndex {
+        if (null? e.index) { this.fail("table") }
+      }
     }
   }
 

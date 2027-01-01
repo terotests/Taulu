@@ -31,7 +31,7 @@ There is no implicit conversion except in `||`.
   any order: `PRIMARY KEY` (implies NOT NULL and UNIQUE; at most one column),
   `NOT NULL`, `UNIQUE` (any number of NULLs is allowed), `DEFAULT literal` (the
   literal may have a leading `-`).
-- `DROP TABLE t` prints `ok`.
+- `DROP TABLE t` prints `ok`. It also drops the indexes of `t`.
 - `INSERT INTO t [(c, ...)] VALUES (expr, ...), ...` and
   `INSERT INTO t [(c, ...)] SELECT ...` print `inserted N`. Columns not listed
   get their default, or NULL. A SELECT that reads `t` sees it as it was before.
@@ -50,6 +50,25 @@ There is no implicit conversion except in `||`.
 The name of an output column: its alias; otherwise, if the expression is just a
 column, that column's name; otherwise `?`. Names print in lower case. In a set
 operation the names come from the first SELECT.
+
+## Indexes
+
+    CREATE [UNIQUE] INDEX name ON table (column, ...)
+    DROP INDEX name
+
+- Both print `ok`. An index belongs to one table and has one or more of its columns, in
+  the order given; no column is listed twice. Tables, views and indexes share one set of
+  names. ROLLBACK undoes CREATE INDEX and DROP INDEX, and brings back the indexes of a
+  table dropped in the transaction. `INDEX` is a keyword.
+- An index never changes what a statement prints.
+- A UNIQUE index is a constraint over all its columns together: two rows may not have
+  equal values in every one of them. A row with NULL in any of them is never a
+  duplicate. INSERT and UPDATE that would break it fail with `constraint` (UPDATE is
+  judged on the finished table), and so does CREATE UNIQUE INDEX on rows that already
+  break it.
+- Errors, checked in this order: `table` when the name names a table, view or index,
+  or the table does not exist or is a view; `column` for a column the table does not
+  have; `constraint` as above. DROP INDEX of a name that is not an index: `table`.
 
 ## Queries
 
@@ -261,6 +280,15 @@ it does not have to. With 20,000 rows in each table:
   table, also in a correlated subquery, UPDATE and DELETE;
 - GROUP BY, DISTINCT, set operations and `IN (query)` hash;
 - a subquery that uses no outer column runs once per statement;
+- when a table is read as a source (also in a subquery, view or WITH query), in UPDATE
+  or in DELETE, and the WHERE, taken as `term AND term AND ...`, has a term `c = e` for
+  every column `c` of one of its indexes, where `e` uses no column of that source, the
+  rows are found through the index without reading the others; an `e` that is NULL finds none;
+- a subquery run once per outer row, whose WHERE has such a term on a column with no
+  index, reads its table once per statement (a temporary hash), not once per outer row;
+- keeping indexes up to date costs, per changed row, nothing that grows with the table
+  beyond the rows that share its key in an index that is not UNIQUE; CREATE INDEX costs
+  one pass over the table;
 - inserting a row, and checking its UNIQUE columns, costs the same however large the
   table is;
 - a window function costs a sort and one pass, except for frames that start at
@@ -306,7 +334,7 @@ ever changed, except that a torn last record is cut away (below).
 bytes: start with 0, and for each byte b (0–255) `check = (check * 31 + b) % 65521`.
 Both are decimal. An op is one of
 
-    Q <text>                  a CREATE TABLE, DROP TABLE, CREATE VIEW or DROP VIEW statement, as written
+    Q <text>                  a CREATE TABLE, DROP TABLE, CREATE VIEW, DROP VIEW, CREATE INDEX or DROP INDEX statement, as written
     + <table> <value> ...     add a row with these values, one per column in column order
     - <table> <value> ...     remove one row whose values equal these (NULL equals NULL)
 
@@ -367,7 +395,7 @@ would reach the problem. A statement never has more than one kind of error.
 
 - `syntax`: not in this grammar. Skip to after the next `;`.
 - `table`: unknown table or `name.*`/`name.c` with an unknown name; CREATE of a
-  table that exists.
+  name that exists; see also Views and Indexes.
 - `column`: unknown column, or an unqualified name that fits two sources of the
   same query.
 - `type`: an operand, argument, condition, assigned or inserted value of the
@@ -376,7 +404,7 @@ would reach the problem. A statement never has more than one kind of error.
   a column outside aggregates that is not grouped.
 - `arity`: wrong number of values, of columns in a set operation or a subquery
   used as a value or after IN, or of arguments; ORDER BY position out of range.
-- `constraint`: NOT NULL, UNIQUE or PRIMARY KEY violated.
+- `constraint`: NOT NULL, UNIQUE, PRIMARY KEY or a UNIQUE index violated.
 - `cardinality`: a subquery used as a value gave more than one row.
 - `transaction`: BEGIN inside a transaction, COMMIT or ROLLBACK outside one.
 - `storage`: see [Database file](#database-file).

@@ -7,7 +7,7 @@ I,T='INT','TEXT'; T_=T
 TXT=['','a','b','ab','Ab','B','abc','x y',"it's",'a;b','a--b','10','9','zz','ABC','_','a%','ä','Ä','äö€','😀','！','é x','a_ö','%ß','ÿ','Ω']
 class G:
   def __init__(s,seed):
-    s.r=random.Random(seed); s.tabs={}; s.out=[]; s.db=sqlite3.connect(':memory:',isolation_level=None); s.snap=None; s.n=0; s.tags=set(); s.views={}; s.ctes=[]
+    s.r=random.Random(seed); s.tabs={}; s.out=[]; s.db=sqlite3.connect(':memory:',isolation_level=None); s.snap=None; s.n=0; s.tags=set(); s.views={}; s.ctes=[]; s.idx={}
   # ---- schema/state
   def rel(s):
     """what FROM can name now: {name: [(column, type)]}"""
@@ -33,13 +33,20 @@ class G:
       if c['nn'] and None in vs: return False
       nn=[v for v in vs if v is not None]
       if c['uq'] and len(set(nn))!=len(nn): return False
+    for x in s.idx.values():
+      if x['t']!=t or not x['u']: continue
+      ix=[[c['n'] for c in s.tabs[t]['cols']].index(n) for n in x['c']]
+      ks=[tuple(r[i] for i in ix) for r in rows]; ks=[k for k in ks if None not in k]
+      if len(set(ks))!=len(ks): return False
     return True
-  def state(s): return {t:(copy.deepcopy(d),s.rows(t)) for t,d in s.tabs.items()},dict(s.views)
+  def state(s): return {t:(copy.deepcopy(d),s.rows(t)) for t,d in s.tabs.items()},dict(s.views),copy.deepcopy(s.idx)
   def restore(s,st):
     for v in s.views: s.db.execute(f'DROP VIEW {v}')
     for t in list(s.tabs): s.db.execute(f'DROP TABLE {t}')
     s.tabs={}; s.views=dict(st[1])
     for t,(d,rows) in st[0].items(): s.mk(t,d); s.put(t,rows)
+    s.idx=copy.deepcopy(st[2])
+    for n,x in s.idx.items(): s.db.execute(s.ixsql(n,x))
     for v in s.views.values(): s.db.execute(s.sq(v['sql']))
   def mk(s,t,d):
     s.tabs[t]=d; s.db.execute(f"CREATE TABLE {t} ({', '.join(c['n']+' '+c['t'] for c in d['cols'])})")
@@ -478,6 +485,18 @@ class G:
     else: return
     s.put(t,[x[1:] for x in s.q(f'SELECT rowid,* FROM {t} ORDER BY rowid') if x[0] not in ids])
     s.emit(s.noise(f'DELETE FROM {t} WHERE {wh}'),[f'deleted {len(ids)}'],'delete')
+  def ixsql(s,n,x): return f"CREATE {'UNIQUE ' if x['u'] else ''}INDEX {n} ON {x['t']} ({', '.join(x['c'])})"
+  def index(s):
+    r=s.r
+    if s.idx and r.random()<.3:
+      n=r.choice(list(s.idx)); s.db.execute(f'DROP INDEX {n}'); del s.idx[n]; s.emit(s.noise(f'DROP INDEX {n}'),['ok'],'index'); return
+    nm=[n for n in ['ix_a','ix_b','ix_c','by_kind','k2'] if n not in s.idx]
+    if not nm: return
+    n=r.choice(nm); t=r.choice(list(s.tabs)); C=[c['n'] for c in s.tabs[t]['cols']]
+    x=dict(t=t,c=r.sample(C,r.choice([1,1,1,2,2,3]) if len(C)>2 else r.randint(1,len(C))),u=r.random()<.35)
+    old=s.idx; s.idx={**old,n:x}; ok=s.ok_rows(t,s.rows(t)); sql=s.noise(s.ixsql(n,x))
+    if not ok: s.idx=old; s.tags={'err index unique'}; s.emit(sql,['error: constraint'],'constraint'); return
+    s.db.execute(s.ixsql(n,x)); s.tags.add('index'+(' unique' if x['u'] else '')); s.emit(sql,['ok'],'index')
   def dump(s,t):
     C=s.tabs[t]['cols']; rows=s.rows(t)
     s.emit(f'SELECT * FROM {t}',['|'.join(c['n'] for c in C)]+['|'.join('NULL' if v is None else str(v) for v in x) for x in rows]+[f'({len(rows)} rows)'],'state',False)
@@ -504,6 +523,10 @@ class G:
      ('syntax',f'SELECT ROW_NUMBER() FROM {t}'),('syntax',f'SELECT ABS({i}) OVER () FROM {t}'),('syntax',f'SELECT COUNT(DISTINCT {i}) OVER () FROM {t}'),('syntax',f'SELECT RANK() OVER FROM {t}'),('syntax',f'SELECT LAG({i}, {i}) OVER (ORDER BY {i}) FROM {t}'),('syntax',f'SELECT SUM({i}) OVER (ORDER BY {i} ROWS 1 PRECEDING AND CURRENT ROW) FROM {t}'),('syntax',f'SELECT SUM({i}) OVER (ORDER BY {i} PARTITION BY {i}) FROM {t}')]
     if s.views:
       v=r.choice(list(s.views)); E+=[('table',f'DROP TABLE {v}'),('table',f'DELETE FROM {v}'),('table',f'CREATE TABLE {v} (a INT)'),('table',f'CREATE VIEW {v} AS SELECT 1 AS x'),('table',f'INSERT INTO {v} SELECT * FROM {v}'),('table',f'UPDATE {v} SET {s.views[v]["cols"][0][0]} = NULL')]*2
+    ix=list(s.idx) or ['ix_zz']; E+=[('table',f'CREATE INDEX {t} ON {t} ({n})'),('table',f'CREATE INDEX ix_new ON nosuch ({n})'),('table','DROP INDEX nosuch'),('table',f'DROP INDEX {t}'),('column',f'CREATE INDEX ix_new ON {t} (nope)'),('column',f'CREATE UNIQUE INDEX ix_new ON {t} ({n}, nope)'),
+     ('syntax',f'CREATE INDEX ON {t} ({n})'),('syntax',f'CREATE INDEX ix_new {t} ({n})'),('syntax',f'CREATE INDEX ix_new ON {t} ()'),('syntax',f'CREATE INDEX ix_new ON {t}'),('syntax','DROP INDEX'),('syntax',f'CREATE UNIQUE ix_new ON {t} ({n})')]
+    if s.idx: q=r.choice(ix); E+=[('table',f'CREATE INDEX {q} ON {t} ({n})'),('table',f'DROP TABLE {q}'),('table',f'DROP VIEW {q}'),('table',f'CREATE TABLE {q} (a INT)')]*2
+    if s.views: E+=[('table',f'CREATE INDEX ix_new ON {r.choice(list(s.views))} (x)')]
     if nr>1: E+=[('cardinality',f'SELECT (SELECT {n} FROM {t})')]*3+[('cardinality',f'UPDATE {t} SET {n} = (SELECT {n} FROM {t})')]*2
     E+=[('transaction','BEGIN')]*3 if s.snap is not None else [('transaction',r.choice(['COMMIT','ROLLBACK']))]*3
     ks=sorted({k for k,_ in E}); k=r.choice(ks); q=r.choice([q for kk,q in E if kk==k]); s.tags={'err '+k}
@@ -521,7 +544,7 @@ class G:
       try: s.insert(s.r.randint(3,6))
       except sqlite3.OperationalError: s.tags=set(); s.ctes=[]
     while len(s.out)<n:
-      k=s.r.choices(['sel','ins','upd','del','bad','txn','create','drop','view'],[60,7,7,4,14,3,1,1,5])[0]
+      k=s.r.choices(['sel','ins','upd','del','bad','txn','create','drop','view','index'],[60,7,7,4,14,3,1,1,5,4])[0]
       s.ctes=[]
       try: s.step(k)
       except sqlite3.OperationalError as x: MSG['dml '+re.sub(r': \w+','',str(x))]+=1; s.tags=set()
@@ -536,8 +559,9 @@ class G:
       elif k=='txn': s.txn()
       elif k=='create': s.create()
       elif k=='view': s.view()
+      elif k=='index': s.index()
       elif len(s.tabs)>2:
-        t=s.r.choice(list(s.tabs)); dep=s.deps(t); s.db.execute(f'DROP TABLE {t}'); del s.tabs[t]; s.emit(f'DROP TABLE {t}',['ok'],'drop'); s.orphans(dep)
+        t=s.r.choice(list(s.tabs)); dep=s.deps(t); s.db.execute(f'DROP TABLE {t}'); del s.tabs[t]; s.idx={n:x for n,x in s.idx.items() if x['t']!=t}; s.emit(f'DROP TABLE {t}',['ok'],'drop'); s.orphans(dep)
 def script(out): return '\n'.join(o['sql']+';' for o in out)+'\n'
 if __name__=='__main__':
   import collections; c=collections.Counter(); e=collections.Counter()

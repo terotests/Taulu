@@ -41,3 +41,4 @@ test "lexer: spans say where each token is" {
     let _ = scan("ab  'ä' ;", mut spans)
     assert std.text.join(spans.map { x => "$x" }, " ") == "0 2 4 8 9 10 10 10"
 }
+test "lexer: INDEX is a keyword" { assert show_toks("Index") == "W:index end" }

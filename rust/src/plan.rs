@@ -163,8 +163,8 @@ pub struct Step {
     pub gate: Vec<Expr>,
     /// Equalities: a value from the rows before, and one from this source.
     pub keys: Vec<(Expr, Expr)>,
-    /// The key that is a UNIQUE column of a table.
-    pub unique: Option<(usize, usize)>,
+    /// How the keys find the rows in a table without reading the others.
+    pub lookup: Option<Lookup>,
     /// On this source alone.
     pub filter: Vec<Expr>,
     /// The rest of the ON of a LEFT JOIN.
@@ -174,6 +174,26 @@ pub struct Step {
     /// The index on `keys` over the filtered rows, when they do not change.
     pub index: RefCell<Option<Rc<JoinIndex>>>,
     pub runs: Cell<usize>,
+}
+
+/// How the keys of a step find rows of a table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Lookup {
+    /// By a UNIQUE column: the place of its key in the keys, and the column.
+    Unique(usize, usize),
+    /// By an index of the table, at this place among its indexes, with the place
+    /// in the keys of the key of each of its columns.
+    Index { index: usize, keys: Vec<usize>, unique: bool },
+}
+
+impl Lookup {
+    /// Whether it finds at most one row.
+    pub fn one_row(&self) -> bool {
+        match self {
+            Lookup::Unique(..) => true,
+            Lookup::Index { unique, .. } => *unique,
+        }
+    }
 }
 
 pub struct JoinIndex {
@@ -294,14 +314,34 @@ fn key_side(cond: &Expr, source: usize, placed: &BTreeSet<usize>) -> Option<bool
     }
 }
 
-/// The UNIQUE column of a table that an expression is.
-fn unique_column(expr: &Expr, sources: &[Source], catalog: &Catalog) -> Option<usize> {
-    let Expr::Column(c) = expr else { return None };
-    let SourceKind::Table(name) = &sources.get(c.source)?.kind else { return None };
-    match catalog.relation(name) {
-        Some(Relation::Table(t)) if t.columns[c.column].unique => Some(c.column),
-        _ => None,
+/// How keys whose sides of the source are `own` can find the rows of its table:
+/// by a UNIQUE column, else by a UNIQUE index, else by another index all of whose
+/// columns have a key.
+fn lookup(own: &[&Expr], source: &Source, catalog: &Catalog) -> Option<Lookup> {
+    let SourceKind::Table(name) = &source.kind else { return None };
+    let Some(Relation::Table(table)) = catalog.relation(name) else { return None };
+    let columns: Vec<Option<usize>> = own
+        .iter()
+        .map(|e| match e {
+            Expr::Column(c) if c.depth == 0 => Some(c.column),
+            _ => None,
+        })
+        .collect();
+    let unique = columns.iter().enumerate().find_map(|(i, c)| {
+        c.filter(|&c| table.columns[c].unique).map(|c| Lookup::Unique(i, c))
+    });
+    if unique.is_some() {
+        return unique;
     }
+    let mut best: Option<Lookup> = None;
+    for (place, index) in table.indexes().iter().enumerate() {
+        let keys = index.columns.iter().map(|ic| columns.iter().position(|c| *c == Some(*ic)));
+        let Some(keys) = keys.collect::<Option<Vec<usize>>>() else { continue };
+        if best.as_ref().is_none_or(|b| index.unique && !b.one_row()) {
+            best = Some(Lookup::Index { index: place, keys, unique: index.unique });
+        }
+    }
+    best
 }
 
 /// How promising a source is as the next one to join.
@@ -312,13 +352,17 @@ fn rank(
     sources: &[Source],
     catalog: &Catalog,
 ) -> u8 {
-    let mut best = 0;
+    let mut own = Vec::new();
     for cond in pool {
         let Some(left) = key_side(cond, s, placed) else { continue };
         let Expr::Binary(_, l, r) = cond else { continue };
-        let own = if left { l } else { r };
-        best = best.max(if unique_column(own, sources, catalog).is_some() { 3 } else { 1 });
+        own.push(if left { &**l } else { &**r });
     }
+    let mut best = match lookup(&own, &sources[s], catalog) {
+        Some(found) if found.one_row() => 3,
+        Some(_) => 2,
+        None => !own.is_empty() as u8,
+    };
     if placed.is_empty() && matches!(sources[s].kind, SourceKind::Working(_)) {
         best = best.max(2);
     }
@@ -377,7 +421,7 @@ pub fn plan_joins(
             left: false,
             gate: Vec::new(),
             keys: Vec::new(),
-            unique: None,
+            lookup: None,
             filter: Vec::new(),
             on: Vec::new(),
             after: Vec::new(),
@@ -408,9 +452,8 @@ pub fn plan_joins(
                 step.after.push(cond);
             }
         }
-        step.unique = step.keys.iter().enumerate().find_map(|(i, (_, own))| {
-            unique_column(own, sources, catalog).map(|column| (i, column))
-        });
+        let own: Vec<&Expr> = step.keys.iter().map(|(_, own)| own).collect();
+        step.lookup = lookup(&own, &sources[source], catalog);
         steps.push(step);
     }
     Joins { before, steps, last }
@@ -442,7 +485,7 @@ impl Query {
             || self.rest.is_empty()
                 && match &self.first.grouping {
                     Some(g) if g.single => true,
-                    _ => self.first.joins.steps.iter().all(|s| s.unique.is_some()),
+                    _ => self.first.joins.steps.iter().all(|s| s.lookup.as_ref().is_some_and(Lookup::one_row)),
                 }
     }
 }

@@ -122,3 +122,98 @@ test "exec: a correlated subquery stops the recursion for each row" {
 }
 test "exec: both LIMITs together" { assert ordered("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r LIMIT 4 OFFSET 1) SELECT n FROM r LIMIT 10 OFFSET 1")? == "3;4;5" }
 test "exec: a recursion read by a later WITH query with LIMIT" { assert ordered("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r), s AS (SELECT n FROM r LIMIT 2) SELECT n FROM s")? == "1;2" }
+
+/// `sample_db` with `w (k INT PRIMARY KEY, g INT, s TEXT)`: 100 rows, g = k % 10 and s = k % 3,
+/// both NULL when k % 7 = 0, the view `vw` of `k, g` of w, and an index over each of `indexes`
+/// (columns of w by their places, as `1,2`).
+priv fn big_db(indexes: Vec<str>) -> Catalog fails { SqlError } {
+    let db = sample_db()?
+    let rows: Vec<str> = []
+    for k in 0..100 {
+        rows.push(if k % 7 == 0 { "$k|NULL|NULL" } else { "$k|${k % 10}|s${k % 3}" })
+    }
+    make_table(mut db, "CREATE TABLE w (k INT PRIMARY KEY, g INT, s TEXT)", std.text.join(rows, ";"))?
+    db.create_view("vw", [], parse_query("SELECT k, g FROM w")?)?
+    let id = db.table_id("w")?
+    for i in 0..indexes.len() {
+        let cols = indexes[i].split(",").map { c => std.num.parse_u64(c) catch { std.Malformed { .. } | std.Overflow {} => 0 } }
+        db.create_index("i$i", id, cols.map { c => c.to_u32() }, false, true)?
+    }
+    db
+}
+
+/// The rows of `sql` sorted as texts, and how many rows it read from tables, over `big_db(indexes)`.
+priv fn measured(sql: str, indexes: Vec<str>) -> (str, u64) fails { SqlError } {
+    let db = big_db(indexes)?
+    let b = Binder.new()
+    let plan = bind_query(mut b, db, parse_query(sql)?)?
+    let run = Run.new(b.common)
+    run_temps(b.common.temps, mut db, mut run)
+    let lines = run_query(plan, db, mut run, std.u64.MAX)?.map { r => show_rows([r.clone()]) }
+    lines.sort()
+    (std.text.join(lines, ";"), run.reads)
+}
+
+/// Whether `sql` gives the same rows with the index on `cols` as without, and reads `reads` rows with it.
+priv fn same_with_index(sql: str, cols: str, reads: u64) -> bool fails { SqlError } {
+    let (plain, _) = measured(sql, [])?
+    let (fast, n) = measured(sql, [cols.clone()])?
+    plain == fast && n == reads
+}
+
+test "exec: an index finds the rows with its key and reads no other" { assert same_with_index("SELECT k FROM w WHERE g = 3", "1", 9)? }
+test "exec: without an index every row is read" { assert measured("SELECT k FROM w WHERE g = 3", [])?.1 == 100 }
+test "exec: an index finds rows when the column stands on the right" { assert same_with_index("SELECT k FROM w WHERE 3 = g", "1", 9)? }
+test "exec: an index finds rows by an expression of literals" { assert same_with_index("SELECT k FROM w WHERE g = 1 + 2", "1", 9)? }
+test "exec: an index over two columns needs both" {
+    assert same_with_index("SELECT k FROM w WHERE s = 's1' AND g = 3 AND k > 0", "1,2", 3)?
+    assert same_with_index("SELECT k FROM w WHERE g = 3", "1,2", 100)?
+}
+test "exec: the other terms are checked on the rows found" { assert same_with_index("SELECT k FROM w WHERE g = 3 AND k > 50 AND s <> 's0'", "1", 9)? }
+test "exec: a NULL key finds no rows through an index" { assert same_with_index("SELECT k FROM w WHERE g = NULL", "1", 0)? }
+test "exec: a term with OR does not use an index" { assert same_with_index("SELECT k FROM w WHERE g = 3 OR g = 4", "1", 100)? }
+test "exec: a primary key is still found by its index" { assert measured("SELECT s FROM w WHERE k = 5", ["1"])? == ("s2", 1) }
+test "exec: an index finds rows in a join from a source to its left" {
+    // u has 4 rows, of which 1, 1 and 3 find 8, 8 and 9 rows of w.
+    assert same_with_index("SELECT u.c, w.k FROM u JOIN w ON w.g = u.id", "1", 4 + 25)?
+}
+test "exec: an index finds rows in a LEFT JOIN" { assert same_with_index("SELECT u.c, w.k FROM u LEFT JOIN w ON w.g = u.id AND w.k > 50", "1", 4 + 25)? }
+test "exec: an index finds rows for a column of an outer query" {
+    assert same_with_index("SELECT id, (SELECT COUNT(*) FROM w WHERE w.g = t.id) FROM t", "1", 4 + 8 + 9 + 9 + 8)?
+}
+test "exec: an index finds rows inside a WITH query" { assert same_with_index("WITH x AS (SELECT k FROM w WHERE g = 4) SELECT k FROM x", "1", 8)? }
+test "exec: an index finds rows inside a subquery in FROM" { assert same_with_index("SELECT x.k FROM (SELECT k FROM w WHERE g = 4) x", "1", 8)? }
+test "exec: an index finds rows inside IN" { assert same_with_index("SELECT id FROM t WHERE id IN (SELECT k FROM w WHERE g = 2)", "1", 4 + 9)? }
+test "exec: a correlated lookup without an index hashes the table once" {
+    // Without the hash this would read 100 rows of w for each of the 100 outer rows.
+    let (rows, n) = measured("SELECT a.k FROM w a WHERE (SELECT COUNT(*) FROM w b WHERE b.g = a.g) > 9", [])?
+    assert rows == "" && n < 100 + 100 + 100 + 1000
+}
+test "exec: a correlated lookup of a view computes it once" {
+    let (rows, n) = measured("SELECT COUNT(*) FROM w a WHERE (SELECT COUNT(*) FROM vw b WHERE b.g = a.g) = 9", [])?
+    assert rows == "45" && n == 200
+}
+
+/// The ids that UPDATE or DELETE with `filter` changes, and how many rows it read, over `big_db(indexes)`.
+priv fn changed(filter: str, indexes: Vec<str>) -> (Vec<u32>, u64) fails { SqlError } {
+    let db = big_db(indexes)?
+    let b = Binder.new()
+    let where_ = parse_one("DELETE FROM w WHERE $filter")?
+    let .Delete { filter: f, .. } = where_ else { fail SqlError { kind: .Syntax } }
+    let plan = bind_change(mut b, db, "w", [], f)?
+    let run = Run.new(b.common)
+    run_temps(b.common.temps, mut db, mut run)
+    let ids = matching_rows(plan.step, db, mut run)?
+    (ids, run.reads)
+}
+
+test "exec: DELETE and UPDATE find their rows through an index, in ascending order" {
+    let (plain, all) = changed("g = 3 AND k > 20", [])?
+    let (fast, n) = changed("g = 3 AND k > 20", ["1"])?
+    assert plain == fast && all == 100 && n == 9
+}
+test "exec: DELETE and UPDATE find their rows through an index over two columns" {
+    let (plain, _) = changed("s = 's2' AND g = 5", [])?
+    let (fast, n) = changed("s = 's2' AND g = 5", ["2,1"])?
+    assert plain == fast && n == fast.len()
+}

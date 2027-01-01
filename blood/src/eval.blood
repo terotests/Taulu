@@ -17,10 +17,12 @@ pub struct Run {
     scanned: Vec<bool>
     /// The new rows while a recursive query runs.
     delta: Vec<Vec<Value>>
+    /// How many rows were read from tables, to check that an index spares the others.
+    reads: u64
 }
 
 pub fn Run.new(c: Common) -> Run {
-    let r = Run { outer: [], values: [], sets: [], indexes: [], scanned: [], delta: [] }
+    let r = Run { outer: [], values: [], sets: [], indexes: [], scanned: [], delta: [], reads: 0 }
     for _ in 0..c.subs {
         r.values.push(.None)
         r.sets.push(.None)

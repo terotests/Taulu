@@ -103,6 +103,35 @@ test "engine: a script run in parts against one file gives what it gives in one 
     let whole = printed(std.text.join(parts, " "))
     provide { std.sys.Host } { assert stored(parts).replace(" | ", "/") == whole }
 }
+test "engine: a script with indexes run in parts against one file gives what it gives in one run" {
+    let parts: Vec<str> = [
+        SETUP, "CREATE INDEX ia ON t (a); CREATE UNIQUE INDEX uab ON t (a, b); INSERT INTO t VALUES (3, 10, 'x');",
+        "INSERT INTO t VALUES (4, 10, 'x'); UPDATE t SET a = 11 WHERE a = 10; SELECT id FROM t WHERE a = 11 ORDER BY id;",
+        "BEGIN; DROP INDEX uab; INSERT INTO t VALUES (5, 11, 'x'); ROLLBACK; INSERT INTO t VALUES (5, 11, 'x');",
+        "DROP INDEX uab; INSERT INTO t VALUES (5, 11, 'x'); DELETE FROM t WHERE a = 11 AND id > 3; DROP INDEX uab;",
+        "DROP TABLE t; CREATE TABLE ia (n INT); CREATE INDEX t ON ia (n); SELECT * FROM ia WHERE n = 1;",
+    ]
+    let whole = printed(std.text.join(parts, " "))
+    provide { std.sys.Host } { assert stored(parts).replace(" | ", "/") == whole }
+}
+test "engine: an index from the file is kept by the next process" {
+    let want = "ok | error: constraint/?/1/(1 rows) | ok/inserted 1"
+    provide { std.sys.Host } {
+        assert stored([SETUP.replace("b TEXT UNIQUE", "b TEXT"), "CREATE UNIQUE INDEX ua ON t (a);", "INSERT INTO t VALUES (3, 10, 'z'); SELECT COUNT(*) FROM t WHERE a = 10;", "DROP INDEX ua; INSERT INTO t VALUES (3, 10, 'z');"]).replace("ok/inserted 2 | ", "") == want
+    }
+}
+test "engine: CREATE INDEX prints ok and its errors" {
+    assert after_setup("CREATE INDEX i ON t (a); CREATE INDEX i ON t (b); CREATE INDEX j ON nope (a); CREATE INDEX j ON t (c); CREATE UNIQUE INDEX j ON t (a, a); CREATE INDEX ON t (a);") == "ok/error: table/error: table/error: column/error: column/error: syntax"
+}
+test "engine: a UNIQUE index refuses INSERT and UPDATE and is judged on the finished table" {
+    assert after_setup("CREATE UNIQUE INDEX u ON t (a); INSERT INTO t VALUES (3, 10, 'z'); UPDATE t SET a = 10; UPDATE t SET a = id + 1; INSERT INTO t VALUES (3, NULL, 'z'), (4, NULL, 'w'); $DUMP") == "ok/error: constraint/error: constraint/updated 2/inserted 2/id|a|b/1|2|x/2|3|NULL/3|NULL|z/4|NULL|w/(4 rows)"
+}
+test "engine: CREATE UNIQUE INDEX over rows that break it" { assert after_setup("UPDATE t SET a = 1; CREATE UNIQUE INDEX u ON t (a); DROP INDEX u;") == "updated 2/error: constraint/error: table" }
+test "engine: an index does not change what a query prints" {
+    let q = "SELECT t.id, u.id FROM t JOIN t u ON u.a = t.a WHERE t.a = 10 AND u.b = 'x' ORDER BY 1, 2; DELETE FROM t WHERE a = 10; SELECT COUNT(*) FROM t;"
+    assert after_setup("INSERT INTO t VALUES (3, 10, 'z'); CREATE INDEX i ON t (a, b); $q").replace("ok/", "") == after_setup("INSERT INTO t VALUES (3, 10, 'z'); $q")
+}
+
 test "engine: a new file starts with taulu 1 and keeps each commit as a record" {
     let q = "Q T22:CREATE TABLE t (a INT)\n"
     let want = "taulu 1\nR 29 ${checksum(q)}\n${q}R 7 ${checksum("+ t I1\n")}\n+ t I1\n"

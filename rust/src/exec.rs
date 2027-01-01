@@ -283,8 +283,8 @@ fn step_rows(recursion: &Recursion, new: Vec<Row>, catalog: &Catalog) -> Result<
 /// How the rows of a step are found.
 #[derive(Clone)]
 enum Access<'a> {
-    /// By a UNIQUE column of the table.
-    Unique(&'a Table),
+    /// By a UNIQUE column or an index of the table.
+    Lookup(&'a Table),
     Index(Rc<JoinIndex>),
     Table(&'a Table),
     Rows(Rows),
@@ -342,10 +342,11 @@ impl<'a> Joiner<'a> {
                 }
             };
             let go_on = match access {
-                Access::Unique(table) => match self.find(step, table)? {
-                    Some(row) => self.candidate(n, step, &row, true, &mut matched, sink)?,
-                    None => true,
-                },
+                Access::Lookup(table) => {
+                    let found = looked_up(table, step, &self.env())?;
+                    let rows: Vec<Row> = found.into_iter().map(|(_, r)| r.clone()).collect();
+                    self.scan(n, step, rows.iter(), true, &mut matched, sink)?
+                }
                 Access::Index(index) => self.indexed(n, step, &index, &mut matched, sink)?,
                 Access::Table(table) => {
                     self.scan(n, step, table.rows().map(|(_, r)| r), true, &mut matched, sink)?
@@ -372,8 +373,8 @@ impl<'a> Joiner<'a> {
             SourceKind::Table(name) => Some(self.catalog.table(name)?),
             _ => None,
         };
-        if let (Some(table), Some(_)) = (table, step.unique) {
-            return Ok(Access::Unique(table));
+        if let (Some(table), Some(_)) = (table, &step.lookup) {
+            return Ok(Access::Lookup(table));
         }
         if let Some(index) = &*step.index.borrow() {
             return Ok(Access::Index(index.clone()));
@@ -457,13 +458,6 @@ impl<'a> Joiner<'a> {
         Ok(index)
     }
 
-    /// The row whose UNIQUE column has the key.
-    fn find(&self, step: &Step, table: &'a Table) -> Result<Option<Row>, Error> {
-        let Some((key, column)) = step.unique else { return Ok(None) };
-        let value = eval(&step.keys[key].0, &self.env())?;
-        Ok(table.lookup(column, &value).map(|(_, r)| r.clone()))
-    }
-
     fn indexed(
         &mut self,
         n: usize,
@@ -529,6 +523,28 @@ impl<'a> Joiner<'a> {
     }
 }
 
+/// The rows of a table, with their places, that the lookup of a step finds by the
+/// values its keys have in `env`; none for a NULL.
+fn looked_up<'t>(table: &'t Table, step: &Step, env: &Env) -> Result<Vec<(u32, &'t Row)>, Error> {
+    match &step.lookup {
+        None => Ok(Vec::new()),
+        Some(Lookup::Unique(key, column)) => {
+            let value = eval(&step.keys[*key].0, env)?;
+            Ok(table.lookup(*column, &value).into_iter().collect())
+        }
+        Some(Lookup::Index { index, keys, .. }) => {
+            let mut key = Vec::with_capacity(keys.len());
+            for k in keys {
+                key.push(eval(&step.keys[*k].0, env)?);
+            }
+            if key.iter().any(Value::is_null) {
+                return Ok(Vec::new());
+            }
+            Ok(table.find(*index, &key))
+        }
+    }
+}
+
 /// The keys and the filter of a step, for a placed row.
 fn own_conditions(step: &Step, env: &Env) -> Result<bool, Error> {
     for (probe, own) in &step.keys {
@@ -559,8 +575,8 @@ pub fn matching(name: &str, joins: &Joins, catalog: &Catalog) -> Result<Vec<(u32
         }
         Ok(())
     };
-    if let Some((key, column)) = step.unique {
-        if let Some((place, row)) = table.lookup(column, &eval(&step.keys[key].0, &nothing)?) {
+    if step.lookup.is_some() {
+        for (place, row) in looked_up(table, step, &nothing)? {
             check(place, row)?;
         }
     } else {

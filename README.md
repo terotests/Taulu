@@ -18,6 +18,9 @@ The full description is [docs/SPEC.md](docs/SPEC.md). In short:
 
 - **Tables:** `CREATE TABLE`, `DROP TABLE`, types `INT` (32 bits) and `TEXT`, NULL,
   `PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `DEFAULT`
+- **Indexes:** `CREATE [UNIQUE] INDEX` on one or more columns, `DROP INDEX`; `WHERE c = value`,
+  correlated subqueries, UPDATE and DELETE find rows through them. A correlated lookup on a column
+  without an index builds a temporary hash once per statement
 - **Changes:** `INSERT` (values or a query), `UPDATE`, `DELETE`; a statement that fails changes nothing
 - **Transactions:** `BEGIN`, `COMMIT`, `ROLLBACK`, which also undoes CREATE and DROP
 - **Database file:** `taulu db.taulu` keeps the database in a file; several processes can use it at
@@ -42,7 +45,7 @@ WITH totals AS (SELECT city, SUM(price) AS s FROM orders GROUP BY city)
 SELECT city, s, RANK() OVER (ORDER BY s DESC) AS place FROM totals ORDER BY place;
 ```
 
-**Not there:** decimals and dates, `CREATE INDEX`, `ALTER TABLE`, foreign keys, `CHECK`,
+**Not there:** decimals and dates, ordered indexes (ranges and ORDER BY do not use an index), `ALTER TABLE`, foreign keys, `CHECK`,
 `RIGHT` and `FULL JOIN`, `GROUP BY` an expression, parameters, and a library interface: one process runs one script. The file is read whole into memory
 when a process starts, and it grows with every change (no compaction yet); see [docs/STORAGE.md](docs/STORAGE.md).
 
@@ -72,6 +75,18 @@ The handwritten versions and the `.rs` source in cargo are mostly as fast as SQL
 queries. Rust and C++ written by Ranger mostly take one to four times SQLite's time, JavaScript mostly
 two to six times SQLite's time, apart from `LIKE` in the `.rs` source. SQLite does much more, and it
 also chooses the join order, which this engine does not.
+
+With indexes (round 5; all numbers and the other targets in [docs/SPEED.md](docs/SPEED.md#indexes)):
+
+| Workload, ms | SQLite | Blood | Rust | Ranger `.rs`, cargo | Ranger `.rgr`, Rust | Ranger `.rgr`, C++ | Ranger `.rs`, C++ | Ranger `.rgr`, JS | Ranger `.rs`, JS |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| correlated lookup, no index | 38,800 | 17 | 17 | 19 | 41 | 47 | 38 | 82 | 54 |
+| same with CREATE INDEX | 25 | 17 | 22 | 21 | 50 | 51 | 46 | 77 | 64 |
+| 20,000 lookups by indexed text | 201 | 54 | 72 | 77 | 166 | 154 | 234 | 239 | 263 |
+| 2,000 updates by indexed column | 228 | 85 | 98 | 79 | 487 | 927 | 207 | 549 | 349 |
+
+The first row is a correlated subquery on a column without an index: this engine hashes the table once
+per statement, SQLite reads it again for every outer row.
 
 ## Database file
 

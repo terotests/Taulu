@@ -301,8 +301,11 @@ fn join(ctx: &mut Ctx, cat: &Catalog, s: &PSelect, src: &PSource, left: &Vec<Row
     for l in left.iter() {
         let mut matched = false;
         let mut r: int = 0;
+        let mut found: Vec<int> = vec![];
+        let mut at: usize = 0;
         if by_key {
-            r = find_by_key(ctx, cat, src, l);
+            found = find_by_key(ctx, cat, src, l);
+            r = if found.len() > 0 { found[0] } else { -1 };
         } else if hashed {
             let mut key: Vec<Value> = Vec::with_capacity(src.pairs.len());
             for p in src.pairs.iter() {
@@ -317,7 +320,12 @@ fn join(ctx: &mut Ctx, cat: &Catalog, s: &PSelect, src: &PSource, left: &Vec<Row
         while r >= 0 {
             let i = r as usize;
             let row = if by_key { filled(src, l, &cat.tables[src.number as usize].rows[i]) } else { filled(src, l, &table.rows[i]) };
-            r = if by_key {
+            if by_key {
+                at += 1;
+            }
+            r = if by_key && at < found.len() {
+                found[at]
+            } else if by_key {
                 -1
             } else if hashed {
                 table.next[i]
@@ -350,29 +358,34 @@ fn accepted(ctx: &mut Ctx, cat: &Catalog, s: &PSelect, src: &PSource, row: &Row,
     ctx.passes(cat, &src.after, row) && (!last || ctx.passes(cat, &s.filter, row))
 }
 
-/// The slot of the row that fits all pairs and the filter of the source, or -1.
-fn find_by_key(ctx: &mut Ctx, cat: &Catalog, src: &PSource, left: &Row) -> int {
+/// The slots of the rows that the key index of the source finds for `left`
+/// and that fit all pairs and the filter of the source. Only those rows are read.
+fn find_by_key(ctx: &mut Ctx, cat: &Catalog, src: &PSource, left: &Row) -> Vec<int> {
     let t = &cat.tables[src.number as usize];
-    let v = ctx.eval(cat, &src.pairs[src.key_pair as usize].left, left);
-    let slot = t.find(src.key, &v);
-    if slot < 0 {
-        return -1;
+    let mut vals: Vec<Value> = Vec::with_capacity(src.key_pairs.len());
+    for p in src.key_pairs.iter() {
+        let v = ctx.eval(cat, &src.pairs[*p as usize].left, left);
+        vals.push(v);
     }
-    let row = Rc::clone(&t.rows[slot as usize]);
-    if src.pairs.len() > 1 {
-        for p in src.pairs.iter() {
-            let a = ctx.eval(cat, &p.left, left);
-            let b = ctx.eval(cat, &p.right, &row);
-            if !value::is_true(&functions::comparison(Op::Eq, &a, &b)) {
-                return -1;
+    let mut out: Vec<int> = Vec::new();
+    for slot in t.lookup(src.key, &vals, -1) {
+        ctx.read += 1;
+        let row = Rc::clone(&t.rows[slot as usize]);
+        let mut fits = true;
+        if src.pairs.len() > src.key_pairs.len() {
+            for p in src.pairs.iter() {
+                let a = ctx.eval(cat, &p.left, left);
+                let b = ctx.eval(cat, &p.right, &row);
+                if !value::is_true(&functions::comparison(Op::Eq, &a, &b)) {
+                    fits = false;
+                }
             }
         }
+        if fits && ctx.passes(cat, &src.filter, &row) {
+            out.push(slot);
+        }
     }
-    if ctx.passes(cat, &src.filter, &row) {
-        slot
-    } else {
-        -1
-    }
+    out
 }
 
 /// The rows of a source that pass its filter and `more`, at most `cap` if not -1.
@@ -395,6 +408,9 @@ fn scan(ctx: &mut Ctx, cat: &Catalog, src: &PSource, more: &Vec<PExpr>, cap: int
     while i < n && (cap < 0 || (out.len() as int) < cap) && !ctx.failed() {
         if table {
             let t = &cat.tables[src.number as usize];
+            if t.alive[i] {
+                ctx.read += 1;
+            }
             if t.alive[i] && ctx.passes(cat, &src.filter, &t.rows[i]) && ctx.passes(cat, more, &t.rows[i]) {
                 out.push(Rc::clone(&t.rows[i]));
             }
@@ -452,13 +468,17 @@ pub fn matching_slots(ctx: &mut Ctx, cat: &Catalog, s: &PSelect) -> Vec<int> {
     let t = &cat.tables[src.number as usize];
     let mut out: Vec<int> = Vec::new();
     if src.key >= 0 {
-        let slot = find_by_key(ctx, cat, src, &value::row(vec![]));
-        if slot >= 0 && ctx.passes(cat, &s.filter, &t.rows[slot as usize]) {
-            out.push(slot);
+        for slot in find_by_key(ctx, cat, src, &value::row(vec![])) {
+            if ctx.passes(cat, &s.filter, &t.rows[slot as usize]) {
+                out.push(slot);
+            }
         }
         return out;
     }
     for i in 0..t.rows.len() {
+        if t.alive[i] {
+            ctx.read += 1;
+        }
         if t.alive[i] && ctx.passes(cat, &src.filter, &t.rows[i]) && ctx.passes(cat, &s.filter, &t.rows[i]) {
             out.push(i as int);
         }

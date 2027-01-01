@@ -42,6 +42,7 @@ class EngineTest {
 
   sfn all:void (t:Check) {
     EngineTest.round4(t)
+    EngineTest.round5(t)
     EngineTest.is(t "an empty script prints nothing" " ; -- nothing\n ;" "")
     EngineTest.is(t "a query prints names, rows and their number" "SELECT 1 a, NULL, 'x y';" "a|?|?/1|NULL|x y/(1 rows)")
     EngineTest.is(t "a query without rows prints its names" "SELECT 1 a WHERE 0;" "a/(0 rows)")
@@ -125,5 +126,29 @@ class EngineTest {
     t.equal("a torn last record is ignored" EngineTest.stored(p4 "SELECT n FROM b;") "n/1/(1 rows)")
     def again:string (EngineTest.stored(p4 "INSERT INTO b VALUES (2);"))
     t.equal("the next commit cuts a torn record away" EngineTest.stored(p4 "SELECT n FROM b ORDER BY n;") "n/1/2/(2 rows)")
+  }
+
+  sfn round5:void (t:Check) {
+    EngineTest.after(t "CREATE INDEX and DROP INDEX print ok" "CREATE INDEX i ON t (n); DROP INDEX i;" "ok/ok")
+    EngineTest.after(t "an index does not change what a query prints" "CREATE INDEX i ON t (n, s); SELECT id FROM t WHERE s = 'a' AND n = 10;" "ok/id/1/(1 rows)")
+    EngineTest.after(t "CREATE UNIQUE INDEX over equal rows is a constraint error and makes nothing" "INSERT INTO t VALUES (3, 10, 'a'); CREATE UNIQUE INDEX i ON t (n); DROP INDEX i;" "inserted 1/error: constraint/error: table")
+    EngineTest.after(t "a UNIQUE index refuses INSERT of an equal row" "CREATE UNIQUE INDEX i ON t (n, s); INSERT INTO t VALUES (3, 10, 'a'); INSERT INTO t VALUES (4, 20, NULL); SELECT COUNT(*) FROM t;" "ok/error: constraint/inserted 1/?/3/(1 rows)")
+    EngineTest.after(t "a UNIQUE index judges UPDATE on the finished table" "CREATE UNIQUE INDEX i ON t (n); UPDATE t SET n = n + 10; UPDATE t SET n = 30;" "ok/updated 2/error: constraint")
+    EngineTest.after(t "ROLLBACK undoes CREATE INDEX and DROP INDEX" "CREATE INDEX i ON t (n); BEGIN; DROP INDEX i; CREATE INDEX j ON t (s); ROLLBACK; DROP INDEX j; DROP INDEX i;" "ok/ok/ok/ok/ok/error: table/ok")
+    EngineTest.after(t "DROP TABLE drops its indexes and frees their names" "CREATE INDEX i ON t (n); DROP TABLE t; CREATE TABLE i (a INT); DROP INDEX i;" "ok/ok/ok/error: table")
+    EngineTest.after(t "an index name is taken for tables and views" "CREATE INDEX i ON t (n); CREATE TABLE i (a INT); CREATE VIEW i AS SELECT 1; DROP TABLE i;" "ok/error: table/error: table/error: table")
+
+    ; the parts of the script, by #; a transaction stays in one part
+    def whole:string "CREATE TABLE t (id INT PRIMARY KEY, g INT, s TEXT);# INSERT INTO t VALUES (1, 1, 'a'), (2, 1, 'b'), (3, 2, 'a');# CREATE INDEX tg ON t (g);# CREATE UNIQUE INDEX ts ON t (s, g);# INSERT INTO t VALUES (4, 1, 'a');# UPDATE t SET g = 2 WHERE g = 1 AND s = 'b';# BEGIN; DROP INDEX tg; DELETE FROM t WHERE g = 2; ROLLBACK;# DELETE FROM t WHERE id = 3;# BEGIN; CREATE INDEX t2 ON t (g, s); INSERT INTO t VALUES (6, 3, 'c'); COMMIT;# SELECT id FROM t WHERE g = 2;# SELECT id FROM t WHERE g = 1 AND s = 'a';# DROP INDEX ts;# INSERT INTO t VALUES (5, 1, 'a');# SELECT COUNT(*) FROM t WHERE g = 1;# DROP INDEX tg;# CREATE UNIQUE INDEX tg ON t (s, g);# SELECT id FROM t WHERE g = 2 AND s = 'b';# SELECT id FROM t WHERE g = 3 AND s = 'c';# DROP TABLE t;# CREATE TABLE t2 (a INT);# SELECT * FROM t2;"
+    def script:string (join (strsplit whole "#") "")
+    def inOne:string (EngineTest.stored(EngineTest.emptied("engine-index-one.taulu") script))
+    def path:string (EngineTest.emptied("engine-index-parts.taulu"))
+    def outs:[string]
+    for (strsplit whole "#") part:string i {
+      push outs (EngineTest.stored(path part))
+    }
+    t.equal("a script with indexes run in parts against one file gives what it gives in one run" (join outs "/") inOne)
+    t.equal("a script with indexes gives the same with a file as without" inOne (join (strsplit (Engine.run(script)) "\n") "/"))
+    t.equal("a script with indexes prints what it should" inOne "ok/inserted 3/ok/ok/error: constraint/updated 1/ok/ok/deleted 2/ok/deleted 1/ok/ok/inserted 1/ok/id/2/(1 rows)/id/1/(1 rows)/ok/inserted 1/?/2/(1 rows)/ok/error: constraint/id/2/(1 rows)/id/6/(1 rows)/ok/ok/a/(0 rows)")
   }
 }

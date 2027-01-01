@@ -241,3 +241,191 @@ test "catalog: loading leaves a row that is not there" {
     db.load_rows(0, rows_from("1|10|z"), [])
     assert sorted_rows(db) == "1|10|a;2|NULL|b;3|30|c"
 }
+
+/// `t (id INT PRIMARY KEY, a INT, b TEXT)` with six rows, the index `ia` on `a` and the UNIQUE
+/// index `uab` on `(a, b)`.
+priv fn indexed_db() -> Catalog fails { SqlError } {
+    let db = Catalog.new()
+    make_table(mut db, "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT)", "1|1|x;2|1|y;3|2|x;4|NULL|x;5|1|NULL;6|1|NULL")?
+    db.create_index("ia", 0, [1], false, true)?
+    db.create_index("uab", 0, [1, 2], true, true)?
+    db
+}
+
+/// The ids (first column) of the rows that index `at` of table 0 finds by `key`, sorted.
+priv fn found_ids(db: Catalog, at: u32, key: str) -> str {
+    let ids: Vec<u32> = []
+    db.tables[0].find(at, vals(key).view_of(), mut ids)
+    let out = ids.map { i => db.tables[0].rows[i][0].clone() }
+    out.sort_by { a, b => compare(a, b) }
+    std.text.join(out.map { v => show_value(v) }, ",")
+}
+
+/// Whether each live index of table 0 finds, for every key, exactly the rows that a scan finds.
+priv fn indexes_hold(db: Catalog) -> bool {
+    let t = db.tables[0]
+    for at in 0..t.indexes.len() {
+        let ix = t.indexes[at]
+        if !ix.live { continue }
+        let n: u64 = 0
+        for i in 0..t.rows.len() {
+            let .Some(key) = index_key(ix, t.rows[i]) else { continue }
+            n += 1
+            let ids: Vec<u32> = []
+            t.find(at.to_u32(), key.view_of(), mut ids)
+            let scan: u64 = 0
+            for r in t.rows {
+                if index_key(ix, r) == .Some(key.clone()) { scan += 1 }
+            }
+            if !ids.contains(i.to_u32()) || ids.len() != scan { return false }
+        }
+        let total: u64 = 0
+        for ids in ix.map.values_view() { total += ids.len() }
+        if total != n { return false }
+    }
+    true
+}
+
+test "catalog: an index finds the rows with its key" { assert found_ids(indexed_db()?, 0, "1") == "1,2,5,6" }
+test "catalog: an index leaves out the rows with NULL" { assert found_ids(indexed_db()?, 0, "NULL") == "" }
+test "catalog: an index over two columns finds by both" { assert found_ids(indexed_db()?, 1, "1|y") == "2" }
+test "catalog: an index over two columns leaves out a row with NULL in one" { assert found_ids(indexed_db()?, 1, "1|NULL") == "" }
+test "catalog: an index built over rows finds what a scan finds" { assert indexes_hold(indexed_db()?) }
+test "catalog: an index finds what a scan finds after inserts" {
+    let db = indexed_db()?
+    db.insert_rows(0, rows_from("7|1|z;8|3|x;9|NULL|NULL"))?
+    assert indexes_hold(db) && found_ids(db, 0, "1") == "1,2,5,6,7"
+}
+test "catalog: an index finds what a scan finds after updates" {
+    let db = indexed_db()?
+    db.update_rows(0, [0, 2, 4], rows_from("1|3|x;3|1|w;5|NULL|q"))?
+    assert indexes_hold(db) && found_ids(db, 0, "1") == "2,3,6"
+}
+test "catalog: an index finds what a scan finds after deletes" {
+    let db = indexed_db()?
+    db.delete_rows(0, [0, 3, 5])
+    assert indexes_hold(db) && found_ids(db, 0, "1") == "2,5"
+}
+test "catalog: an index finds what a scan finds after ROLLBACK" {
+    let db = indexed_db()?
+    db.begin()?
+    db.insert_rows(0, rows_from("7|1|z"))?
+    db.update_rows(0, [0, 1], rows_from("1|5|x;2|1|q"))?
+    db.delete_rows(0, [2, 4])
+    db.rollback()?
+    assert indexes_hold(db) && found_ids(db, 0, "1") == "1,2,5,6" && found_ids(db, 1, "1|y") == "2"
+}
+test "catalog: an index is kept by loading rows from the file" {
+    let db = indexed_db()?
+    db.load_rows(0, rows_from("2|1|y;4|NULL|x"), rows_from("7|1|y"))
+    assert indexes_hold(db) && found_ids(db, 1, "1|y") == "7"
+}
+test "catalog: a UNIQUE index refuses an insert of its key" {
+    let db = indexed_db()?
+    assert (try db.insert_rows(0, rows_from("7|1|x"))) is .Err(e) && e.kind == .Constraint
+}
+test "catalog: a UNIQUE index refuses a key twice in one insert" {
+    let db = indexed_db()?
+    assert (try db.insert_rows(0, rows_from("7|3|x;8|3|x"))) is .Err(e) && e.kind == .Constraint
+    assert db.tables[0].rows.len() == 6 && indexes_hold(db)
+}
+test "catalog: a UNIQUE index takes a row with NULL in it any number of times" {
+    let db = indexed_db()?
+    db.insert_rows(0, rows_from("7|1|NULL;8|NULL|x"))?
+    assert db.tables[0].rows.len() == 8
+}
+test "catalog: a UNIQUE index judges an update on the finished table" {
+    let db = indexed_db()?
+    db.update_rows(0, [0, 1], rows_from("1|1|y;2|1|x"))?
+    assert found_ids(db, 1, "1|x") == "2" && indexes_hold(db)
+}
+test "catalog: a UNIQUE index refuses an update that makes its key twice" {
+    let db = indexed_db()?
+    assert (try db.update_rows(0, [2], rows_from("3|1|y"))) is .Err(e) && e.kind == .Constraint
+    assert found_ids(db, 1, "2|x") == "3"
+}
+test "catalog: CREATE UNIQUE INDEX over rows that break it is refused and makes no index" {
+    let db = indexed_db()?
+    assert (try db.create_index("ua", 0, [1], true, true)) is .Err(e) && e.kind == .Constraint
+    assert db.entry("ua").is_none() && db.tables[0].indexes.len() == 2
+}
+test "catalog: an index from the file is built without checking UNIQUE" {
+    let db = indexed_db()?
+    db.create_index("ua", 0, [1], true, false)?
+    assert found_ids(db, 2, "1") == "1,2,5,6"
+}
+test "catalog: tables, views and indexes share their names" {
+    let db = indexed_db()?
+    assert (try db.create_table("ia", [])) is .Err(e) && e.kind == .Table
+    assert (try db.create_view("uab", [], no_rows_query()?)) is .Err(f) && f.kind == .Table
+    assert (try db.create_index("t", 0, [1], false, true)) is .Err(g) && g.kind == .Table
+}
+test "catalog: DROP INDEX frees the name and the constraint" {
+    let db = indexed_db()?
+    db.drop_index("uab")?
+    db.insert_rows(0, rows_from("7|1|x"))?
+    assert db.entry("uab").is_none() && !db.tables[0].indexes[1].live
+}
+test "catalog: DROP INDEX of a table, a view or an unknown name" {
+    let db = indexed_db()?
+    db.create_view("v", [], no_rows_query()?)?
+    assert (try db.drop_index("t")) is .Err(e) && e.kind == .Table
+    assert (try db.drop_index("v")) is .Err(f) && f.kind == .Table
+    assert (try db.drop_index("nope")) is .Err(g) && g.kind == .Table
+}
+test "catalog: DROP TABLE and DROP VIEW of an index" {
+    let db = indexed_db()?
+    assert (try db.drop_entry("ia", false)) is .Err(e) && e.kind == .Table
+    assert (try db.drop_entry("ia", true)) is .Err(f) && f.kind == .Table
+    assert db.entry("ia").is_some()
+}
+test "catalog: an index is not a table" {
+    let db = indexed_db()?
+    assert (try db.table_id("ia")) is .Err(e) && e.kind == .Table
+}
+test "catalog: DROP TABLE drops its indexes and frees their names" {
+    let db = indexed_db()?
+    db.drop_entry("t", false)?
+    assert db.entry("ia").is_none() && db.entry("uab").is_none()
+    make_table(mut db, "CREATE TABLE ia (a INT)", "")?
+}
+test "catalog: ROLLBACK undoes CREATE INDEX" {
+    let db = indexed_db()?
+    db.begin()?
+    db.create_index("ib", 0, [2], false, true)?
+    db.rollback()?
+    assert db.entry("ib").is_none() && !db.tables[0].indexes[2].live
+}
+test "catalog: ROLLBACK undoes DROP INDEX with what it found" {
+    let db = indexed_db()?
+    db.begin()?
+    db.drop_index("uab")?
+    db.insert_rows(0, rows_from("7|1|x"))?
+    db.delete_rows(0, [0, 2])
+    db.rollback()?
+    assert db.entry("uab").is_some() && indexes_hold(db) && found_ids(db, 1, "1|x") == "1"
+}
+test "catalog: ROLLBACK of DROP INDEX and a new index of the same name" {
+    let db = indexed_db()?
+    db.begin()?
+    db.drop_index("ia")?
+    db.create_index("ia", 0, [2], false, true)?
+    db.rollback()?
+    assert db.entry("ia") == .Some(Entry.Index { table: 0, at: 0 }) && indexes_hold(db) && !db.tables[0].indexes[2].live
+}
+test "catalog: ROLLBACK brings back the indexes of a dropped table" {
+    let db = indexed_db()?
+    db.begin()?
+    db.drop_entry("t", false)?
+    make_table(mut db, "CREATE TABLE ia (a INT)", "")?
+    db.rollback()?
+    assert db.entry("ia") == .Some(Entry.Index { table: 0, at: 0 }) && indexes_hold(db)
+    assert (try db.insert_rows(0, rows_from("7|1|x"))) is .Err(e) && e.kind == .Constraint
+}
+test "catalog: COMMIT of DROP INDEX lets the index go" {
+    let db = indexed_db()?
+    db.begin()?
+    db.drop_index("ia")?
+    db.commit()?
+    assert db.tables[0].indexes[0].map.len() == 0 && db.entry("ia").is_none()
+}

@@ -67,7 +67,9 @@ pub fn run_file(script: str, path: str) -> str needs { std.sys.Fs } fails { SqlE
     out.into_str_lossy()
 }
 
-priv fn defines(s: Statement) -> bool { s is .CreateTable { .. } | .CreateView { .. } | .DropTable(_) | .DropView(_) }
+priv fn defines(s: Statement) -> bool {
+    s is .CreateTable { .. } | .CreateView { .. } | .DropTable(_) | .DropView(_) | .CreateIndex { .. } | .DropIndex(_)
+}
 
 /// Reads the whole file, or writes the first line of a new one.
 priv fn open_store(mut store: Store, mut db: Catalog) needs { std.sys.Fs } fails { SqlError } {
@@ -109,7 +111,14 @@ priv fn catch_up(mut store: Store, mut db: Catalog, data: [u8]) fails { SqlError
                 let p = Parser.new(text)
                 let ignored = std.bytes.Bytes.new()
                 let found: Option<Statement> = next_statement(mut p) ?? .None
-                if found is .Some(s) { let _ = perform(s, mut db, mut ignored) }
+                if found is .Some(s) {
+                    // An index is built from the table as it is here; UNIQUE is not checked again.
+                    if s is .CreateIndex { name, table, cols, unique } {
+                        let _ = try create_index(mut db, name, table, cols, unique, false)
+                    } else {
+                        let _ = perform(s, mut db, mut ignored)
+                    }
+                }
                 at += 1
             }
         }
@@ -225,6 +234,8 @@ priv fn execute(s: Statement, mut db: Catalog, mut out: std.bytes.Bytes) fails {
         }
         .DropTable(name) => db.drop_entry(name, false)?
         .DropView(name) => db.drop_entry(name, true)?
+        .CreateIndex { name, table, cols, unique } => create_index(mut db, name, table, cols, unique, true)?
+        .DropIndex(name) => db.drop_index(name)?
         .Begin => db.begin()?
         .Commit => db.commit()?
         .Rollback => db.rollback()?
@@ -271,6 +282,11 @@ priv fn execute(s: Statement, mut db: Catalog, mut out: std.bytes.Bytes) fails {
         }
     }
     out.push_str("ok\n")
+}
+
+priv fn create_index(mut db: Catalog, name: str, table: str, cols: Vec<str>, unique: bool, checked: bool) fails { SqlError } {
+    let (id, places) = bind_index(db, name, table, cols)?
+    db.create_index(name, id, places, unique, checked)?
 }
 
 /// The rows an INSERT adds, with the defaults of the columns it does not name.

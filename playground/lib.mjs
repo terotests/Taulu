@@ -108,6 +108,12 @@ export function tableColumns(statements, table) {
       } else part += c;
     }
   }
+  // columns that lead an index of CREATE [UNIQUE] INDEX
+  for (const s of statements) {
+    const m = /^\s*CREATE\s+(UNIQUE\s+)?INDEX\s+\w+\s+ON\s+([A-Za-z_]\w*)\s*\(\s*([A-Za-z_]\w*)/i.exec(stripComments(s));
+    const c = m && cols && m[2].toLowerCase() === table && cols.find((x) => x.name === m[3].toLowerCase());
+    if (c && !c.key) c.key = m[1] ? 'UNIQUE' : 'INDEX';
+  }
   return cols;
 }
 

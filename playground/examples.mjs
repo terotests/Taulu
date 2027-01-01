@@ -136,12 +136,16 @@ SELECT * FROM customers WHERE email = 'eino.saarinen.1234@example.fi';
 SELECT COUNT(*) AS tampere_orders FROM orders o
 WHERE (SELECT c.city FROM customers c WHERE c.id = o.customer_id) = 'Tampere';
 
--- The same through customers.ref, which has no index. The Rust and Ranger .rs
--- engines notice the repeated lookup and build a hash index for this statement;
--- the Ranger .rgr engine reads all 2,000 customers for every order. Switch the
--- engine at the top and compare the times.
+-- The same through customers.ref, which has no index. Every engine notices the
+-- repeated lookup and builds a temporary hash of customers for this statement
+-- (SQLite would read all customers for every order).
 SELECT COUNT(*) AS tampere_orders FROM orders o
 WHERE (SELECT c.city FROM customers c WHERE c.ref = o.customer_id + 100000) = 'Tampere';
+
+-- An index of your own: lookups by city now skip the other rows, in queries,
+-- UPDATE and DELETE. It stays in the session until Reset, like any change.
+CREATE INDEX customers_city ON customers (city);
+SELECT COUNT(*) AS in_oulu FROM customers WHERE city = 'Oulu';
 
 -- A join on = hashes one side once in every engine, index or not.
 SELECT COUNT(*) AS tampere_orders FROM orders o

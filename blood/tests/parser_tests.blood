@@ -238,3 +238,28 @@ test "parser: LIMIT ends a recursive WITH query" {
     let q = parse_query("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r LIMIT 3 OFFSET 2) SELECT n FROM r")?
     assert q.with[0].q.limit == .Some(3) && q.with[0].q.offset == 2
 }
+
+test "parser: CREATE INDEX" {
+    assert parse_one("CREATE INDEX i ON t (a)")? is .CreateIndex { name, table, cols, unique } && name == "i" && table == "t" && cols == ["a"] && !unique
+}
+test "parser: CREATE UNIQUE INDEX over several columns in their order" {
+    assert parse_one("CREATE UNIQUE INDEX i ON t (b, a, c)")? is .CreateIndex { cols, unique, .. } && cols == ["b", "a", "c"] && unique
+}
+test "parser: index names are in lower case" {
+    assert parse_one("create index IX on T (A)")? is .CreateIndex { name, table, cols, .. } && name == "ix" && table == "t" && cols == ["a"]
+}
+test "parser: DROP INDEX" { assert parse_one("DROP INDEX Ix")? is .DropIndex(n) && n == "ix" }
+test "parser: CREATE INDEX without a name" { assert parse_word("CREATE INDEX ON t (a)") == "syntax" }
+test "parser: CREATE INDEX without ON" { assert parse_word("CREATE INDEX i t (a)") == "syntax" }
+test "parser: CREATE INDEX without a table" { assert parse_word("CREATE INDEX i ON (a)") == "syntax" }
+test "parser: CREATE INDEX with an empty column list" { assert parse_word("CREATE INDEX i ON t ()") == "syntax" }
+test "parser: CREATE INDEX without a column list" { assert parse_word("CREATE INDEX i ON t") == "syntax" }
+test "parser: CREATE INDEX with a column that is an expression" { assert parse_word("CREATE INDEX i ON t (a + 1)") == "syntax" }
+test "parser: CREATE INDEX with a trailing comma" { assert parse_word("CREATE INDEX i ON t (a,)") == "syntax" }
+test "parser: UNIQUE without INDEX" { assert parse_word("CREATE UNIQUE i ON t (a)") == "syntax" }
+test "parser: UNIQUE after INDEX" { assert parse_word("CREATE INDEX UNIQUE i ON t (a)") == "syntax" }
+test "parser: DROP INDEX without a name" { assert parse_word("DROP INDEX") == "syntax" }
+test "parser: DROP INDEX with ON" { assert parse_word("DROP INDEX i ON t") == "syntax" }
+test "parser: INDEX is not a table name" { assert parse_word("CREATE TABLE index (a INT)") == "syntax" }
+test "parser: INDEX is not a column name" { assert parse_word("SELECT index FROM t") == "syntax" }
+test "parser: INDEX is not an alias" { assert parse_word("SELECT 1 AS index") == "syntax" }

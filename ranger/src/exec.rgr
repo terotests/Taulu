@@ -250,6 +250,7 @@ class Exec {
       case 0 {
         def t:Table (unwrap sp.table)
         all = t.rows
+        t.reads = (t.reads + t.liveRows)
       }
       case 1 {
         def q:QueryPlan (unwrap sp.query)
@@ -421,24 +422,44 @@ class Exec {
     return Val.rowKey(vals)
   }
 
-  ; The rows of `sp` that have the key of the row before, by a UNIQUE column.
-  sfn uniqueMatch:[Row] (run:Run sp:SourcePlan env:Env outer@(optional):Env) {
+  ; The rows of a table source that have the key of the row before, found by
+  ; a UNIQUE column or an index without reading the other rows.
+  sfn lookup:[Row] (run:Run sp:SourcePlan env:Env outer@(optional):Env) {
     def out:[Row]
     def t:Table (unwrap sp.table)
     if (t.liveRows == 0) { return out }
-    def p:PExpr (itemAt sp.probe sp.uniqueKey)
-    def v:Value (Evaluator.value(run p env))
-    if (v.kind == 0) { return out }
-    def hit@(optional):Row (t.lookup(sp.uniqueCol v))
-    if (null? hit) { return out }
-    def r:Row (unwrap hit)
-    def own:Env (Exec.envFor(r outer))
-    if (Evaluator.passesAll(run sp.filters own) == false) { return out }
-    if ((array_length sp.probe) > 1) {
-      def a:string (Exec.joinKey(run sp.probe env))
-      if ((a == "") || (a != Exec.joinKey(run sp.build own))) { return out }
+    def found:[Row]
+    def used:int 1
+    if (sp.uniqueKey >= 0) {
+      def p:PExpr (itemAt sp.probe sp.uniqueKey)
+      def v:Value (Evaluator.value(run p env))
+      if (v.kind == 0) { return out }
+      def hit@(optional):Row (t.lookup(sp.uniqueCol v))
+      if (null? hit) { return out }
+      push found (unwrap hit)
+    } {
+      def ix:Index (unwrap sp.index)
+      def vals:[Value]
+      for sp.indexKeys at:int i {
+        def pe:PExpr (itemAt sp.probe at)
+        push vals (Evaluator.value(run pe env))
+      }
+      found = (ix.find(vals))
+      used = (array_length sp.indexKeys)
     }
-    push out r
+    t.reads = (t.reads + (array_length found))
+    def a:string ""
+    def more:boolean ((array_length sp.probe) > used)
+    if more {
+      a = (Exec.joinKey(run sp.probe env))
+      if (a == "") { return out }
+    }
+    for found r:Row j {
+      def own:Env (Exec.envFor(r outer))
+      if (Evaluator.passesAll(run sp.filters own)) {
+        if ((false == more) || (a == Exec.joinKey(run sp.build own))) { push out r }
+      }
+    }
     return out
   }
 
@@ -463,22 +484,24 @@ class Exec {
   }
 
   ; Each row of `before` with the matching rows of a source. Equalities are found
-  ; by the UNIQUE index, else by hashing, which pays when there are many rows
+  ; by a UNIQUE column or an index of the table, else by hashing, which pays when there are many rows
   ; before or the source is stable and asked again.
   sfn join:[Row] (run:Run sp:SourcePlan before:[Row] first:boolean outer@(optional):Env most:int) {
     def out:[Row]
     def n:int (array_length before)
     def keyed:boolean ((array_length sp.probe) > 0)
-    def unique:boolean (sp.uniqueKey >= 0)
+    def unique:boolean ((sp.uniqueKey >= 0) || (!null? sp.index))
     def rows:[Row]
     def table@(optional):HashTable
     def none@(optional):Row
     if (n == 0) { return out }
     if (false == unique) {
-      rows = (Exec.rowsOf(run sp outer))
-      if (keyed && ((n > 1) || (sp.stable && (sp.runs > 0)))) {
+      ; a kept hash needs no rows: on the C++ and Rust targets taking them copies the list
+      if (keyed && (sp.stable && (!null? sp.hash))) {
         table = sp.hash
-        if (null? table) {
+      } {
+        rows = (Exec.rowsOf(run sp outer))
+        if (keyed && ((n > 1) || (sp.stable && (sp.runs > 0)))) {
           table = (Exec.buildHash(run sp rows))
           if sp.stable { sp.hash = table }
         }
@@ -486,7 +509,7 @@ class Exec {
       sp.runs = (sp.runs + 1)
     }
     def scanning:boolean (keyed && ((false == unique) && (null? table)))
-    def anyRows:boolean (unique || ((array_length rows) > 0))
+    def anyRows:boolean (unique || ((!null? table) || ((array_length rows) > 0)))
     def i:int 0
     while ((i < n) && ((run.error == "") && ((most < 0) || ((array_length out) < most)))) {
       def a:Row (itemAt before i)
@@ -494,7 +517,7 @@ class Exec {
       def candidates:[Row]
       def key:string ""
       if unique {
-        candidates = (Exec.uniqueMatch(run sp env outer))
+        candidates = (Exec.lookup(run sp env outer))
       } {
         if (keyed && anyRows) { key = (Exec.joinKey(run sp.probe env)) }
         if (!null? table) {

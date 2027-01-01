@@ -283,3 +283,22 @@ fn the_text_of_a_statement_is_as_written() {
     let want = ["create  TABLE t (s TEXT DEFAULT 'ä;b')", "DROP TABLE t"];
     assert!(texts == want, "\nthe_text_of_a_statement_is_as_written\n  expected: {:?}\n  came:     {:?}", want, texts);
 }
+
+// CREATE INDEX and DROP INDEX
+fn index(name: &str, table: &str, columns: &[&str], unique: bool) -> Result<Statement, Error> {
+    let columns = columns.iter().map(|c| c.to_string()).collect();
+    Ok(Statement::CreateIndex { name: name.into(), table: table.into(), columns, unique })
+}
+case!(create_index_of_one_column, parse("CREATE INDEX i ON t (a)"), index("i", "t", &["a"], false));
+case!(create_index_of_columns_in_their_order, parse("create index I on T (b, A, c)"), index("i", "t", &["b", "a", "c"], false));
+case!(create_unique_index, parse("CREATE UNIQUE INDEX u ON t (a, b)"), index("u", "t", &["a", "b"], true));
+case!(drop_index, parse("DROP INDEX Ix"), Ok(Statement::DropIndex("ix".into())));
+case!(index_is_a_keyword_not_a_name, (parse("CREATE TABLE index (a INT)"), parse("SELECT a index FROM t"), parse("CREATE INDEX index ON t (a)")), (Err(Error::Syntax), Err(Error::Syntax), Err(Error::Syntax)));
+case!(
+    malformed_index_statements_are_errors,
+    accepted(&["CREATE INDEX", "CREATE INDEX ON t (a)", "CREATE INDEX i t (a)", "CREATE INDEX i ON (a)",
+        "CREATE INDEX i ON t ()", "CREATE INDEX i ON t", "CREATE INDEX i ON t a", "CREATE INDEX i ON t (a,)",
+        "CREATE INDEX i ON t (a) x", "CREATE UNIQUE i ON t (a)", "CREATE UNIQUE TABLE t (a INT)",
+        "CREATE INDEX i ON t (a + 1)", "CREATE INDEX i ON t (t.a)", "DROP INDEX", "DROP INDEX i j", "DROP INDEX 1"]),
+    none()
+);

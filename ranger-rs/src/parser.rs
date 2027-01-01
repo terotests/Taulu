@@ -154,6 +154,10 @@ impl Parser {
                 let view = self.name()?;
                 return Ok(Statement::DropView(view));
             }
+            if self.word("index") {
+                let index = self.name()?;
+                return Ok(Statement::DropIndex(index));
+            }
             need(self.word("table"))?;
             let table = self.name()?;
             return Ok(Statement::DropTable(table));
@@ -166,8 +170,25 @@ impl Parser {
             let q = self.query()?;
             return Ok(Statement::CreateView(CreateView { name: name, cols: cols, query: Rc::new(q) }));
         }
+        let unique = self.word("unique");
+        if unique || self.word("index") {
+            if unique {
+                need(self.word("index"))?;
+            }
+            return self.create_index(unique);
+        }
         need(self.word("table"))?;
         self.create_table()
+    }
+
+    /// After `CREATE [UNIQUE] INDEX`.
+    fn create_index(&mut self, unique: bool) -> Result<Statement, string> {
+        let name = self.name()?;
+        need(self.word("on"))?;
+        let table = self.name()?;
+        need(self.is_symbol("("))?;
+        let cols = self.name_list()?;
+        Ok(Statement::CreateIndex(CreateIndex { name: name, table: table, cols: cols, unique: unique }))
     }
 
     fn create_table(&mut self) -> Result<Statement, string> {

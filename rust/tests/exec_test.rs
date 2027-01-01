@@ -24,6 +24,10 @@ pub fn catalog(script: &str) -> Catalog {
                 let rows = rows.iter().map(|r| eval_all(r, &env).unwrap().into()).collect();
                 catalog.insert(&table, rows).unwrap();
             }
+            Statement::CreateIndex { name, table, columns, unique } => {
+                let places = binder::bind_index(&catalog, &name, &table, &columns).unwrap();
+                catalog.create_index(&name, &table, places, unique, true).unwrap()
+            }
             other => panic!("not for setting up: {:?}", other),
         }
     }
@@ -267,3 +271,109 @@ case!(matching_checks_the_rest_for_a_key, places("id = 2 AND name = 'x'"), Vec::
 case!(matching_scans, places("boss = 1 OR p.name = 'di'"), vec![1, 2, 3]);
 case!(matching_with_a_false_constant, places("0 AND id > 0"), Vec::<u32>::new());
 case!(matching_with_a_subquery, places("id IN (SELECT pid FROM o) AND EXISTS (SELECT 1 FROM o WHERE pid = p.id AND qty > 5)"), vec![2]);
+
+// Indexes: the same rows as without, reading only the rows found
+/// `big (id, k, v, t)` of 1,000 rows, with k of 50 values, and `small (x, y)`; with
+/// the indexes given, or none.
+fn indexed(indexes: &str) -> Catalog {
+    let mut script = String::from("CREATE TABLE big (id INT, k INT, v INT, t TEXT); CREATE TABLE small (x INT, y INT);");
+    for i in 0..1000 {
+        let k = if i % 97 == 0 { "NULL".to_string() } else { (i % 50).to_string() };
+        script += &format!("INSERT INTO big VALUES ({}, {}, {}, 't{}');", i, k, i % 7, i % 3);
+    }
+    script += "INSERT INTO small VALUES (1, 2), (3, 0), (NULL, 1), (3, 5), (60, 1);";
+    catalog(&(script + indexes))
+}
+
+/// The rows of the query with the indexes, the rows without, and how many rows of
+/// `big` the query read with the indexes.
+fn with_index(indexes: &str, sql: &str) -> (String, String, usize) {
+    let c = indexed(indexes);
+    let big = c.table("big").unwrap();
+    let before = big.rows_read();
+    let rows = set_in(&c, sql);
+    // The same tables and views without the indexes.
+    let plain: String = indexes.split_inclusive(';').filter(|s| !s.contains("INDEX")).collect();
+    (rows, set_in(&indexed(&plain), sql), big.rows_read() - before)
+}
+
+fn reads_only(indexes: &str, sql: &str, most: usize) {
+    let (fast, slow, read) = with_index(indexes, sql);
+    assert!(fast == slow, "{}\n  expected: {}\n  came:     {}", sql, slow, fast);
+    assert!(!fast.is_empty(), "{}: no rows", sql);
+    assert!(read <= most, "{}: read {} rows of big, at most {} wanted", sql, read, most);
+}
+
+const K: &str = "CREATE INDEX bk ON big (k);";
+
+#[test]
+fn an_index_finds_the_rows_of_a_literal() {
+    reads_only(K, "SELECT id FROM big WHERE k = 3", 20);
+}
+
+#[test]
+fn an_index_is_used_with_the_literal_on_the_left_and_other_terms() {
+    reads_only(K, "SELECT id FROM big WHERE 1 + 2 = k AND v > 2 AND t <> 't1'", 20);
+}
+
+#[test]
+fn a_multi_column_index_needs_a_term_for_each_column() {
+    reads_only("CREATE INDEX bkv ON big (v, k);", "SELECT id FROM big WHERE k = 3 AND v = 3", 10);
+    let (_, _, read) = with_index("CREATE INDEX bkv ON big (v, k);", "SELECT id FROM big WHERE k = 3");
+    assert_eq!(read, 1000);
+}
+
+#[test]
+fn a_null_key_finds_no_rows() {
+    let (fast, slow, read) = with_index(K, "SELECT id FROM big WHERE k = NULL");
+    assert_eq!((fast.as_str(), slow.as_str(), read), ("", "", 0));
+}
+
+#[test]
+fn an_index_is_used_in_a_join_with_a_column_to_its_left() {
+    reads_only(K, "SELECT s.x, b.id FROM small s JOIN big b ON b.k = s.x WHERE s.y > 0", 40);
+    reads_only(K, "SELECT s.x, b.id FROM small s LEFT JOIN big b ON b.k = s.x + 1", 80);
+}
+
+#[test]
+fn an_index_is_used_in_a_correlated_subquery() {
+    reads_only(K, "SELECT x, (SELECT COUNT(*) FROM big b WHERE b.k = s.x AND b.v = s.y) FROM small s", 80);
+}
+
+#[test]
+fn an_index_is_used_in_a_view_and_a_with_query() {
+    let view = "CREATE VIEW bv AS SELECT id, k FROM big WHERE k = 4;";
+    reads_only(&format!("{}{}", K, view), "SELECT id FROM bv", 20);
+    reads_only(K, "WITH w AS (SELECT id FROM big WHERE k = 4) SELECT id FROM w", 20);
+    reads_only(K, "SELECT id FROM (SELECT id FROM big WHERE k = 4) q", 20);
+}
+
+#[test]
+fn a_unique_index_finds_one_row() {
+    reads_only("CREATE UNIQUE INDEX bid ON big (id);", "SELECT k FROM big WHERE id = 500", 1);
+}
+
+#[test]
+fn a_correlated_lookup_without_an_index_reads_the_table_once_or_twice() {
+    reads_only("", "SELECT x FROM small s WHERE (SELECT COUNT(*) FROM big b WHERE b.k = s.x) > 0", 2000);
+    reads_only("CREATE VIEW bv AS SELECT k, v FROM big;", "SELECT x, (SELECT COUNT(*) FROM bv WHERE bv.k = s.x) FROM small s", 2000);
+}
+
+/// The places an UPDATE or DELETE of big finds, and the rows of big it read.
+fn big_places(indexes: &str, filter: &str) -> (Vec<u32>, usize) {
+    let c = indexed(indexes);
+    let Some(Ok(Statement::Delete { table, filter })) =
+        Parser::new(&format!("DELETE FROM big WHERE {}", filter)).next_statement() else { panic!("no DELETE") };
+    let plan = binder::bind_update(&c, &table, &[], &filter).unwrap();
+    let before = c.table("big").unwrap().rows_read();
+    let mut places: Vec<u32> = matching(&table, &plan.joins, &c).unwrap().iter().map(|(p, _)| *p).collect();
+    places.sort();
+    (places, c.table("big").unwrap().rows_read() - before)
+}
+
+#[test]
+fn matching_finds_rows_through_an_index() {
+    let (fast, read) = big_places(K, "k = 7 AND v < 4");
+    let (slow, _) = big_places("", "k = 7 AND v < 4");
+    assert_eq!((fast == slow, fast.is_empty(), read), (true, false, 20));
+}

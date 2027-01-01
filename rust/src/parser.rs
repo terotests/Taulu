@@ -154,6 +154,17 @@ impl Parser {
                 self.need_key("AS")?;
                 Ok(Statement::CreateView { name, columns, query: Rc::new(self.query()?) })
             }
+            "CREATE" if self.is_key("INDEX") || self.is_key("UNIQUE") => {
+                let unique = self.key("UNIQUE");
+                self.need_key("INDEX")?;
+                let name = self.name()?;
+                self.need_key("ON")?;
+                let table = self.name()?;
+                self.need_sym("(")?;
+                let columns = self.list(Parser::name)?;
+                self.need_sym(")")?;
+                Ok(Statement::CreateIndex { name, table, columns, unique })
+            }
             "CREATE" => {
                 self.need_key("TABLE")?;
                 let name = self.name()?;
@@ -166,6 +177,7 @@ impl Parser {
                 Ok(Statement::CreateTable { name, columns })
             }
             "DROP" if self.key("VIEW") => Ok(Statement::DropView(self.name()?)),
+            "DROP" if self.key("INDEX") => Ok(Statement::DropIndex(self.name()?)),
             "DROP" => {
                 self.need_key("TABLE")?;
                 Ok(Statement::DropTable(self.name()?))

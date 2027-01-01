@@ -195,7 +195,7 @@ pub fn or(a: &Value, b: &Value) -> Value {
 // ---- hash keys
 
 /// Below 2^26, so that `h * 31 + x` fits 32 bits on every target.
-const PRIME: int = 67108859;
+pub const PRIME: int = 67108859;
 
 pub fn hash(v: &Value) -> int {
     match v {

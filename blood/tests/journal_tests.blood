@@ -143,3 +143,22 @@ test "journal: an op with the wrong number of values is a storage error" {
     let db = journal_db()?
     assert (try apply_rows(mut db, [.Add { table: "t", row: vals("1|2") }], 0)) is .Err(e) && e.kind == .Storage
 }
+
+test "journal: CREATE INDEX and DROP INDEX are Q ops as written" {
+    let changes: Vec<Change> = [.Define("CREATE UNIQUE INDEX i ON t (a, b)"), .Define("DROP INDEX i")]
+    assert record_text(changes) == record_of("Q T33:CREATE UNIQUE INDEX i ON t (a, b)\nQ T12:DROP INDEX i\n")
+}
+test "journal: a file with CREATE INDEX and DROP INDEX reads back the same ops" {
+    let data = record_of("Q T22:CREATE TABLE t (a INT)\nQ T22:create index I on T(a)\n")
+    data.push(record_of("+ t I1\nQ T12:DROP INDEX i\n"))
+    assert read_text(data)? == "Q CREATE TABLE t (a INT)/Q create index I on T(a);+ t 1/Q DROP INDEX i @${data.len()}"
+}
+test "journal: applying rows keeps the indexes of the table" {
+    let db = journal_db()?
+    db.create_index("ia", 0, [1], false, true)?
+    let changes: Vec<Change> = [.Remove { table: "t", row: vals("1|10|x") }, .Add { table: "t", row: vals("4|10|z") }, .Add { table: "t", row: vals("5|20|w") }]
+    let _ = apply_rows(mut db, changes.view_of(), 0)?
+    let ids: Vec<u32> = []
+    db.tables[0].find(0, vals("10").view_of(), mut ids)
+    assert ids.len() == 1 && db.tables[0].rows[ids[0]][0] == .Int(4)
+}

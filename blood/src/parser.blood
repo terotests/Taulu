@@ -97,6 +97,8 @@ priv fn statement(mut p: Parser) -> Statement fails { SqlError } {
     if starts_query(p) { return .Select(query(mut p)?) }
     if eat_word(mut p, "create") {
         if eat_word(mut p, "table") { return create_table(mut p)? }
+        let unique = eat_word(mut p, "unique")
+        if unique || eat_word(mut p, "index") { return index_def(mut p, unique)? }
         need_word(mut p, "view")?
         let name = need_name(mut p)?
         let cols: Vec<str> = if is_sym(p, "(") { names_in_parens(mut p)? } else { [] }
@@ -105,6 +107,7 @@ priv fn statement(mut p: Parser) -> Statement fails { SqlError } {
     }
     if eat_word(mut p, "drop") {
         if eat_word(mut p, "table") { return .DropTable(need_name(mut p)?) }
+        if eat_word(mut p, "index") { return .DropIndex(need_name(mut p)?) }
         need_word(mut p, "view")?
         return .DropView(need_name(mut p)?)
     }
@@ -143,6 +146,15 @@ priv fn create_table(mut p: Parser) -> Statement fails { SqlError } {
     need_sym(mut p, ")")?
     if cols.count({ c => c.primary }) > 1 { fail syntax() }
     .CreateTable { name, cols }
+}
+
+/// `[UNIQUE] INDEX name ON table (column, ...)` after CREATE; INDEX is still to come after UNIQUE.
+priv fn index_def(mut p: Parser, unique: bool) -> Statement fails { SqlError } {
+    if unique { need_word(mut p, "index")? }
+    let name = need_name(mut p)?
+    need_word(mut p, "on")?
+    let table = need_name(mut p)?
+    .CreateIndex { name, table, cols: names_in_parens(mut p)?, unique }
 }
 
 priv fn column_def(mut p: Parser) -> ColumnDef fails { SqlError } {

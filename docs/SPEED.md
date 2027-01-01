@@ -56,6 +56,26 @@ and C++ with `-cpp-single-thread` (reference counts without atomics). The first 
 ranger-compiler 4.2.0 without these flags: loading took 391 ms in C++ and 415 ms in Rust, sorting
 130 and 98 ms.
 
+## Indexes
+
+Round 5, measured 2027-01-01 the same way, best of three (`bench/speed.py -w index -w correlated -w 'same with'`).
+"Correlated lookup, no index" is `SELECT COUNT(*) FROM cust c WHERE (SELECT COUNT(*) FROM ord o
+WHERE o.cust = c.id AND o.qty > 5) > 1`, where `ord.cust` has no index: every version builds a
+temporary hash of `ord` once per statement. SQLite has no automatic index for a correlated subquery
+and reads `ord` for each customer: 39 s for one run. The next row is the same after
+`CREATE INDEX oc ON ord (cust)`.
+
+| Workload, ms | SQLite | Blood | Rust | `.rs` cargo | `.rgr` JS | `.rgr` C++ | `.rgr` Rust | `.rgr` Go | `.rs` JS | `.rs` C++ | `.rs` Go |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| correlated lookup by key | 34 | 17 | 23 | 23 | 101 | 61 | 53 | 68 | 66 | 56 | 74 |
+| correlated lookup, no index | 38,800 | 17 | 17 | 19 | 82 | 47 | 41 | 48 | 54 | 38 | 54 |
+| same with CREATE INDEX | 25 | 17 | 22 | 21 | 77 | 51 | 50 | 57 | 64 | 46 | 67 |
+| 20,000 lookups by indexed text | 201 | 54 | 72 | 77 | 239 | 154 | 166 | 135 | 263 | 234 | 333 |
+| 2,000 updates by indexed column | 228 | 85 | 98 | 79 | 549 | 927 | 487 | 382 | 349 | 207 | 268 |
+
+The last row changes about 100 rows per statement. It is slow in C++ from `.rgr` for the reason below:
+each row is a heap object, and an UPDATE makes new ones.
+
 ## Why C++ from `.rgr` is slower than Rust
 
 - The `.rgr` source makes an object on the heap of every token, value and row, 3 to 6 million

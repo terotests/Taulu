@@ -247,3 +247,39 @@ test "binder: the LIMIT of a recursive query belongs to it" {
     let _ = bind_query(mut b, db, parse_query("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r LIMIT 3 OFFSET 2) SELECT n FROM r")?)?
     assert b.common.temps[0].limit == .Some(3) && b.common.temps[0].offset == 2
 }
+
+/// `ok` with the table and columns, or the kind of the error that checking a CREATE INDEX gives,
+/// on `sample_db` with the index `ix` on `t (a)`.
+priv fn index_word(sql: str) -> str fails { SqlError } {
+    let db = sample_db()?
+    db.create_index("ix", 0, [1], false, true)?
+    let .CreateIndex { name, table, cols, .. } = parse_one(sql)? else { return "not an index" }
+    match try bind_index(db, name, table, cols) {
+        .Ok(found) => "ok ${found.0} ${std.text.join(found.1.map { c => "$c" }, ",")}"
+        .Err(e) => e.kind.word()
+    }
+}
+
+test "binder: CREATE INDEX finds the table and its columns in the order given" { assert index_word("CREATE INDEX j ON u (c, id)")? == "ok 1 1,0" }
+test "binder: CREATE INDEX with the name of a table" { assert index_word("CREATE INDEX u ON t (a)")? == "table" }
+test "binder: CREATE INDEX with the name of a view" { assert index_word("CREATE INDEX v ON t (a)")? == "table" }
+test "binder: CREATE INDEX with the name of an index" { assert index_word("CREATE INDEX ix ON t (b)")? == "table" }
+test "binder: CREATE INDEX on a table that does not exist" { assert index_word("CREATE INDEX j ON nope (a)")? == "table" }
+test "binder: CREATE INDEX on a view" { assert index_word("CREATE INDEX j ON v (x)")? == "table" }
+test "binder: CREATE INDEX on an index" { assert index_word("CREATE INDEX j ON ix (a)")? == "table" }
+test "binder: CREATE INDEX of a column the table does not have" { assert index_word("CREATE INDEX j ON t (a, c)")? == "column" }
+test "binder: CREATE INDEX of a column twice" { assert index_word("CREATE INDEX j ON t (a, b, a)")? == "column" }
+test "binder: a taken name comes before an unknown table" { assert index_word("CREATE INDEX ix ON nope (a)")? == "table" }
+test "binder: a taken name comes before an unknown column" { assert index_word("CREATE INDEX t ON t (nope)")? == "table" }
+test "binder: an unknown table comes before an unknown column" { assert index_word("CREATE INDEX j ON v (nope)")? == "table" }
+test "binder: a query cannot read an index" {
+    let db = sample_db()?
+    db.create_index("ix", 0, [1], false, true)?
+    let b = Binder.new()
+    assert (try bind_query(mut b, db, parse_query("SELECT 1 FROM ix")?)) is .Err(e) && e.kind == .Table
+}
+test "binder: an index takes no rows" {
+    let db = sample_db()?
+    db.create_index("ix", 0, [1], false, true)?
+    assert (try bind_statement(parse_one("INSERT INTO ix VALUES (1)")?, db)) is .Err(e) && e.kind == .Table
+}

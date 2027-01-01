@@ -10,6 +10,7 @@
 //! `T<bytes>:<text>`.
 use ranger::prelude::*;
 
+use crate::catalog;
 use crate::catalog::{Catalog, Changes};
 use crate::value;
 use crate::value::{KeyTable, Row, Value};
@@ -359,10 +360,11 @@ impl Applier {
     /// The live slot of a row with these values, or -1.
     fn find(&mut self, cat: &Catalog, table: int, row: &Row) -> int {
         let t = &cat.tables[table as usize];
-        if t.keys.len() > 0 && row.v.len() == t.cols.len() {
-            let v = &row.v[t.keys[0].col as usize];
-            if !value::is_null(v) {
-                let slot = t.find(0, v);
+        let key = t.unique_key();
+        if key >= 0 && row.v.len() == t.cols.len() {
+            let vals = t.key_values(key, row);
+            if catalog::values_hash(&vals) >= 0 {
+                let slot = t.find_key(key, &vals);
                 if slot >= 0 && value::same_row(&t.rows[slot as usize], row) {
                     return slot;
                 }

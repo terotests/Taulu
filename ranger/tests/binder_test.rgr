@@ -5,6 +5,7 @@ class BinderTest {
     def f:Fixture (new Fixture)
     f.view("CREATE VIEW w (p, q) AS SELECT id, s FROM t")
     f.view("CREATE VIEW broken AS SELECT a FROM dropped")
+    f.index("CREATE INDEX ix ON t (g)")
     return f
   }
 
@@ -29,6 +30,8 @@ class BinderTest {
       case SK.CreateView { b.createView(st) }
       case SK.DropTable { b.drop(st) }
       case SK.DropView { b.drop(st) }
+      case SK.CreateIndex { b.createIndex(st) }
+      case SK.DropIndex { b.drop(st) }
     }
     if (b.error == "") { return "ok" }
     return b.error
@@ -61,6 +64,7 @@ class BinderTest {
     BinderTest.arities(t)
     BinderTest.windows(t)
     BinderTest.plans(t)
+    BinderTest.indexes(t)
   }
 
   sfn outputs:void (t:Check) {
@@ -302,5 +306,36 @@ class BinderTest {
     def c:CtePlan (unwrap sp.cte)
     t.equal("the LIMIT of a recursive query is its own" ((to_string c.limit) + "," + (to_string c.offset)) "3,2")
     t.equal("a recursive query with LIMIT binds" BinderTest.error("WITH RECURSIVE r (n) AS (SELECT 1 UNION SELECT n + 1 FROM r LIMIT 1) SELECT n FROM r") "ok")
+  }
+
+  ; The errors of CREATE INDEX and DROP INDEX, in the order they are checked.
+  ; `constraint` comes later, when the catalog fills the index.
+  sfn indexes:void (t:Check) {
+    BinderTest.is(t "CREATE INDEX i2 ON u (k)" "ok")
+    BinderTest.is(t "CREATE UNIQUE INDEX i2 ON t (s, g, id)" "ok")
+    BinderTest.is(t "CREATE INDEX t ON u (k)" "table")
+    BinderTest.is(t "CREATE INDEX w ON u (k)" "table")
+    BinderTest.is(t "CREATE INDEX ix ON u (k)" "table")
+    BinderTest.is(t "CREATE INDEX IX ON u (k)" "table")
+    BinderTest.is(t "CREATE INDEX i2 ON nope (k)" "table")
+    BinderTest.is(t "CREATE INDEX i2 ON w (p)" "table")
+    BinderTest.is(t "CREATE INDEX i2 ON ix (g)" "table")
+    BinderTest.is(t "CREATE INDEX i2 ON u (nope)" "column")
+    BinderTest.is(t "CREATE INDEX i2 ON u (k, v, nope)" "column")
+    BinderTest.is(t "CREATE INDEX i2 ON u (k, k)" "column")
+    BinderTest.is(t "CREATE INDEX t ON nope (nope)" "table")
+    BinderTest.is(t "CREATE INDEX i2 ON nope (nope)" "table")
+    BinderTest.is(t "CREATE INDEX ix ON u (nope)" "table")
+    BinderTest.is(t "DROP INDEX ix" "ok")
+    BinderTest.is(t "DROP INDEX nope" "table")
+    BinderTest.is(t "DROP INDEX t" "table")
+    BinderTest.is(t "DROP INDEX w" "table")
+    BinderTest.is(t "DROP TABLE ix" "table")
+    BinderTest.is(t "DROP VIEW ix" "table")
+    BinderTest.is(t "CREATE TABLE ix (a INT)" "table")
+    BinderTest.is(t "CREATE VIEW ix AS SELECT 1" "table")
+    BinderTest.is(t "SELECT * FROM ix" "table")
+    BinderTest.is(t "INSERT INTO ix VALUES (1)" "table")
+    BinderTest.is(t "DELETE FROM ix" "table")
   }
 }

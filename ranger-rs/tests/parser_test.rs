@@ -124,6 +124,8 @@ fn statement_tree(s: &Statement) -> string {
         Statement::DropTable(t) => format!("drop table {}", t),
         Statement::CreateView(v) => format!("view {}[{}] {}", v.name, v.cols.join(","), query_tree(&v.query)),
         Statement::DropView(t) => format!("drop view {}", t),
+        Statement::CreateIndex(c) => format!("{}index {} on {}[{}]", if c.unique { "unique " } else { "" }, c.name, c.table, c.cols.join(",")),
+        Statement::DropIndex(i) => format!("drop index {}", i),
         Statement::Insert(i) => {
             let mut out = format!("insert {}[{}]", i.table, i.cols.join(","));
             for r in i.rows.iter() {
@@ -606,4 +608,66 @@ fn a_recursive_query_may_end_with_limit_and_offset() {
         Ok(Statement::Select(q)) => assert_eq!((q.with[0].query.limit, q.with[0].query.offset), (3, 2)),
         _ => panic!("not a query"),
     }
+}
+
+// ---- indexes
+
+#[test]
+fn create_index_parses_with_one_column() {
+    assert_eq!(st("CREATE INDEX ix ON t (a);"), "index ix on t[a]");
+}
+
+#[test]
+fn create_index_keeps_its_columns_in_order() {
+    assert_eq!(st("create index IX on T (b, A, c);"), "index ix on t[b,a,c]");
+}
+
+#[test]
+fn create_unique_index_parses() {
+    assert_eq!(st("CREATE UNIQUE INDEX ix ON t (a, b);"), "unique index ix on t[a,b]");
+}
+
+#[test]
+fn drop_index_parses() {
+    assert_eq!(st("DROP INDEX Ix;"), "drop index ix");
+}
+
+#[test]
+fn create_index_needs_a_name() {
+    assert_eq!((st("CREATE INDEX ON t (a);"), st("CREATE UNIQUE INDEX ON t (a);")), ("syntax".to_string(), "syntax".to_string()));
+}
+
+#[test]
+fn create_index_needs_on() {
+    assert_eq!((st("CREATE INDEX ix t (a);"), st("CREATE INDEX ix ON (a);")), ("syntax".to_string(), "syntax".to_string()));
+}
+
+#[test]
+fn create_index_needs_a_column_list() {
+    assert_eq!((st("CREATE INDEX ix ON t;"), st("CREATE INDEX ix ON t ();"), st("CREATE INDEX ix ON t a;")), ("syntax".to_string(), "syntax".to_string(), "syntax".to_string()));
+}
+
+#[test]
+fn create_index_columns_are_names() {
+    assert_eq!((st("CREATE INDEX ix ON t (a + 1);"), st("CREATE INDEX ix ON t (a,);"), st("CREATE INDEX ix ON t (a DESC);")), ("syntax".to_string(), "syntax".to_string(), "syntax".to_string()));
+}
+
+#[test]
+fn unique_needs_index_after_it() {
+    assert_eq!((st("CREATE UNIQUE ix ON t (a);"), st("CREATE UNIQUE TABLE t (a INT);")), ("syntax".to_string(), "syntax".to_string()));
+}
+
+#[test]
+fn nothing_may_follow_an_index_statement() {
+    assert_eq!((st("CREATE INDEX ix ON t (a) WHERE a = 1;"), st("DROP INDEX ix ON t;")), ("syntax".to_string(), "syntax".to_string()));
+}
+
+#[test]
+fn drop_index_needs_a_name() {
+    assert_eq!((st("DROP INDEX;"), st("DROP INDEX index;")), ("syntax".to_string(), "syntax".to_string()));
+}
+
+#[test]
+fn index_is_a_keyword_and_no_name() {
+    assert_eq!((st("CREATE TABLE index (a INT);"), st("SELECT a index FROM t;"), st("SELECT index FROM t;")), ("syntax".to_string(), "syntax".to_string(), "syntax".to_string()));
 }

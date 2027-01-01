@@ -146,14 +146,17 @@ class ExprList {
   }
 }
 
-Enum SK ( Bad End CreateTable DropTable CreateView DropView Insert Update Delete Begin Commit Rollback Select )
+Enum SK ( Bad End CreateTable DropTable CreateView DropView CreateIndex DropIndex Insert Update Delete Begin Commit Rollback Select )
 
-; cols: the column list of INSERT and CREATE VIEW, the assigned columns of UPDATE.
+; cols: the column list of INSERT, CREATE VIEW and CREATE INDEX, the assigned
+; columns of UPDATE. CREATE INDEX: name is the index, table its table.
 class Stmt {
   def kind:SK SK.Bad
   ; the statement as written, without its `;`
   def text:string ""
   def name:string ""
+  def table:string ""
+  def unique:boolean false
   def cols:[string]
   def defs:[ColDef]
   def rows:[ExprList]

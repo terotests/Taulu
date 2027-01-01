@@ -91,6 +91,34 @@ in the random test found it.
 | Lines added, with unit tests | 1,349 | 2,075 | 1,881 | 1,175 |
 | Unit tests | 561 | 791 | 491 | 583 |
 
+## Round 5: indexes
+
+One agent per language, starting from the code of round 4 ([the task](rounds/5-indexes.md)):
+`CREATE [UNIQUE] INDEX` on one or more columns and `DROP INDEX`, lookups through them in
+queries, correlated subqueries, UPDATE and DELETE, a temporary hash for a correlated lookup
+on a column without an index, indexes in the database file, and a counter of rows read so that
+the unit tests can show a lookup reads only the rows it finds.
+
+All four passed the old tests, the 7 new cases, the random test (now also creating, dropping
+and breaking indexes, 7,533 statements) and `tests/storage.py` the first time, on all 20 builds.
+One change was made afterwards: on the C++ and Rust targets the `.rgr` version took 3.4 s for a
+correlated lookup without an index, because the join took the table's row list before it looked
+at the hash it had kept, and those targets copy the list (50,000 rows for each of 20,000 outer
+rows). Now a kept hash needs no rows: 47 ms.
+
+The Blood agent was by mistake started with a placeholder instead of its prompt; it found the
+prompt file itself, reading two scripts of this repository on the way, so its number is a little
+high.
+
+| | Blood | Ranger .rgr | Ranger .rs | Rust |
+| --- | --- | --- | --- | --- |
+| Net tokens | 183,000 | 176,000 | 178,000 | 145,000 |
+| Time | 10 min | 10 min | 12 min | 8 min |
+| Tool calls | 52 | 65 | 67 | 40 |
+| Lines added, engine | 238 | 334 | 480 | 394 |
+| Lines added, with unit tests | 631 | 776 | 1,196 | 785 |
+| Unit tests | 650 | 927 | 567 | 654 |
+
 ## All rounds
 
 Net tokens with Rust as 1. Round 0 is the mean of five agents, the others one agent each, so
@@ -103,3 +131,4 @@ small differences can be chance.
 | 2: added to existing code | 1.2 | 0.9 | 1.4 | 1 |
 | 3: from nothing, with unit tests | 1.5 | 1.3 | 1.7 | 1 |
 | 4: added, with a file layer per target | 1.5 | 1.5 | 1.8 | 1 |
+| 5: indexes | 1.3 | 1.2 | 1.2 | 1 |

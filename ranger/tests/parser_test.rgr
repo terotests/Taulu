@@ -86,6 +86,8 @@ class ParserTest {
         case SK.DropTable { push out "drop" }
         case SK.CreateView { push out "view" }
         case SK.DropView { push out "dropview" }
+        case SK.CreateIndex { push out "index" }
+        case SK.DropIndex { push out "dropindex" }
         case SK.Insert { push out "insert" }
         case SK.Update { push out "update" }
         case SK.Delete { push out "delete" }
@@ -108,6 +110,7 @@ class ParserTest {
 
   sfn all:void (t:Check) {
     ParserTest.round4(t)
+    ParserTest.round5(t)
     ParserTest.precedence(t)
     ParserTest.expressions(t)
     ParserTest.statements(t)
@@ -307,5 +310,41 @@ class ParserTest {
     def w:WithItem (itemAt q.withs 0)
     def wq:Query (unwrap w.query)
     t.equal("LIMIT and OFFSET in a recursive query belong to the whole of it" ((to_string wq.limit) + "," + (to_string wq.offset) + "," + (to_string (array_length wq.selects))) "3,2,2")
+  }
+
+  ; CREATE INDEX: unique, name, table and columns
+  sfn index:string (sql:string) {
+    def st:Stmt (ParserTest.parse(sql))
+    if (st.kind != SK.CreateIndex) { return "not CREATE INDEX" }
+    def u:string ""
+    if st.unique { u = "unique " }
+    return (u + st.name + " on " + st.table + " (" + (join st.cols ",") + ")")
+  }
+
+  sfn round5:void (t:Check) {
+    t.equal("CREATE INDEX has a name, a table and a column" ParserTest.index("CREATE INDEX i ON t (a)") "i on t (a)")
+    t.equal("CREATE UNIQUE INDEX is unique" ParserTest.index("CREATE UNIQUE INDEX i ON t (a)") "unique i on t (a)")
+    t.equal("the columns of an index keep their order" ParserTest.index("CREATE INDEX i ON t (c, a, b)") "i on t (c,a,b)")
+    t.equal("the names of an index are in lower case" ParserTest.index("create unique index IX ON Tab (A, bB)") "unique ix on tab (a,bb)")
+    t.equal("CREATE INDEX is a statement of its own" ParserTest.kinds("CREATE INDEX i ON t (a); CREATE UNIQUE INDEX j ON t (a, b);") "index index")
+    t.equal("DROP INDEX is a statement of its own" ParserTest.kinds("DROP INDEX i;") "dropindex")
+    def d:Stmt (ParserTest.parse("DROP INDEX Ix"))
+    t.equal("DROP INDEX names the index" d.name "ix")
+    def st:Stmt (ParserTest.parse("CREATE  UNIQUE INDEX i ON t (a) ;"))
+    t.equal("CREATE INDEX keeps its text as written" st.text "CREATE  UNIQUE INDEX i ON t (a)")
+    ParserTest.bad(t "CREATE INDEX without a name" "CREATE INDEX ON t (a);")
+    ParserTest.bad(t "CREATE INDEX without ON" "CREATE INDEX i t (a);")
+    ParserTest.bad(t "CREATE INDEX without a table" "CREATE INDEX i ON (a);")
+    ParserTest.bad(t "CREATE INDEX with an empty column list" "CREATE INDEX i ON t ();")
+    ParserTest.bad(t "CREATE INDEX without a column list" "CREATE INDEX i ON t;")
+    ParserTest.bad(t "CREATE INDEX with a trailing comma" "CREATE INDEX i ON t (a,);")
+    ParserTest.bad(t "CREATE INDEX with an expression" "CREATE INDEX i ON t (a + 1);")
+    ParserTest.bad(t "CREATE INDEX with more after it" "CREATE INDEX i ON t (a) x;")
+    ParserTest.bad(t "INDEX UNIQUE in the wrong order" "CREATE INDEX UNIQUE i ON t (a);")
+    ParserTest.bad(t "CREATE UNIQUE without INDEX" "CREATE UNIQUE TABLE t (a INT);")
+    ParserTest.bad(t "DROP INDEX without a name" "DROP INDEX;")
+    ParserTest.bad(t "DROP INDEX of two names" "DROP INDEX a b;")
+    ParserTest.bad(t "INDEX as a table name" "CREATE TABLE index (a INT);")
+    ParserTest.bad(t "INDEX as a column name" "SELECT index FROM t;")
   }
 }

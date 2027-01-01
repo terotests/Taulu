@@ -167,6 +167,8 @@ pub enum Statement {
     DropTable(string),
     CreateView(CreateView),
     DropView(string),
+    CreateIndex(CreateIndex),
+    DropIndex(string),
     Insert(Insert),
     Update(Update),
     Delete(Delete),
@@ -195,6 +197,14 @@ pub struct CreateView {
     pub name: string,
     pub cols: Vec<string>,
     pub query: Rc<Query>,
+}
+
+/// `CREATE [UNIQUE] INDEX name ON table (cols)`.
+pub struct CreateIndex {
+    pub name: string,
+    pub table: string,
+    pub cols: Vec<string>,
+    pub unique: bool,
 }
 
 pub struct ValueList {

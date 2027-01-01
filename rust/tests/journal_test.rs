@@ -161,3 +161,58 @@ case!(taking_the_lock_applies_what_others_committed, {
     mine.release().unwrap();
     sorted(&c, "t")
 }, vec![row(&[int(5), Value::Null])]);
+
+// Indexes in the file
+/// Runs the CREATE INDEX and DROP INDEX of a `Q` op, without checking UNIQUE, as
+/// the engine does.
+fn index_sql(c: &mut Catalog, sql: &str) {
+    match crate::parser::Parser::new(sql).next_statement() {
+        Some(Ok(crate::ast::Statement::CreateIndex { name, table, columns, unique })) => {
+            let places = crate::binder::bind_index(c, &name, &table, &columns).unwrap();
+            c.create_index(&name, &table, places, unique, false).unwrap();
+        }
+        Some(Ok(crate::ast::Statement::DropIndex(name))) => c.drop_index(&name).unwrap(),
+        other => panic!("not an index statement: {:?}", other),
+    }
+}
+
+/// The indexes of `t`: name, columns and UNIQUE, with the rows each finds for `s = 'a'`.
+fn indexes_of(c: &Catalog) -> Vec<(String, Vec<usize>, bool, usize)> {
+    let t = c.table("t").unwrap();
+    let mut out: Vec<_> = t.indexes().iter().enumerate()
+        .map(|(n, i)| (i.name.clone(), i.columns.clone(), i.unique, if i.columns == [1] { t.find(n, &[text("a")]).len() } else { 0 }))
+        .collect();
+    out.sort();
+    out
+}
+
+case!(create_index_is_a_q_op, payload_text(&[Op::Sql("CREATE UNIQUE INDEX u ON t (s, id)".to_string())]), "Q T34:CREATE UNIQUE INDEX u ON t (s, id)\n");
+
+#[test]
+fn a_file_with_create_and_drop_index_read_back_gives_the_same_indexes() {
+    let p = path("indexes");
+    let mut j = Journal::open(&p).unwrap();
+    let records = [
+        vec![add(&[int(1), text("a")]), add(&[int(2), text("a")]), Op::Sql("CREATE INDEX i ON t (s)".to_string())],
+        vec![Op::Sql("CREATE UNIQUE INDEX u ON t (s, id)".to_string()), Op::Sql("CREATE INDEX gone ON t (id)".to_string())],
+        vec![Op::Sql("DROP INDEX gone".to_string()), add(&[int(3), text("a")])],
+    ];
+    let mut written = catalog(&[]);
+    for ops in &records {
+        j.commit(ops).unwrap();
+        apply(&mut written, ops.clone(), &mut index_sql);
+    }
+    let mut read = catalog(&[]);
+    let mut other = Journal::open(&p).unwrap();
+    other.take(Lock::Shared, &mut read, &mut index_sql).unwrap();
+    other.release().unwrap();
+    let want = vec![("i".to_string(), vec![1], false, 3), ("u".to_string(), vec![1, 0], true, 0)];
+    assert_eq!((indexes_of(&read), indexes_of(&written)), (want.clone(), want));
+}
+
+case!(an_index_is_made_from_the_rows_before_its_q_op, {
+    let mut c = catalog(&[]);
+    apply(&mut c, vec![add(&[int(1), text("a")]), Op::Sql("CREATE INDEX i ON t (s)".to_string()), add(&[int(2), text("a")]), remove(&[int(1), text("a")])], &mut index_sql);
+    let t = c.table("t").unwrap();
+    t.find(0, &[text("a")]).into_iter().map(|(_, r)| r.clone()).collect::<Vec<_>>()
+}, vec![row(&[int(2), text("a")])]);

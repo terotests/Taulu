@@ -81,6 +81,7 @@ class JournalTest {
     JournalTest.reading(t)
     JournalTest.torn(t)
     JournalTest.applying(t)
+    JournalTest.indexes(t)
   }
 
   sfn encoding:void (t:Check) {
@@ -189,5 +190,45 @@ class JournalTest {
     def nul:Catalog (JournalTest.catalog())
     JournalTest.apply(nul (Journal.record("+ p I1 N N\n+ p I2 N N\n- p I1 N N\n")))
     t.equal("NULL equals NULL when a row is removed" JournalTest.rows(nul "p") "2,NULL,NULL")
+  }
+
+  ; The names of the indexes of a table, with * for UNIQUE, and their columns.
+  sfn indexesOf:string (t:Table) {
+    def out:[string]
+    for t.indexes ix:Index i {
+      def cols:[string]
+      for ix.cols c:int j {
+        push cols (to_string c)
+      }
+      def u:string ""
+      if ix.unique { u = "*" }
+      push out (ix.name + u + "(" + (join cols ",") + ")")
+    }
+    return (join out " ")
+  }
+
+  sfn indexes:void (t:Check) {
+    def made:[string]
+    push made (Journal.record(Journal.query("CREATE TABLE p (a INT, b TEXT)")))
+    push made (Journal.record((Journal.row("+" "p" JournalTest.vals("I1,Tx")) + Journal.row("+" "p" JournalTest.vals("I1,Tx")) + Journal.row("+" "p" JournalTest.vals("I2,Ty")))))
+    push made (Journal.record((Journal.query("CREATE UNIQUE INDEX pu ON p (b, a)") + Journal.query("CREATE INDEX pa ON p (a)") + Journal.query("CREATE INDEX pb ON p (b)"))))
+    push made (Journal.record((Journal.query("DROP INDEX pb") + Journal.row("-" "p" JournalTest.vals("I2,Ty")) + Journal.row("+" "p" JournalTest.vals("I3,Tz")))))
+    def text:string (join made "")
+    t.equal("CREATE INDEX and DROP INDEX are read back as Q" JournalTest.read(text) "Q:CREATE TABLE p (a INT, b TEXT)/+p:1,x|+p:1,x|+p:2,y/Q:CREATE UNIQUE INDEX pu ON p (b, a)|Q:CREATE INDEX pa ON p (a)|Q:CREATE INDEX pb ON p (b)/Q:DROP INDEX pb|-p:2,y|+p:3,z")
+    def en:Engine (new Engine)
+    def jr:JournalRead (Journal.read(text 8))
+    for jr.records rec:JournalRecord i {
+      en.replay(rec)
+    }
+    def c:Catalog (unwrap en.cat)
+    def p:Table (JournalTest.table(c "p"))
+    t.equal("a file read back gives the same indexes" JournalTest.indexesOf(p) "pu*(1,0) pa(0)")
+    t.no("an index dropped in the file is not there" c.exists("pb"))
+    t.yes("a UNIQUE index of the file is not checked again" c.exists("pu"))
+    def pe:Entry (c.find("pa"))
+    def pa:Index (unwrap pe.index)
+    t.yes("an index read back finds the rows a scan finds" CatalogTest.agrees(p pa))
+    def found:[Row] (pa.find(JournalTest.vals("I3")))
+    t.equal("an index read back follows the rows after it" Fixture.show(found) "3,z")
   }
 }

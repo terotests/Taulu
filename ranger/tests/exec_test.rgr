@@ -16,6 +16,7 @@ class ExecTest {
     ExecTest.sets(t)
     ExecTest.withs(t)
     ExecTest.stages(t)
+    ExecTest.indexes(t)
   }
 
   sfn basics:void (t:Check) {
@@ -147,5 +148,96 @@ class ExecTest {
     ExecTest.is(t "a row's children come before the children of the next row" "WITH RECURSIVE r (n) AS (SELECT 4 - id FROM t WHERE id = 1 OR id = 3 UNION ALL SELECT u.v FROM u JOIN r ON u.k = r.n LIMIT 9) SELECT n FROM r" "3;1;30;10;11")
     ExecTest.is(t "a reader's LIMIT keeps the order in which rows are made" "WITH RECURSIVE r (n) AS (SELECT id FROM t WHERE id < 3 UNION ALL SELECT n * 10 FROM r) SELECT n FROM r LIMIT 5" "1;2;10;20;100")
     ExecTest.is(t "a recursion that ends gives the same rows with a LIMIT that is not reached" "WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r LIMIT 9" "1;2;3")
+  }
+
+  ; ---- what an index makes fast ----
+
+  ; The fixture with indexes on u (k), t (g, s) and u (v, k).
+  sfn indexed:Fixture () {
+    def f:Fixture (new Fixture)
+    f.index("CREATE INDEX uk ON u (k)")
+    f.index("CREATE INDEX tgs ON t (g, s)")
+    f.index("CREATE UNIQUE INDEX uvk ON u (v, k)")
+    f.view("CREATE VIEW uv AS SELECT k, v FROM u")
+    f.view("CREATE VIEW u3 AS SELECT v FROM u WHERE k = 3")
+    return f
+  }
+  ; The rows of a query and how many rows it read from table `name`.
+  sfn reading:string (f:Fixture sql:string name:string) {
+    def tb:Table (f.tableOf(name))
+    def p:QueryPlan (f.plan(sql))
+    def none@(optional):Env
+    def rn:Run (new Run)
+    tb.reads = 0
+    def rows:[Row] (Exec.query(rn p none -1))
+    return (Fixture.show(rows) + " reading " + (to_string tb.reads))
+  }
+  ; The same for the rows that UPDATE or DELETE finds.
+  sfn changing:string (f:Fixture sql:string) {
+    def st:Stmt (Fixture.parse(sql))
+    def c:Catalog (unwrap f.cat)
+    def b:Binder (new Binder(c))
+    def cp:ChangePlan (b.change(st))
+    def tb:Table (unwrap cp.table)
+    def sp:SelectPlan (unwrap cp.rows)
+    def none@(optional):Env
+    def rn:Run (new Run)
+    tb.reads = 0
+    def rows:[Row] (Exec.source(rn sp none -1))
+    return (Fixture.show(rows) + " reading " + (to_string tb.reads))
+  }
+  ; With the indexes: the rows found without them, and `reads` rows read.
+  sfn finds:void (t:Check name:string sql:string table:string reads:int) {
+    def plain:Fixture (new Fixture)
+    plain.view("CREATE VIEW uv AS SELECT k, v FROM u")
+    plain.view("CREATE VIEW u3 AS SELECT v FROM u WHERE k = 3")
+    def expected:string (plain.query(sql))
+    t.equal(name ExecTest.reading(ExecTest.indexed() sql table) (expected + " reading " + (to_string reads)))
+  }
+
+  sfn indexes:void (t:Check) {
+    ExecTest.finds(t "an index finds the rows of a key" "SELECT v FROM u WHERE k = 1 ORDER BY v" "u" 2)
+    ExecTest.finds(t "an index finds by a key on the left" "SELECT v FROM u WHERE 1 = k ORDER BY v" "u" 2)
+    ExecTest.finds(t "an index checks the other conditions on the rows found" "SELECT v FROM u WHERE k = 1 AND v > 10" "u" 2)
+    ExecTest.finds(t "an index finds nothing for NULL" "SELECT v FROM u WHERE k = NULL" "u" 0)
+    ExecTest.finds(t "an index finds by an expression" "SELECT v FROM u WHERE k = 2 + 1" "u" 1)
+    ExecTest.finds(t "an index finds by a subquery" "SELECT v FROM u WHERE k = (SELECT MIN(id) FROM t)" "u" 2)
+    ExecTest.finds(t "a multi-column index finds by all its columns" "SELECT id FROM t WHERE s = 'a' AND g = 1" "t" 1)
+    ExecTest.finds(t "a multi-column index is not used for some of its columns" "SELECT id FROM t WHERE g = 1 ORDER BY id" "t" 4)
+    ExecTest.finds(t "a UNIQUE index finds its row" "SELECT k FROM u WHERE v = 30 AND k = 3" "u" 1)
+    ExecTest.finds(t "an index finds the rows of a join" "SELECT id, v FROM t JOIN u ON k = id ORDER BY 1, 2" "u" 3)
+    ExecTest.finds(t "an index finds the rows of a LEFT JOIN" "SELECT id, v FROM t LEFT JOIN u ON u.k = t.id ORDER BY 1, 2" "u" 3)
+    ExecTest.finds(t "an index finds the rows of a comma join" "SELECT id, v FROM t, u WHERE u.k = t.id ORDER BY 1, 2" "u" 3)
+    ExecTest.finds(t "an index serves a correlated subquery" "SELECT id, (SELECT SUM(v) FROM u WHERE k = id) FROM t ORDER BY 1" "u" 3)
+    ExecTest.finds(t "an index serves EXISTS" "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.id) ORDER BY 1" "u" 3)
+    ExecTest.finds(t "a correlated lookup of a view reads its table once" "SELECT id, (SELECT COUNT(*) FROM uv WHERE uv.k = t.id) FROM t ORDER BY 1" "u" 4)
+    ExecTest.finds(t "an index serves a query in a view" "SELECT v FROM u3" "u" 1)
+    ExecTest.finds(t "an index serves a query in WITH" "WITH a AS (SELECT v FROM u WHERE k = 3) SELECT v FROM a" "u" 1)
+    ExecTest.finds(t "an index serves a subquery in FROM" "SELECT q.v FROM (SELECT v FROM u WHERE k = 3) q" "u" 1)
+    ExecTest.finds(t "the key of a PRIMARY KEY finds its row" "SELECT s FROM t WHERE id = 3" "t" 1)
+    ExecTest.finds(t "a correlated lookup without an index reads the table once" "SELECT id FROM t WHERE (SELECT COUNT(*) FROM u WHERE u.v = t.id * 10) > 0 ORDER BY 1" "u" 4)
+    ExecTest.finds(t "a correlated lookup of WITH reads the table once" "WITH a AS (SELECT * FROM u) SELECT id FROM t WHERE EXISTS (SELECT 1 FROM a WHERE a.v = t.id * 10 + 1) ORDER BY 1" "u" 4)
+    ExecTest.finds(t "a correlated lookup of a view reads the table once" "SELECT id FROM t WHERE (SELECT MAX(v) FROM uv WHERE uv.v = t.id * 10) IS NULL ORDER BY 1" "u" 4)
+    ExecTest.finds(t "a query without a usable index reads the table" "SELECT v FROM u WHERE k > 1 ORDER BY v" "u" 4)
+    t.equal("DELETE finds its rows by an index" ExecTest.changing(ExecTest.indexed() "DELETE FROM u WHERE k = 1") "1,10;1,11 reading 2")
+    t.equal("UPDATE finds its rows by an index" ExecTest.changing(ExecTest.indexed() "UPDATE u SET v = 0 WHERE k = 3 AND v = 30") "3,30 reading 1")
+    t.equal("UPDATE without a usable index reads the table" ExecTest.changing(ExecTest.indexed() "UPDATE u SET v = 0 WHERE v + 0 = 30") "3,30 reading 4")
+    def f:Fixture (ExecTest.indexed())
+    def c:Catalog (unwrap f.cat)
+    def u:Table (f.tableOf("u"))
+    def more:[Row] (Fixture.rows(u "3,31;3,32;5,50"))
+    c.insert(u more)
+    c.remove(u ExecTest.some(u 1))
+    t.equal("an index is current after changes" ExecTest.reading(f "SELECT v FROM u WHERE k = 3 ORDER BY v" "u") "30;31;32 reading 3")
+    t.equal("an index finds no removed row" ExecTest.reading(f "SELECT v FROM u WHERE k = 1" "u") " reading 0")
+  }
+  ; The live rows of a table whose first column is k.
+  sfn some:[Row] (tb:Table k:int) {
+    def out:[Row]
+    for tb.rows r:Row i {
+      def x:Value (itemAt r.v 0)
+      if (r.live && ((x.kind == 1) && (x.i == k))) { push out r }
+    }
+    return out
   }
 }

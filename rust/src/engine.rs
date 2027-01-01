@@ -48,12 +48,21 @@ pub fn run_with(script: &str, path: Option<&str>, print: &mut dyn FnMut(&str)) -
     Ok(())
 }
 
-/// Runs the statement of a `Q` op of the file.
+/// Runs the statement of a `Q` op of the file. The UNIQUE of an index made there
+/// was checked when it was committed.
 fn run_sql(catalog: &mut Catalog, sql: &str) {
     let mut parser = Parser::new(sql);
     while let Some(statement) = parser.next_statement() {
-        if let Ok(statement) = statement {
-            let _ = execute(catalog, statement, "", None);
+        match statement {
+            Ok(Statement::CreateIndex { name, table, columns, unique }) => {
+                if let Ok(places) = binder::bind_index(catalog, &name, &table, &columns) {
+                    let _ = catalog.create_index(&name, &table, places, unique, false);
+                }
+            }
+            Ok(statement) => {
+                let _ = execute(catalog, statement, "", None);
+            }
+            Err(_) => {}
         }
     }
 }
@@ -137,6 +146,8 @@ fn execute(
             | Statement::DropTable(_)
             | Statement::CreateView { .. }
             | Statement::DropView(_)
+            | Statement::CreateIndex { .. }
+            | Statement::DropIndex(_)
     );
     match statement {
         Statement::CreateTable { name, columns } => {
@@ -149,6 +160,11 @@ fn execute(
             catalog.create_view(&name, view)?;
         }
         Statement::DropView(name) => catalog.drop_view(&name)?,
+        Statement::CreateIndex { name, table, columns, unique } => {
+            let places = binder::bind_index(catalog, &name, &table, &columns)?;
+            catalog.create_index(&name, &table, places, unique, true)?;
+        }
+        Statement::DropIndex(name) => catalog.drop_index(&name)?,
         Statement::Begin => catalog.begin()?,
         Statement::Commit => catalog.commit()?,
         Statement::Rollback => catalog.rollback()?,

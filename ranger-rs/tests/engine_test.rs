@@ -319,3 +319,86 @@ fn a_file_written_by_hand_is_read() {
     let _ = std::fs::write(&path, format!("taulu 1\n{}{}", journal::record("Q T22:CREATE TABLE t (a INT)\n+ t I1\n+ t I2\n"), journal::record("- t I1\n+ t I3\n")));
     assert_eq!(on_file("SELECT a FROM t ORDER BY a;", &path), "a\n2\n3\n(2 rows)\n");
 }
+
+// ---- indexes
+
+#[test]
+fn create_index_and_drop_index_print_ok() {
+    assert_eq!(last("CREATE INDEX ia ON t (a); CREATE UNIQUE INDEX ias ON t (a, s); DROP INDEX ia;"), "ok");
+}
+
+#[test]
+fn an_index_does_not_change_what_a_query_prints() {
+    let q = "SELECT id, s FROM t WHERE a = 10 AND s = 'x'; SELECT COUNT(*) FROM t WHERE a = NULL;";
+    assert_eq!(run(&format!("{}INSERT INTO t VALUES (1, 10, 'x'); CREATE INDEX ia ON t (a, s); {}", TABLE, q)), run(&format!("{}INSERT INTO t VALUES (1, 10, 'x'); {}", TABLE, q)).replacen("inserted 1\n", "inserted 1\nok\n", 1));
+}
+
+#[test]
+fn a_unique_index_refuses_an_insert_that_breaks_it() {
+    assert_eq!(last("CREATE UNIQUE INDEX u ON t (a, s); INSERT INTO t VALUES (3, 10, 'x');"), "error: constraint");
+}
+
+#[test]
+fn a_unique_index_allows_rows_with_null_twice() {
+    assert_eq!(last("CREATE UNIQUE INDEX u ON t (a, s); INSERT INTO t VALUES (3, NULL, 'y'), (4, NULL, 'y');"), "inserted 2");
+}
+
+#[test]
+fn a_unique_index_judges_an_update_on_the_finished_table() {
+    assert_eq!(last("UPDATE t SET a = 11 WHERE id = 2; CREATE UNIQUE INDEX u ON t (a); UPDATE t SET a = a + 1;"), "updated 2");
+}
+
+#[test]
+fn a_failed_update_of_a_unique_index_changes_nothing() {
+    assert_eq!(last("CREATE UNIQUE INDEX u ON t (s); UPDATE t SET s = 'x'; SELECT s FROM t ORDER BY s;"), "s x y (2 rows)");
+}
+
+#[test]
+fn create_unique_index_on_rows_that_break_it_is_a_constraint_error_and_makes_nothing() {
+    assert_eq!(last("UPDATE t SET s = 'x'; CREATE UNIQUE INDEX u ON t (s); CREATE INDEX u ON t (s);"), "ok");
+}
+
+#[test]
+fn index_errors_are_printed_in_their_order() {
+    let got = run(&format!("{}CREATE VIEW v AS SELECT a FROM t; CREATE INDEX v ON nope (zz); CREATE INDEX i ON v (zz); CREATE INDEX i ON t (zz); CREATE INDEX i ON t (a, a); DROP INDEX t; DROP TABLE i; CREATE INDEX i ON t (a); DROP TABLE i; DROP VIEW i; CREATE TABLE i (x INT);", TABLE));
+    assert_eq!(got, "ok\nok\nerror: table\nerror: table\nerror: column\nerror: column\nerror: table\nerror: table\nok\nerror: table\nerror: table\nerror: table\n");
+}
+
+#[test]
+fn drop_table_frees_the_names_of_its_indexes() {
+    assert_eq!(run("CREATE TABLE k (a INT); CREATE INDEX i ON k (a); DROP TABLE k; CREATE TABLE i (a INT); CREATE INDEX k ON i (a);"), "ok\nok\nok\nok\nok\n");
+}
+
+#[test]
+fn rollback_undoes_create_and_drop_index() {
+    assert_eq!(last("CREATE UNIQUE INDEX u ON t (a); BEGIN; DROP INDEX u; CREATE UNIQUE INDEX w ON t (s); ROLLBACK; INSERT INTO t VALUES (3, 10, 'x');"), "error: constraint");
+}
+
+#[test]
+fn rollback_brings_back_the_indexes_of_a_dropped_table() {
+    assert_eq!(last("CREATE UNIQUE INDEX u ON t (a); BEGIN; DROP TABLE t; ROLLBACK; INSERT INTO t VALUES (3, 10, 'z');"), "error: constraint");
+}
+
+const INDEX_PARTS: [&str; 4] = [
+    "CREATE TABLE t (id INT, a INT, s TEXT); INSERT INTO t VALUES (1, 1, 'a'), (2, 1, 'b'), (3, 2, NULL); CREATE INDEX ta ON t (a); CREATE UNIQUE INDEX tas ON t (a, s);",
+    "INSERT INTO t VALUES (4, 1, 'a'); INSERT INTO t VALUES (4, 2, NULL); BEGIN; DROP INDEX tas; INSERT INTO t VALUES (5, 1, 'a'); ROLLBACK; UPDATE t SET a = 3 WHERE a = 1 AND s = 'b';",
+    "SELECT id FROM t WHERE a = 1 ORDER BY id; INSERT INTO t VALUES (6, 3, 'b'); DROP INDEX ta; CREATE INDEX ta ON t (s); DELETE FROM t WHERE s = 'a';",
+    "SELECT id, a, s FROM t ORDER BY id; CREATE INDEX ta ON t (a); CREATE UNIQUE INDEX tas ON t (id); DROP TABLE t; CREATE TABLE tas (x INT); SELECT * FROM tas;",
+];
+
+#[test]
+fn a_script_with_indexes_run_in_parts_on_one_file_prints_what_it_prints_in_one_run() {
+    let path = scratch("engine-index-parts");
+    let mut parts = String::new();
+    for p in INDEX_PARTS.iter() {
+        parts.push_str(&on_file(p, &path));
+    }
+    assert_eq!(parts, run(&INDEX_PARTS.join(" ")));
+}
+
+#[test]
+fn index_statements_are_written_as_written() {
+    let path = scratch("engine-index-record");
+    on_file("CREATE TABLE k (a INT); create unique INDEX  i ON k (a); DROP INDEX i;", &path);
+    assert!(contents(&path).ends_with(&format!("{}{}", journal::record(&journal::schema_op("create unique INDEX  i ON k (a)")), journal::record(&journal::schema_op("DROP INDEX i")))));
+}

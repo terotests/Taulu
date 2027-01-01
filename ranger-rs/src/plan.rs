@@ -110,7 +110,8 @@ pub enum SourceKind {
 ///
 /// `filter` sees only the source's own row. `pairs` are equalities between the
 /// rows so far and the source; they are looked up in key index `key` of the
-/// table when that is not -1, else in a hash table. `on` is the rest of the
+/// table when that is not -1 (`key_pairs` give its columns their values), else
+/// in a hash table. `on` is the rest of the
 /// condition, `after` what WHERE says about the row of a LEFT JOIN. The rows or
 /// the hash table of a `fixed` source are made once per statement, under `id`.
 pub struct PSource {
@@ -125,13 +126,15 @@ pub struct PSource {
     pub filter: Vec<PExpr>,
     pub pairs: Vec<KeyPair>,
     pub key: int,
-    pub key_pair: int,
+    pub key_pairs: Vec<int>,
     pub on: Vec<PExpr>,
     pub after: Vec<PExpr>,
     pub fixed: bool,
 }
 
 /// `left` is over the rows so far, `right` over the source's own row.
+/// With an index of the table the rows are found by the pairs
+/// `key_pairs`, one for each column of the index.
 pub struct KeyPair {
     pub left: PExpr,
     pub right: PExpr,
@@ -155,6 +158,12 @@ pub struct PWindow {
     pub start: Bound,
     pub end: Bound,
     pub peers: bool,
+}
+
+/// A checked CREATE INDEX: the table and the columns of the index.
+pub struct PIndex {
+    pub table: int,
+    pub cols: Vec<int>,
 }
 
 /// `map[i]` is the column that gets the i-th value.
@@ -311,14 +320,59 @@ fn argument(e: &PExpr, i: int, by: int) -> PExpr {
     }
 }
 
-/// The key index of the source that finds the value of `own`, or -1.
-fn key_for(cat: &Catalog, src: &PSource, own: &PExpr) -> int {
+/// Is `own` a column of the source that is in an index?
+fn key_for(cat: &Catalog, src: &PSource, own: &PExpr) -> bool {
     if src.kind != SourceKind::Table {
-        return -1;
+        return false;
     }
     match own {
-        PExpr::Col(c) => cat.tables[src.number as usize].key_on(*c),
-        _ => -1,
+        PExpr::Col(c) => cat.tables[src.number as usize].indexed(*c),
+        _ => false,
+    }
+}
+
+/// The pair whose own side is column `col` of the source, or -1.
+fn pair_on(src: &PSource, col: int) -> int {
+    for i in 0..src.pairs.len() {
+        if let PExpr::Col(c) = &src.pairs[i].right {
+            if *c == col {
+                return i as int;
+            }
+        }
+    }
+    -1
+}
+
+/// Picks the index that finds the fewest rows among those whose every column
+/// has a pair: a UNIQUE one first, then the one with the most columns.
+fn choose_key(cat: &Catalog, src: &mut PSource) {
+    if src.kind != SourceKind::Table {
+        return;
+    }
+    let t = &cat.tables[src.number as usize];
+    let mut best: int = 0;
+    for k in 0..t.keys.len() {
+        let index = &t.keys[k];
+        if !index.live {
+            continue;
+        }
+        let mut map: Vec<int> = Vec::new();
+        for c in index.cols.iter() {
+            let p = pair_on(src, *c);
+            if p < 0 {
+                break;
+            }
+            map.push(p);
+        }
+        let mut points = index.cols.len() as int;
+        if index.unique {
+            points += 1000;
+        }
+        if map.len() == index.cols.len() && points > best {
+            best = points;
+            src.key = k as int;
+            src.key_pairs = map;
+        }
     }
 }
 
@@ -338,7 +392,7 @@ fn score(cat: &Catalog, sel: &PSelect, conds: &Vec<Cond>, placed: &Vec<bool>, st
             }
             if ready && (start || other.cols.len() > 0) {
                 let own = argument(&c.e, side, -sel.sources[s].at);
-                let points: int = if key_for(cat, &sel.sources[s], &own) >= 0 { 4 } else { 3 };
+                let points: int = if key_for(cat, &sel.sources[s], &own) { 4 } else { 3 };
                 if points > best {
                     best = points;
                 }
@@ -420,13 +474,7 @@ pub fn arrange(cat: &Catalog, sel: &mut PSelect, conds: Vec<Cond>) {
 }
 
 fn finish_source(cat: &Catalog, src: &mut PSource) {
-    for i in 0..src.pairs.len() {
-        let key = key_for(cat, src, &src.pairs[i].right);
-        if key >= 0 && src.key < 0 {
-            src.key = key;
-            src.key_pair = i as int;
-        }
-    }
+    choose_key(cat, src);
     let mut pairs: Vec<KeyPair> = Vec::new();
     for i in 0..src.pairs.len() {
         let left = moved(&src.pairs[i].left, 0);
@@ -440,6 +488,19 @@ fn finish_source(cat: &Catalog, src: &mut PSource) {
         }
     }
     src.pairs = pairs;
+    if src.key < 0 && src.pairs.len() > 0 {
+        // what uses an enclosing row is judged on the rows found in the hash
+        // table, so that the table is made once for all of them
+        let mut filter: Vec<PExpr> = Vec::new();
+        for i in 0..src.filter.len() {
+            if uses(&src.filter[i]).outer {
+                src.on.push(moved(&src.filter[i], src.at));
+            } else {
+                filter.push(moved(&src.filter[i], 0));
+            }
+        }
+        src.filter = filter;
+    }
     src.fixed = src.kind != SourceKind::Work;
     if let Some(q) = &src.query {
         if q.correlated {

@@ -24,7 +24,8 @@ pub struct Kept {
 ///
 /// `stack` has the current row of every enclosing query; the outermost query
 /// that the running one can see is at `base`. `error` is the first error found
-/// while running; values computed after it do not matter.
+/// while running; values computed after it do not matter. `read` counts the
+/// rows read from tables, by a scan or through an index.
 pub struct Ctx {
     pub stack: Vec<Row>,
     pub base: usize,
@@ -32,12 +33,13 @@ pub struct Ctx {
     pub kept: Vec<Kept>,
     pub joins: Vec<Rc<JoinTable>>,
     pub work: Vec<Rc<Rows>>,
+    pub read: int,
 }
 
 impl Ctx {
     /// With places for so many queries, sources and recursive queries.
     pub fn new(queries: int, sources: int, works: int) -> Ctx {
-        let mut ctx = Ctx { stack: vec![], base: 0, error: String::new(), kept: vec![], joins: vec![], work: vec![] };
+        let mut ctx = Ctx { stack: vec![], base: 0, error: String::new(), kept: vec![], joins: vec![], work: vec![], read: 0 };
         for _ in 0..queries {
             ctx.kept.push(Kept { ready: false, rows: value::no_rows(), hashed: false, keys: Rc::new(KeyTable::new()), has_null: false });
         }

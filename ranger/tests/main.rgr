@@ -116,6 +116,23 @@ class Fixture {
     cat.addView(v)
   }
 
+  ; CREATE INDEX as the engine does it: the error, or "ok".
+  fn index:string (sql:string) {
+    def st:Stmt (Fixture.parse(sql))
+    def c:Catalog (unwrap cat)
+    def b:Binder (new Binder(c))
+    def ix:Index (b.createIndex(st))
+    if (b.error != "") { return b.error }
+    def e:Entry (c.find(ix.table))
+    def t:Table (unwrap e.table)
+    if (c.addIndex(t ix true)) { return "ok" }
+    return "constraint"
+  }
+  fn tableOf:Table (name:string) {
+    def e:Entry (cat.find(name))
+    return (unwrap e.table)
+  }
+
   ; The plan of a query without binding errors.
   fn plan:QueryPlan (sql:string) {
     def none@(optional):Scope

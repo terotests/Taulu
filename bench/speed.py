@@ -4,6 +4,7 @@
   bench/speed.py                    every build
   bench/speed.py rust ranger-js     only these
   bench/speed.py --md               the table as Markdown
+  bench/speed.py -w index           only the workloads whose name has 'index'
 
 Each program runs a whole script from a file: it parses, runs and prints, in memory. The
 time of a query is that of a script that loads the tables and repeats it, minus a script that
@@ -32,6 +33,10 @@ W = [  # name, statements
     ('window running sum', ["SELECT MAX(s) AS m, COUNT(*) AS n FROM (SELECT SUM(price) OVER (PARTITION BY cust ORDER BY id) AS s FROM ord) x;"] * 10),
     ('recursive, 50,000 steps', ["WITH RECURSIVE n (k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM n WHERE k < 50000) SELECT COUNT(*) AS c FROM n;"] * 10),
     ('40,000 lookups by key', [f"SELECT name FROM cust WHERE id = {r.randrange(1, CUST)};" for _ in range(40000)]),
+    ('correlated lookup, no index', ["SELECT COUNT(*) AS n FROM cust c WHERE (SELECT COUNT(*) FROM ord o WHERE o.cust = c.id AND o.qty > 5) > 1;"] * 5),
+    ('same with CREATE INDEX', ["CREATE INDEX oc ON ord (cust);"] + ["SELECT COUNT(*) AS n FROM cust c WHERE (SELECT COUNT(*) FROM ord o WHERE o.cust = c.id AND o.qty > 5) > 1;"] * 5),
+    ('20,000 lookups by indexed text', ["CREATE INDEX cn ON cust (name);"] + [f"SELECT id FROM cust WHERE name = {r.choice(crow).split(', ')[1]};" for _ in range(20000)]),
+    ('2,000 updates by indexed column', ["CREATE INDEX oi ON ord (item);"] + [f"UPDATE ord SET qty = qty + 1 WHERE item = 'item{r.randrange(500)}';" for _ in range(2000)]),
     ('update every row', ["UPDATE ord SET price = price + 1;"] * 20),
     ('40,000 single inserts', ["BEGIN;"] + [f"INSERT INTO ord VALUES ({ORD + i}, {i}, 'x', 1, 1);" for i in range(1, 40001)] + ["COMMIT;"]),
 ]
@@ -40,7 +45,9 @@ def clean(text, lite):
     L = text.split('\n')[:-1]
     return L if lite else [l for l in L if not (l == 'ok' or l[0] == '(' and l.endswith(' rows)') or l.startswith(('inserted ', 'updated ')))]
 def main():
-    a = argparse.ArgumentParser(); a.add_argument('builds', nargs='*'); a.add_argument('--md', action='store_true'); a.add_argument('-n', type=int, default=3); a.add_argument('--json', action='store_true', help='print the workloads, for bench/wasm.mjs'); a = a.parse_args()
+    a = argparse.ArgumentParser(); a.add_argument('builds', nargs='*'); a.add_argument('--md', action='store_true'); a.add_argument('-n', type=int, default=3); a.add_argument('--json', action='store_true', help='print the workloads, for bench/wasm.mjs'); a.add_argument('-w', action='append', help='only workloads whose name has this text'); a = a.parse_args()
+    global W
+    if a.w: W = [x for x in W if any(k in x[0] for k in a.w)]
     if a.json: return print(json.dumps({'load': LOAD, 'workloads': W}))
     builds = a.builds or sorted(os.path.basename(os.path.dirname(p)) for p in glob.glob(OUT + '/*/run'))
     cmds = {'SQLite': ['sqlite3', '-batch', '-header', '-nullvalue', 'NULL', '-cmd', '.changes off', ':memory:', '.read input.sql']}
@@ -66,7 +73,7 @@ def main():
                 t, out = best(cmd, name, LOAD + st); rows = clean(out, b == 'SQLite')
                 if b == 'SQLite': want[name] = rows
                 elif t and rows != want[name]: print(f'DIFFERENT {b} {name}: {rows[:3]} {want[name][:3]}')
-                res[b].append(None if t is None or base is None else max(t - base, 0.0) / (len(st) if len(set(st)) == 1 else 1))
+                res[b].append(None if t is None or base is None else max(t - base, 0.0) / (len(st) if len(set(st)) == 1 else len(st) - 1 if len(set(st)) == 2 and st.count(st[-1]) > 1 else 1))
     names = ['load 70,000 rows'] + [n for n, _ in W]; f = lambda v: '–' if v is None else f'{v * 1000:,.1f}' if v < 0.01 else f'{v * 1000:,.0f}'
     print('| Workload, ms | ' + ' | '.join(res) + ' |\n|' + ' --- |' * (len(res) + 1))
     for i, n in enumerate(names): print(f'| {n} | ' + ' | '.join(f(v[i]) for v in res.values()) + ' |')

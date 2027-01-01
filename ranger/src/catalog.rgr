@@ -1,5 +1,5 @@
-; Tables with their rows, constraints and key indexes, views, and the log of
-; changes that ROLLBACK undoes.
+; Tables with their rows, constraints, key indexes and CREATE INDEX indexes,
+; views, and the log of changes that ROLLBACK undoes.
 Import "value.rgr"
 Import "ast.rgr"
 
@@ -9,13 +9,106 @@ class KeyIndex {
   def rows:[string:Row]
 }
 
+; The rows of one key of an index, and the place of each in `rows` by its id
+; (-1 once it has gone: a map cannot forget a key).
+class RowSet {
+  def rows:[Row]
+  def at:[string:int]
+
+  fn place:int (id:string) {
+    if (false == (has at id)) { return -1 }
+    return (unwrap (get at id))
+  }
+}
+
+; CREATE INDEX: columns of a table, in order, and the live rows by their values
+; in them. A row with NULL in one of them is not in it, as it equals nothing.
+; It always holds exactly the live rows: Table.addKeys and Table.dropKeys keep it.
+class Index {
+  def name:string ""
+  def table:string ""
+  def cols:[int]
+  def unique:boolean false
+  def sets:[string:RowSet]
+
+  ; "" when one of the values is NULL.
+  sfn keyOf:string (vals:[Value]) {
+    def n:int (array_length vals)
+    def i:int 0
+    while (i < n) {
+      def v:Value (itemAt vals i)
+      if (v.kind == 0) { return "" }
+      i = (i + 1)
+    }
+    return Val.rowKey(vals)
+  }
+  fn rowKey:string (r:Row) {
+    def vals:[Value]
+    for cols c:int i {
+      push vals (itemAt r.v c)
+    }
+    return Index.keyOf(vals)
+  }
+
+  fn add:void (r:Row) {
+    def k:string (this.rowKey(r))
+    if (k == "") { return }
+    if (false == (has sets k)) { set sets k (new RowSet) }
+    def s:RowSet (unwrap (get sets k))
+    def id:string (to_string r.id)
+    if (s.place(id) >= 0) { return }
+    set s.at id (array_length s.rows)
+    push s.rows r
+  }
+  ; Before the row dies or its values change. The last row takes its place.
+  fn drop:void (r:Row) {
+    def k:string (this.rowKey(r))
+    if ((k == "") || (false == (has sets k))) { return }
+    def s:RowSet (unwrap (get sets k))
+    def id:string (to_string r.id)
+    def pos:int (s.place(id))
+    if (pos < 0) { return }
+    def last:Row (itemAt s.rows ((array_length s.rows) - 1))
+    set_at s.rows pos last
+    set s.at (to_string last.id) pos
+    removeLast s.rows
+    set s.at id -1
+  }
+
+  ; The rows whose values in the columns are these, one per column.
+  fn find:[Row] (vals:[Value]) {
+    def out:[Row]
+    def k:string (Index.keyOf(vals))
+    if ((k == "") || (false == (has sets k))) { return out }
+    def s:RowSet (unwrap (get sets k))
+    for s.rows r:Row i {
+      push out r
+    }
+    return out
+  }
+
+  ; Does a row other than r have the key of r?
+  fn clash:boolean (r:Row) {
+    def k:string (this.rowKey(r))
+    if ((k == "") || (false == (has sets k))) { return false }
+    def s:RowSet (unwrap (get sets k))
+    def n:int (array_length s.rows)
+    if (n > 1) { return true }
+    return ((n == 1) && (s.place((to_string r.id)) < 0))
+  }
+}
 class Table {
   def name:string ""
   def cols:[ColDef]
   def rows:[Row]
   ; one per column; used only for UNIQUE columns
   def keys:[KeyIndex]
+  ; CREATE INDEX; the list is replaced, never changed, so that ROLLBACK can keep
+  ; the one before
+  def indexes:[Index]
   def liveRows:int 0
+  ; rows read from the table by queries, UPDATE and DELETE, for the tests
+  def reads:int 0
   def lastId:int 0
 
   fn setup:void (cols_:[ColDef]) {
@@ -56,6 +149,15 @@ class Table {
         }
       }
     }
+    for indexes x:Index j {
+      x.add(r)
+    }
+  }
+  ; Takes the row out of the indexes, before it dies or its values change.
+  fn dropKeys:void (r:Row) {
+    for indexes x:Index j {
+      x.drop(r)
+    }
   }
 
   ; Do NOT NULL and UNIQUE hold for the row, next to the other rows?
@@ -75,6 +177,9 @@ class Table {
         }
       }
     }
+    for indexes x:Index j {
+      if (x.unique && x.clash(r)) { ok = false }
+    }
     return ok
   }
 }
@@ -89,12 +194,16 @@ class View {
 class Entry {
   def table@(optional):Table
   def view@(optional):View
+  def index@(optional):Index
 }
 
 ; One step to undo. Entry changes: the name and what it was. Row changes: the
 ; table, the rows put in, taken out, and changed with their earlier values.
+; Index changes: the table and its list of indexes before.
 class Change {
   def name:string ""
+  def owner@(optional):Table
+  def indexes:[Index]
   def before@(optional):Entry
   def table@(optional):Table
   def added:[Row]
@@ -115,7 +224,7 @@ class Catalog {
   }
   fn exists:boolean (name:string) {
     def e:Entry (this.find(name))
-    return ((!null? e.table) || (!null? e.view))
+    return ((!null? e.table) || ((!null? e.view) || (!null? e.index)))
   }
 
   fn put:void (name:string e:Entry) {
@@ -135,8 +244,55 @@ class Catalog {
     e.view = v
     this.put(v.name e)
   }
+  ; A table goes with its indexes; an index leaves its table.
   fn drop:void (name:string) {
+    def e:Entry (this.find(name))
+    if (!null? e.table) {
+      def t:Table (unwrap e.table)
+      for t.indexes x:Index i {
+        this.put(x.name (new Entry))
+      }
+    }
+    if (!null? e.index) {
+      def ix:Index (unwrap e.index)
+      def home:Entry (this.find(ix.table))
+      def t2:Table (unwrap home.table)
+      def kept:[Index]
+      for t2.indexes y:Index j {
+        if (y.name != ix.name) { push kept y }
+      }
+      this.setIndexes(t2 kept)
+    }
     this.put(name (new Entry))
+  }
+
+  ; CREATE INDEX, filled in one pass over the table. With `check`, false and no
+  ; index when it is UNIQUE and two rows have the same key.
+  fn addIndex:boolean (t:Table ix:Index check:boolean) {
+    for t.rows r:Row i {
+      if r.live {
+        if (check && (ix.unique && ix.clash(r))) { return false }
+        ix.add(r)
+      }
+    }
+    def list:[Index]
+    for t.indexes x:Index j {
+      push list x
+    }
+    push list ix
+    this.setIndexes(t list)
+    def e:Entry (new Entry)
+    e.index = ix
+    this.put(ix.name e)
+    return true
+  }
+
+  fn setIndexes:void (t:Table list:[Index]) {
+    def ch:Change (new Change)
+    ch.owner = t
+    ch.indexes = t.indexes
+    t.indexes = list
+    this.record(ch)
   }
 
   fn record:void (ch:Change) {
@@ -173,6 +329,7 @@ class Catalog {
     ch.table = t
     for rows r:Row i {
       r.live = false
+      t.dropKeys(r)
       push ch.removed r
     }
     t.liveRows = (t.liveRows - (array_length rows))
@@ -190,6 +347,7 @@ class Catalog {
       push ch.updated r
       push ch.earlier old
       def f:Row (itemAt fresh i)
+      t.dropKeys(r)
       r.v = f.v
     }
     def n:int (array_length rows)
@@ -255,6 +413,11 @@ class Catalog {
   }
 
   fn undo:void (ch:Change) {
+    if (!null? ch.owner) {
+      def o:Table (unwrap ch.owner)
+      o.indexes = ch.indexes
+      return
+    }
     if (null? ch.table) {
       def e:Entry (unwrap ch.before)
       set entries ("t:" + ch.name) e
@@ -263,6 +426,7 @@ class Catalog {
     def t:Table (unwrap ch.table)
     for ch.added a:Row i {
       a.live = false
+      t.dropKeys(a)
     }
     t.liveRows = ((t.liveRows - (array_length ch.added)) + (array_length ch.removed))
     for ch.removed d:Row i2 {
@@ -271,6 +435,7 @@ class Catalog {
     }
     for ch.updated u:Row i3 {
       def old:Row (itemAt ch.earlier i3)
+      t.dropKeys(u)
       u.v = old.v
     }
     for ch.updated u2:Row i4 {

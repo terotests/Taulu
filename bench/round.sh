@@ -12,7 +12,7 @@ for l in blood rust rgr rs; do
       docs="\`blood guide\`, \`blood guide std\`, and the skill /root/.blood/toolchains/v0.0.28/share/skill/SKILL.md";;
     rust) lang=Rust; file="this cargo crate (standard library only)"; b='cargo build --release && cp target/release/taulu .check/out/rust/ && echo $PWD/.check/out/rust/taulu > .check/out/rust/run'
       docs="\`rustc --explain\`, /root/.rustup";;
-    rgr) lang=Ranger; file="\`taulu.rgr\`, compiled to JavaScript"; b='rgr build taulu.rgr -d=.check/out/rgr && echo "node $PWD/.check/out/rgr/taulu.js" > .check/out/rgr/run'
+    rgr) lang=Ranger; file="\`src/main.rgr\` and the modules it imports, compiled to JavaScript"; b='rgr build src/main.rgr -d=.check/out/rgr && echo "node $PWD/.check/out/rgr/main.js" > .check/out/rgr/run'
       docs="the skill $RG/plugins/ranger/skills/ranger-lang/SKILL.md, $RG/AGENTS.md, $RG/ai/QUICKREF.md";;
     rs) lang="Ranger's strict Rust form"; file="this cargo crate (\`src/main.rs\`), which must build both with cargo and with Ranger to JavaScript"
       b='mkdir -p .check/out/rs-js && cargo build --release && cp target/release/taulu .check/out/rs/ && echo $PWD/.check/out/rs/taulu > .check/out/rs/run && rgrc -l=es6 src/main.rs -d=.check/out/rs-js -o=main.js -nodecli | tee .check/rgrc.log && ! grep -q FAIL .check/rgrc.log && echo "node $PWD/.check/out/rs-js/main.js" > .check/out/rs-js/run'

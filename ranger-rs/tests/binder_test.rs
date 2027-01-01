@@ -31,7 +31,11 @@ fn bind(src: &str) -> Result<PQuery, string> {
 
 /// `ok`, or the kind of the error that checking the statement finds.
 fn check(src: &str) -> string {
-    let cat = catalog();
+    check_on(&catalog(), src)
+}
+
+fn check_on(c: &Catalog, src: &str) -> string {
+    let cat = c;
     let mut b = Binder::new();
     let s = match Parser::new(src).statement() {
         Ok(s) => s,
@@ -44,6 +48,8 @@ fn check(src: &str) -> string {
         Statement::Delete(d) => b.change(&cat, &d.table, &d.cond, &vec![]).err(),
         Statement::CreateTable(c) => b.table_columns(c).err(),
         Statement::CreateView(v) => b.view(&cat, &v.cols, &v.query).err(),
+        Statement::CreateIndex(i) => b.index(&cat, i).err(),
+        Statement::DropIndex(n) => b.drop_index(&cat, n).err(),
         _ => None,
     };
     match failed {
@@ -503,4 +509,88 @@ fn a_recursive_query_keeps_its_limit_and_offset() {
         Err(_) => (false, -1, -1),
     };
     assert_eq!(got, (true, 3, 2));
+}
+
+// ---- indexes
+
+/// The catalog of the other tests with the index `ti` on t (a).
+fn with_index() -> Catalog {
+    let mut c = catalog();
+    c.create_index("ti", 0, vec![1], false, true);
+    c
+}
+
+#[test]
+fn create_index_on_columns_of_a_table_is_ok() {
+    assert_eq!(check_on(&with_index(), "CREATE UNIQUE INDEX i ON t (s, id);"), "ok");
+}
+
+#[test]
+fn create_index_gives_the_table_and_the_columns_in_order() {
+    let c = catalog();
+    let got = match Parser::new("CREATE INDEX i ON u (b, id);").statement() {
+        Ok(Statement::CreateIndex(i)) => match Binder::new().index(&c, &i) {
+            Ok(p) => format!("{} {:?}", p.table, p.cols),
+            Err(e) => e,
+        },
+        _ => "syntax".to_string(),
+    };
+    assert_eq!(got, "1 [1, 0]");
+}
+
+#[test]
+fn create_index_with_the_name_of_a_table_view_or_index_is_a_table_error() {
+    let c = with_index();
+    assert_eq!((check_on(&c, "CREATE INDEX t ON u (b);"), check_on(&c, "CREATE INDEX v ON u (b);"), check_on(&c, "CREATE INDEX ti ON u (b);")), ("table".to_string(), "table".to_string(), "table".to_string()));
+}
+
+#[test]
+fn create_index_on_a_missing_table_or_a_view_is_a_table_error() {
+    let c = with_index();
+    assert_eq!((check_on(&c, "CREATE INDEX i ON nope (a);"), check_on(&c, "CREATE INDEX i ON v (x);"), check_on(&c, "CREATE INDEX i ON ti (a);")), ("table".to_string(), "table".to_string(), "table".to_string()));
+}
+
+#[test]
+fn create_index_on_an_unknown_column_is_a_column_error() {
+    assert_eq!((check_on(&with_index(), "CREATE INDEX i ON t (a, nope);"), check_on(&with_index(), "CREATE INDEX i ON t (b);")), ("column".to_string(), "column".to_string()));
+}
+
+#[test]
+fn create_index_with_a_column_twice_is_a_column_error() {
+    assert_eq!(check_on(&with_index(), "CREATE INDEX i ON t (a, s, a);"), "column");
+}
+
+#[test]
+fn a_taken_name_is_found_before_a_missing_table() {
+    assert_eq!(check_on(&with_index(), "CREATE INDEX ti ON nope (a);"), "table");
+}
+
+#[test]
+fn a_missing_table_is_found_before_an_unknown_column() {
+    assert_eq!((check_on(&with_index(), "CREATE INDEX i ON nope (zz);"), check_on(&with_index(), "CREATE INDEX i ON v (zz);")), ("table".to_string(), "table".to_string()));
+}
+
+#[test]
+fn drop_index_of_an_index_is_ok() {
+    assert_eq!(check_on(&with_index(), "DROP INDEX ti;"), "ok");
+}
+
+#[test]
+fn drop_index_of_anything_but_an_index_is_a_table_error() {
+    let c = with_index();
+    assert_eq!((check_on(&c, "DROP INDEX t;"), check_on(&c, "DROP INDEX v;"), check_on(&c, "DROP INDEX nope;")), ("table".to_string(), "table".to_string(), "table".to_string()));
+}
+
+#[test]
+fn an_equality_on_every_column_of_an_index_uses_it() {
+    let c = with_index();
+    let q = match Parser::new("SELECT id FROM t WHERE a = 3 AND s = 'x';").statement() {
+        Ok(Statement::Select(q)) => Binder::new().query(&c, &q),
+        _ => Err("syntax".to_string()),
+    };
+    let got = match q {
+        Ok(p) => source(&p, 0),
+        Err(e) => e,
+    };
+    assert_eq!(got, "key1 pairs2 filter0 on0 after0");
 }

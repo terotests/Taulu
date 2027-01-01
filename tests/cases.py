@@ -2,6 +2,13 @@
 Each case: name, SQL, expected result of each statement (a list is a query: header, rows, count)."""
 SETUP = "CREATE TABLE t (a INT, b TEXT, c INT); INSERT INTO t VALUES (1,'x',10),(2,'y',20),(3,NULL,NULL),(2,'z',5); CREATE TABLE u (a INT, d INT); INSERT INTO u VALUES (1,100),(2,200),(NULL,300); CREATE TABLE e (a INT, z TEXT);"
 CASES = [ # name, sql, expected statement outputs (each list)
+('index unique nulls',"CREATE UNIQUE INDEX ux ON t (a, b); INSERT INTO t VALUES (3, NULL, 1); INSERT INTO t VALUES (1, 'x', 0); UPDATE t SET a = a + 10; SELECT COUNT(*) AS k FROM t WHERE a = 11 AND b = 'x'",['ok','inserted 1','error: constraint','updated 5',['k','1','(1 rows)']]),
+('index unique on dup data',"CREATE UNIQUE INDEX ux ON t (a); CREATE INDEX ux2 ON t (a); SELECT a FROM t WHERE a = 2 ORDER BY 1",['error: constraint','ok',['a','2','2','(2 rows)']]),
+('index names shared',"CREATE INDEX t ON u (a); CREATE INDEX i1 ON u (a); CREATE TABLE i1 (x INT); DROP TABLE i1; DROP VIEW i1; DROP INDEX u; DROP INDEX i1; DROP INDEX i1",['error: table','ok','error: table','error: table','error: table','error: table','ok','error: table']),
+('index dropped with table',"CREATE INDEX i1 ON e (a); DROP TABLE e; CREATE INDEX i1 ON u (d); SELECT d FROM u WHERE d = 200",['ok','ok','ok',['d','200','(1 rows)']]),
+('index rollback',"BEGIN; CREATE UNIQUE INDEX i1 ON u (d); DROP TABLE t; ROLLBACK; INSERT INTO u VALUES (9, 100); SELECT COUNT(*) AS k FROM t WHERE a = 2",['ok','ok','ok','ok','inserted 1',['k','2','(1 rows)']]),
+('index errors order',"CREATE INDEX u ON nosuch (zz); CREATE INDEX i1 ON nosuch (zz); CREATE INDEX i1 ON u (zz); CREATE INDEX i1 ON u ()",['error: table','error: table','error: column','error: syntax']),
+('index null lookup',"CREATE INDEX i1 ON t (c); SELECT a FROM t WHERE c = NULL; SELECT t.a FROM u, t WHERE t.a = u.a AND t.c = u.d / 10 ORDER BY 1",['ok',['a','(0 rows)'],['a','1','2','(2 rows)']]),
 ('on sees sources so far',"SELECT q.c FROM t q JOIN e ON 1 = 0 JOIN u ON d = 100",[['c','(0 rows)']]),
 ('on name ambiguous only later',"SELECT COUNT(*) FROM t CROSS JOIN (SELECT 1 AS k) x JOIN u v ON c = k * 10 JOIN (SELECT 5 AS c) w ON w.c = 5",[['?','3','(1 rows)']]),
 ('agg of outer column only',"SELECT (SELECT SUM(t.a) FROM u) AS s FROM t WHERE c = 10",[['s','3','(1 rows)']]),

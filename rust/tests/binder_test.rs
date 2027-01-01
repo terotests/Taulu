@@ -191,7 +191,7 @@ fn plan(sql: &str) -> Query {
 
 /// For each step its source, its number of keys, and whether a UNIQUE column finds its rows.
 fn steps(sql: &str) -> Vec<(usize, usize, bool)> {
-    plan(sql).first.joins.steps.iter().map(|s| (s.source, s.keys.len(), s.unique.is_some())).collect()
+    plan(sql).first.joins.steps.iter().map(|s| (s.source, s.keys.len(), s.lookup.is_some())).collect()
 }
 
 case!(an_equality_in_on_is_a_key, steps("SELECT 1 FROM u JOIN u x ON u.a = x.c"), vec![(0, 0, false), (1, 1, false)]);
@@ -202,3 +202,37 @@ case!(a_primary_key_finds_its_row_in_a_join, steps("SELECT 1 FROM u JOIN t ON t.
 case!(a_source_found_by_its_key_goes_first, steps("SELECT 1 FROM u, t WHERE t.a = 5 AND t.a = u.a"), vec![(1, 1, true), (0, 1, false)]);
 case!(where_gives_no_keys_to_a_left_join, steps("SELECT 1 FROM u LEFT JOIN t ON 1 WHERE t.a = 1"), vec![(0, 0, false), (1, 0, false)]);
 case!(sources_without_a_key_wait, steps("SELECT 1 FROM u, u x, u y WHERE u.a = y.a AND y.c = x.c"), vec![(0, 0, false), (2, 1, false), (1, 1, false)]);
+
+// CREATE INDEX: the errors in their order
+fn index_in(name: &str, table: &str, columns: &[&str]) -> Bound<Vec<usize>> {
+    let mut c = catalog();
+    c.create_index("ix", "u", vec![1], false, true).unwrap();
+    let columns: Vec<String> = columns.iter().map(|c| c.to_string()).collect();
+    bind_index(&c, name, table, &columns)
+}
+case!(an_index_gives_the_places_of_its_columns, index_in("i", "u", &["c", "a"]), Ok(vec![1, 0]));
+case!(an_index_may_not_have_the_name_of_a_table, index_in("u", "nope", &["zz"]), Err(Error::Table));
+case!(an_index_may_not_have_the_name_of_a_view, index_in("v", "u", &["a"]), Err(Error::Table));
+case!(an_index_may_not_have_the_name_of_an_index, index_in("ix", "u", &["a"]), Err(Error::Table));
+case!(an_index_of_an_unknown_table_is_table_before_column, index_in("i", "nope", &["zz"]), Err(Error::Table));
+case!(an_index_of_a_view_is_table, index_in("i", "v", &["x"]), Err(Error::Table));
+case!(an_index_of_an_unknown_column_is_column, index_in("i", "u", &["a", "zz"]), Err(Error::Column));
+case!(an_index_may_not_list_a_column_twice, index_in("i", "u", &["a", "c", "a"]), Err(Error::Column));
+case!(an_index_name_is_no_source, { let mut c = catalog(); c.create_index("ix", "u", vec![0], false, true).unwrap(); bind_in(&c, "SELECT * FROM ix").map(|_| ()) }, Err(Error::Table));
+
+#[test]
+fn an_index_makes_a_lookup_of_its_keys() {
+    let mut c = catalog();
+    c.create_index("ix", "u", vec![1, 0], false, true).unwrap();
+    let Statement::Query(q) = Parser::new("SELECT * FROM u WHERE a = 1 AND 2 = c").next_statement().unwrap().unwrap() else { panic!() };
+    let plan = bind_query(&c, &q).unwrap();
+    assert_eq!(plan.first.joins.steps[0].lookup, Some(Lookup::Index { index: 0, keys: vec![1, 0], unique: false }));
+}
+
+#[test]
+fn an_index_with_a_column_without_a_key_is_not_used() {
+    let mut c = catalog();
+    c.create_index("ix", "u", vec![0, 1], false, true).unwrap();
+    let Statement::Query(q) = Parser::new("SELECT * FROM u WHERE a = 1 AND c > 2").next_statement().unwrap().unwrap() else { panic!() };
+    assert_eq!(bind_query(&c, &q).unwrap().first.joins.steps[0].lookup, None);
+}

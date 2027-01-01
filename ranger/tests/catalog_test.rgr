@@ -35,6 +35,9 @@ class CatalogTest {
     CatalogTest.constraints(t)
     CatalogTest.changes(t)
     CatalogTest.transactions(t)
+    CatalogTest.indexes(t)
+    CatalogTest.uniqueIndexes(t)
+    CatalogTest.indexNames(t)
   }
 
   sfn constraints:void (t:Check) {
@@ -126,5 +129,195 @@ class CatalogTest {
     c.begin()
     c.rollback()
     t.yes("ROLLBACK does not undo what was committed" CatalogTest.has1(p 5))
+  }
+
+  ; ---- CREATE INDEX ----
+
+  ; An index of x (a INT, b INT, c TEXT) in a catalog of its own.
+  sfn indexOf:Index (c:Catalog t:Table name:string cols:string unique:boolean) {
+    def ix:Index (new Index)
+    ix.name = name
+    ix.table = t.name
+    ix.unique = unique
+    def names:[string] (strsplit cols ",")
+    for names n:string i {
+      push ix.cols (t.column(n))
+    }
+    return ix
+  }
+  sfn xtable:Table (c:Catalog) {
+    def t:Table (Fixture.table("CREATE TABLE x (a INT, b INT, c TEXT)"))
+    c.addTable(t)
+    return t
+  }
+
+  ; Does the index hold what a scan of the table finds: for the key of every
+  ; live row the same rows, and nothing else?
+  sfn agrees:boolean (t:Table ix:Index) {
+    def byScan:[string:int]
+    def indexed:int 0
+    for t.rows r:Row i {
+      def k:string (ix.rowKey(r))
+      if (r.live && (k != "")) {
+        def n:int 0
+        if (has byScan k) { n = (unwrap (get byScan k)) }
+        set byScan k (n + 1)
+        indexed = (indexed + 1)
+      }
+    }
+    for t.rows r2:Row j {
+      def k2:string (ix.rowKey(r2))
+      if (r2.live && (k2 != "")) {
+        def vals:[Value]
+        for ix.cols col:int m {
+          push vals (itemAt r2.v col)
+        }
+        def found:[Row] (ix.find(vals))
+        if ((array_length found) != (unwrap (get byScan k2))) { return false }
+        def there:boolean false
+        for found f:Row n2 {
+          if (f.id == r2.id) { there = true }
+        }
+        if (false == there) { return false }
+      }
+    }
+    def total:int 0
+    def ks:[string] (keys ix.sets)
+    for ks k3:string m2 {
+      def s:RowSet (unwrap (get ix.sets k3))
+      total = (total + (array_length s.rows))
+    }
+    return (total == indexed)
+  }
+  sfn size:int (ix:Index) {
+    def total:int 0
+    def ks:[string] (keys ix.sets)
+    for ks k:string i {
+      def s:RowSet (unwrap (get ix.sets k))
+      total = (total + (array_length s.rows))
+    }
+    return total
+  }
+  ; The rows an index finds for "1,2" (nothing for NULL), as Fixture.show gives.
+  sfn found:string (ix:Index t:Table text:string) {
+    def probe:Row (Fixture.row(t text))
+    def vals:[Value]
+    for ix.cols col:int i {
+      push vals (itemAt probe.v i)
+    }
+    def rows:[Row] (ix.find(vals))
+    def lines:[string] (strsplit (Fixture.show(rows)) ";")
+    def sorted:[string] (sort lines (fn:int (a:string b:string) {
+      return Val.cmpText(a b)
+    }))
+    return (join sorted ";")
+  }
+  sfn rowsWhere:[Row] (t:Table col:int v:int) {
+    def out:[Row]
+    for t.rows r:Row i {
+      def x:Value (itemAt r.v col)
+      if (r.live && ((x.kind == 1) && (x.i == v))) { push out r }
+    }
+    return out
+  }
+
+  sfn indexes:void (t:Check) {
+    def c:Catalog (new Catalog)
+    def x:Table (CatalogTest.xtable(c))
+    CatalogTest.add(c x "1,1,a;1,2,b;2,1,c;,1,d;3,,e")
+    def ia:Index (CatalogTest.indexOf(c x "ia" "a" false))
+    def iab:Index (CatalogTest.indexOf(c x "iab" "a,b" false))
+    t.yes("CREATE INDEX is filled from the table" c.addIndex(x ia true))
+    c.addIndex(x iab true)
+    t.yes("a new index finds the rows a scan finds" CatalogTest.agrees(x ia))
+    t.int("an index leaves out rows with NULL" CatalogTest.size(ia) 4)
+    t.equal("an index finds all rows of a key" CatalogTest.found(ia x "1") "1,1,a;1,2,b")
+    t.equal("a multi-column index finds by all its columns" CatalogTest.found(iab x "1,2") "1,2,b")
+    t.equal("a multi-column index finds nothing for NULL" CatalogTest.found(iab x "3,") "")
+    t.equal("an index finds nothing for a key that is not there" CatalogTest.found(ia x "9") "")
+    CatalogTest.add(c x "1,3,f;4,4,g")
+    t.yes("an index follows INSERT" (CatalogTest.agrees(x ia) && CatalogTest.agrees(x iab)))
+    t.equal("an inserted row is found" CatalogTest.found(ia x "1") "1,1,a;1,2,b;1,3,f")
+    def moved:[Row] (CatalogTest.rowsWhere(x 0 1))
+    c.update(x moved Fixture.rows(x "5,1,a;5,2,b;2,3,f"))
+    t.yes("an index follows UPDATE" (CatalogTest.agrees(x ia) && CatalogTest.agrees(x iab)))
+    t.equal("a changed row is found by its new key" CatalogTest.found(ia x "2") "2,1,c;2,3,f")
+    t.equal("a changed row is not found by its old key" CatalogTest.found(ia x "1") "")
+    c.remove(x CatalogTest.rowsWhere(x 0 5))
+    t.yes("an index follows DELETE" (CatalogTest.agrees(x ia) && CatalogTest.agrees(x iab)))
+    t.equal("a removed row is not found" CatalogTest.found(ia x "5") "")
+    c.begin()
+    CatalogTest.add(c x "2,9,h")
+    c.update(x CatalogTest.rowsWhere(x 0 4) Fixture.rows(x "2,4,g"))
+    c.remove(x CatalogTest.rowsWhere(x 1 1))
+    t.equal("inside a transaction the index has the changes" CatalogTest.found(ia x "2") "2,3,f;2,4,g;2,9,h")
+    c.rollback()
+    t.yes("an index follows ROLLBACK" (CatalogTest.agrees(x ia) && CatalogTest.agrees(x iab)))
+    t.equal("ROLLBACK brings back the rows of a key" CatalogTest.found(ia x "2") "2,1,c;2,3,f")
+    t.equal("ROLLBACK takes back the new key of a row" CatalogTest.found(ia x "4") "4,4,g")
+    def many:int 0
+    while (many < 100) {
+      CatalogTest.add(c x "7,7,z")
+      many = (many + 1)
+    }
+    c.remove(x CatalogTest.rowsWhere(x 0 7))
+    t.yes("an index survives dead rows going away" (CatalogTest.agrees(x ia) && CatalogTest.agrees(x iab)))
+    c.begin()
+    c.drop("x")
+    c.rollback()
+    def e:Entry (c.find("x"))
+    def back:Table (unwrap e.table)
+    t.yes("ROLLBACK of DROP TABLE brings back the indexes" ((array_length back.indexes) == 2))
+    t.yes("an index brought back by ROLLBACK finds what a scan finds" CatalogTest.agrees(back iab))
+  }
+
+  sfn uniqueIndexes:void (t:Check) {
+    def c:Catalog (new Catalog)
+    def x:Table (CatalogTest.xtable(c))
+    CatalogTest.add(c x "1,1,a;1,1,b")
+    t.no("CREATE UNIQUE INDEX over equal rows fails" c.addIndex(x CatalogTest.indexOf(c x "u" "a,b" true) true))
+    t.no("a failed CREATE UNIQUE INDEX makes no index" (c.exists("u") || ((array_length x.indexes) > 0)))
+    t.yes("CREATE UNIQUE INDEX without equal rows is made" c.addIndex(x CatalogTest.indexOf(c x "u" "a,c" true) true))
+    def ue:Entry (c.find("u"))
+    def u:Index (unwrap ue.index)
+    t.equal("a UNIQUE index refuses a row equal in all its columns" CatalogTest.add(c x "1,5,a") "constraint")
+    t.equal("a UNIQUE index takes a row equal in some of its columns" CatalogTest.add(c x "1,5,c") "ok")
+    t.equal("a UNIQUE index takes a NULL twice" CatalogTest.add(c x "1,6,;1,7,") "ok")
+    t.equal("a UNIQUE index refuses equal rows in one INSERT" CatalogTest.add(c x "2,1,q;2,2,q") "constraint")
+    t.equal("a UNIQUE index refuses an UPDATE to a taken key" CatalogTest.set(c x 0 0 "1,1,b") "constraint")
+    def first:Row (itemAt x.rows 0)
+    t.equal("a refused UPDATE leaves the row" Val.show((itemAt first.v 2)) "a")
+    t.yes("a refused UPDATE leaves the index as the scan" CatalogTest.agrees(x u))
+    t.equal("a UNIQUE index judges UPDATE on the finished table" CatalogTest.set(c x 0 1 "1,1,b;1,1,a") "ok")
+    t.yes("the index follows keys moved over each other" CatalogTest.agrees(x u))
+    def y:Table (Fixture.table("CREATE TABLE y (a INT, b INT, c TEXT)"))
+    c.addTable(y)
+    CatalogTest.add(c y "1,,a;1,,a")
+    t.yes("CREATE UNIQUE INDEX takes rows with NULL twice" c.addIndex(y CatalogTest.indexOf(c y "yu" "a,b" true) true))
+    t.yes("without the check a UNIQUE index is made over anything" c.addIndex(x CatalogTest.indexOf(c x "v" "a" true) false))
+  }
+
+  sfn indexNames:void (t:Check) {
+    def c:Catalog (new Catalog)
+    def x:Table (CatalogTest.xtable(c))
+    c.addIndex(x CatalogTest.indexOf(c x "i" "a" false) true)
+    t.yes("an index is a name of the catalog" c.exists("i"))
+    c.begin()
+    c.drop("i")
+    t.no("DROP INDEX frees its name" c.exists("i"))
+    t.int("DROP INDEX takes it from its table" (array_length x.indexes) 0)
+    c.rollback()
+    t.yes("ROLLBACK undoes DROP INDEX" (c.exists("i") && ((array_length x.indexes) == 1)))
+    c.begin()
+    c.addIndex(x CatalogTest.indexOf(c x "j" "b" false) true)
+    c.rollback()
+    t.no("ROLLBACK undoes CREATE INDEX" (c.exists("j") || ((array_length x.indexes) != 1)))
+    c.begin()
+    c.drop("x")
+    t.no("DROP TABLE drops its indexes" c.exists("i"))
+    c.rollback()
+    t.yes("ROLLBACK brings back the indexes of a dropped table" c.exists("i"))
+    c.drop("x")
+    t.no("the names of a dropped table's indexes are free" c.exists("i"))
   }
 }

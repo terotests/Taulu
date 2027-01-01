@@ -5,6 +5,7 @@ use crate::ast::{Query, Statement};
 use crate::catalog::*;
 use crate::parser::Parser;
 use crate::value::{row, show, text, Row, Ty, Value};
+use crate::value;
 
 fn column(name: &str, ty: Ty, not_null: bool, unique: bool) -> Column {
     Column { name: name.to_string(), ty: ty, not_null: not_null, unique: unique, default: Value::Null }
@@ -356,4 +357,239 @@ fn in_transaction_is_true_between_begin_and_commit() {
     let during = c.in_transaction();
     c.commit();
     assert_eq!((during, c.in_transaction()), (true, false));
+}
+
+// ---- indexes
+
+/// t as in `filled`, with n = id % 3, and the index `ix` on n (key 2).
+fn indexed(ids: int) -> Catalog {
+    let mut c = with_table();
+    for i in 0..ids {
+        c.insert(0, &row(vec![Value::Int(i), text(&format!("n{}", i)), Value::Int(i % 3)]));
+    }
+    c.create_index("ix", 0, vec![2], false, true);
+    c.end_statement(true);
+    c
+}
+
+/// The ids of the rows that key index `key` finds for `vals`, sorted.
+fn found(c: &Catalog, key: int, vals: Vec<Value>) -> string {
+    let t = &c.tables[0];
+    let mut out: Vec<int> = Vec::new();
+    for slot in t.lookup(key, &vals, -1) {
+        if let Value::Int(id) = &t.rows[slot as usize].v[0] {
+            out.push(*id);
+        }
+    }
+    out.sort();
+    let mut s: Vec<string> = Vec::new();
+    for id in out.iter() {
+        s.push(format!("{}", id));
+    }
+    s.join(",")
+}
+
+/// The ids of the live rows whose n is `n`, sorted, read from every slot.
+fn scanned(c: &Catalog, n: int) -> string {
+    let t = &c.tables[0];
+    let mut out: Vec<int> = Vec::new();
+    for i in 0..t.rows.len() {
+        if t.alive[i] && value::compare(&t.rows[i].v[2], &Value::Int(n)) == 0 {
+            if let Value::Int(id) = &t.rows[i].v[0] {
+                out.push(*id);
+            }
+        }
+    }
+    out.sort();
+    let mut s: Vec<string> = Vec::new();
+    for id in out.iter() {
+        s.push(format!("{}", id));
+    }
+    s.join(",")
+}
+
+/// For n = 0, 1, 2: what the index finds and what a scan finds.
+fn both(c: &Catalog) -> (string, string) {
+    let key = c.tables[0].key_by_id(c.index("ix"));
+    let mut a: Vec<string> = Vec::new();
+    let mut b: Vec<string> = Vec::new();
+    for n in 0..3 {
+        a.push(found(c, key, vec![Value::Int(n)]));
+        b.push(scanned(c, n));
+    }
+    (a.join(" "), b.join(" "))
+}
+
+#[test]
+fn an_index_is_found_by_name_and_is_no_table_or_view() {
+    let c = indexed(3);
+    assert_eq!((c.index("ix"), c.table("ix"), c.view("ix"), c.exists("ix"), c.index("t")), (0, -1, -1, true, -1));
+}
+
+#[test]
+fn an_index_finds_the_rows_that_existed_when_it_was_made() {
+    let c = indexed(9);
+    assert_eq!(both(&c).0, "0,3,6 1,4,7 2,5,8");
+}
+
+#[test]
+fn an_index_finds_the_same_rows_as_a_scan_after_inserts() {
+    let mut c = indexed(4);
+    c.insert(0, &row(vec![Value::Int(10), text("x"), Value::Int(1)]));
+    c.insert(0, &row(vec![Value::Int(11), text("y"), Value::Null]));
+    let (a, b) = both(&c);
+    assert_eq!(a, b);
+}
+
+#[test]
+fn an_index_finds_the_same_rows_as_a_scan_after_updates() {
+    let mut c = indexed(6);
+    c.update(0, &vec![0, 4], &vec![row(vec![Value::Int(0), text("n0"), Value::Int(2)]), row(vec![Value::Int(4), text("n4"), Value::Null])]);
+    c.end_statement(true);
+    let (a, b) = both(&c);
+    assert_eq!((a.clone(), a), (b, "3 1 0,2,5".to_string()));
+}
+
+#[test]
+fn an_index_finds_the_same_rows_as_a_scan_after_deletes_and_compacting() {
+    let mut c = indexed(12);
+    for slot in 0..9 {
+        c.delete(0, slot);
+    }
+    c.end_statement(true);
+    let (a, b) = both(&c);
+    assert_eq!((c.tables[0].rows.len(), a.clone(), a), (3, b, "9 10 11".to_string()));
+}
+
+#[test]
+fn an_index_finds_the_same_rows_as_a_scan_after_rollback() {
+    let mut c = indexed(6);
+    c.begin();
+    c.insert(0, &row(vec![Value::Int(20), text("z"), Value::Int(0)]));
+    c.delete(0, 1);
+    c.update(0, &vec![2], &vec![row(vec![Value::Int(2), text("n2"), Value::Int(0)])]);
+    c.rollback();
+    let (a, b) = both(&c);
+    assert_eq!((a.clone(), a), (b, "0,3 1,4 2,5".to_string()));
+}
+
+#[test]
+fn a_null_in_the_key_finds_nothing() {
+    let mut c = indexed(3);
+    c.insert(0, &row(vec![Value::Int(7), text("q"), Value::Null]));
+    let key = c.tables[0].key_by_id(0);
+    assert_eq!(found(&c, key, vec![Value::Null]), "");
+}
+
+#[test]
+fn an_index_with_many_columns_needs_all_of_them_equal() {
+    let mut c = indexed(9);
+    c.create_index("two", 0, vec![2, 0], false, true);
+    let key = c.tables[0].key_by_id(1);
+    assert_eq!((found(&c, key, vec![Value::Int(1), Value::Int(4)]), found(&c, key, vec![Value::Int(1), Value::Int(5)])), ("4".to_string(), "".to_string()));
+}
+
+#[test]
+fn a_unique_index_refuses_a_second_row_with_the_same_key() {
+    let mut c = indexed(3);
+    c.create_index("u", 0, vec![2], true, true);
+    assert_eq!((c.insert(0, &row(vec![Value::Int(5), text("a"), Value::Int(1)])), c.insert(0, &row(vec![Value::Int(6), text("b"), Value::Int(3)]))), (false, true));
+}
+
+#[test]
+fn a_unique_index_over_two_columns_judges_them_together() {
+    let mut c = indexed(3);
+    c.create_index("u", 0, vec![2, 1], true, true);
+    assert_eq!((c.insert(0, &row(vec![Value::Int(5), text("a"), Value::Int(1)])), c.insert(0, &row(vec![Value::Int(6), text("n1"), Value::Int(1)]))), (true, false));
+}
+
+#[test]
+fn a_unique_index_takes_any_number_of_rows_with_null_in_the_key() {
+    let mut c = with_table();
+    c.create_index("u", 0, vec![2, 0], true, true);
+    let a = c.insert(0, &row(vec![Value::Int(1), Value::Null, Value::Null]));
+    let b = c.insert(0, &row(vec![Value::Int(2), Value::Null, Value::Null]));
+    assert_eq!((a, b, c.insert(0, &row(vec![Value::Int(3), Value::Null, Value::Int(1)]))), (true, true, true));
+}
+
+#[test]
+fn a_unique_index_judges_an_update_on_the_finished_table() {
+    let mut c = indexed(3);
+    c.create_index("u", 0, vec![2], true, true);
+    let rows = vec![row(vec![Value::Int(0), text("n0"), Value::Int(1)]), row(vec![Value::Int(1), text("n1"), Value::Int(2)]), row(vec![Value::Int(2), text("n2"), Value::Int(0)])];
+    assert!(c.update(0, &vec![0, 1, 2], &rows));
+}
+
+#[test]
+fn a_unique_index_on_rows_that_break_it_is_not_made() {
+    let mut c = indexed(6);
+    let keys = c.tables[0].keys.len();
+    assert_eq!((c.create_index("u", 0, vec![2], true, true), c.exists("u"), c.tables[0].keys.len()), (false, false, keys));
+}
+
+#[test]
+fn a_unique_index_read_from_a_file_is_not_checked() {
+    let mut c = indexed(6);
+    assert_eq!((c.create_index("u", 0, vec![2], true, false), c.index("u")), (true, 1));
+}
+
+#[test]
+fn dropping_a_table_drops_its_indexes_and_frees_their_names() {
+    let mut c = indexed(3);
+    c.drop_name("t");
+    c.end_statement(true);
+    assert_eq!((c.exists("ix"), c.index("ix")), (false, -1));
+}
+
+#[test]
+fn rollback_brings_back_the_indexes_of_a_dropped_table() {
+    let mut c = indexed(6);
+    c.begin();
+    c.drop_name("t");
+    c.create_table("ix", vec![]);
+    c.rollback();
+    let (a, b) = both(&c);
+    assert_eq!((c.index("ix"), a), (0, b));
+}
+
+#[test]
+fn rollback_takes_back_a_created_index() {
+    let mut c = indexed(3);
+    c.begin();
+    c.create_index("j", 0, vec![2], false, true);
+    c.rollback();
+    let key = c.tables[0].key_by_id(1);
+    assert_eq!((c.exists("j"), c.tables[0].keys[key as usize].live), (false, false));
+}
+
+#[test]
+fn rollback_brings_back_a_dropped_index_with_the_rows_of_that_time() {
+    let mut c = indexed(6);
+    c.begin();
+    c.drop_index("ix");
+    c.insert(0, &row(vec![Value::Int(30), text("z"), Value::Int(0)]));
+    c.delete(0, 0);
+    c.rollback();
+    let (a, b) = both(&c);
+    assert_eq!((a.clone(), a), (b, "0,3 1,4 2,5".to_string()));
+}
+
+#[test]
+fn a_dropped_index_is_not_kept_up_to_date() {
+    let mut c = indexed(3);
+    c.drop_index("ix");
+    c.end_statement(true);
+    c.insert(0, &row(vec![Value::Int(9), text("z"), Value::Int(0)]));
+    assert_eq!((c.exists("ix"), found(&c, 2, vec![Value::Int(0)])), (false, "".to_string()));
+}
+
+#[test]
+fn a_dropped_index_name_may_be_made_again_and_rollback_gives_the_old_one() {
+    let mut c = indexed(6);
+    c.begin();
+    c.drop_index("ix");
+    c.create_index("ix", 0, vec![1], false, true);
+    c.rollback();
+    let (a, b) = both(&c);
+    assert_eq!((c.index("ix"), a), (0, b));
 }

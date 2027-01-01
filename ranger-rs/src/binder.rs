@@ -260,7 +260,7 @@ impl Binder {
 
     fn new_source(&mut self, kind: SourceKind, number: int, query: Option<Rc<PQuery>>) -> PSource {
         self.sources += 1;
-        PSource { id: self.sources - 1, kind: kind, number: number, query: query, at: 0, width: 0, left: false, filter: vec![], pairs: vec![], key: -1, key_pair: -1, on: vec![], after: vec![], fixed: false }
+        PSource { id: self.sources - 1, kind: kind, number: number, query: query, at: 0, width: 0, left: false, filter: vec![], pairs: vec![], key: -1, key_pairs: vec![], on: vec![], after: vec![], fixed: false }
     }
 
     /// Adds a source to the SELECT and its name to `named`.
@@ -681,6 +681,36 @@ impl Binder {
         }
         self.scopes.pop();
         Ok(PInsert { table: table, map: map, rows: rows, query: query })
+    }
+
+    /// A CREATE INDEX: the name is free, the table is a table, and the columns
+    /// are its columns, each once.
+    pub fn index(&mut self, cat: &Catalog, c: &CreateIndex) -> Result<PIndex, string> {
+        if cat.exists(&c.name) {
+            return Err(fail("table"));
+        }
+        let table = cat.table(&c.table);
+        if table < 0 {
+            return Err(fail("table"));
+        }
+        let mut cols: Vec<int> = Vec::new();
+        for name in c.cols.iter() {
+            let col = cat.tables[table as usize].column(name);
+            if col < 0 || cols.contains(&col) {
+                return Err(fail("column"));
+            }
+            cols.push(col);
+        }
+        Ok(PIndex { table: table, cols: cols })
+    }
+
+    /// A DROP INDEX: the number of the index.
+    pub fn drop_index(&mut self, cat: &Catalog, name: &str) -> Result<int, string> {
+        let index = cat.index(name);
+        if index < 0 {
+            return Err(fail("table"));
+        }
+        Ok(index)
     }
 
     /// An UPDATE, or a DELETE when there are no `sets`.

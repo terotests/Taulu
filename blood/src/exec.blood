@@ -241,6 +241,7 @@ priv fn join_from(step: Step, move left: Vec<Vec<Value>>, own: Vec<Vec<Value>>, 
         let row = move l
         let all = candidates(step, index, rows, mut row, db, mut run, mut ids)?
         let n = if all { rows.len() } else { ids.len() }
+        if all && step.kind is .Table(_) { run.reads += n }
         let matched = false
         for i in 0..n {
             let id = if all { i } else { ids[i].to_u64() }
@@ -273,12 +274,13 @@ priv fn join_from(step: Step, move left: Vec<Vec<Value>>, own: Vec<Vec<Value>>, 
 /// The hash index over the keys of the source: the one from before, or a new one when more than
 /// one row will look things up, now or because this step has run before.
 priv fn take_index(step: Step, rows: [Vec<Value>], lookups: u64, db: Catalog, mut run: Run) -> Option<ScanIndex> fails { SqlError } {
-    if step.keys.is_empty() || step.unique.is_some() { return .None }
+    if step.keys.is_empty() || step.unique.is_some() || step.named.is_some() { return .None }
     let lasting = step.kind is .Table(_) | .Temp(_)
     if lasting && run.indexes[step.scan].is_some() { return std.mem.replace(mut run.indexes[step.scan], .None) }
     let again = lasting && run.scanned[step.scan]
     run.scanned[step.scan] = true
     if lookups < 2 && !again { return .None }
+    if step.kind is .Table(_) { run.reads += rows.len() }
     let index = ScanIndex { table: HashTable.new(), keys: [], ids: [] }
     let row: Vec<Value> = Vec.filled(step.offset + step.width, .Null)
     for i in 0..rows.len() {
@@ -306,7 +308,8 @@ priv fn build_key(step: Step, from: Vec<Value>, mut row: Vec<Value>, db: Catalog
     key
 }
 
-/// Puts the rows whose keys match `row` into `ids`; true, with no keys, means all rows.
+/// Puts the rows whose keys match `row` into `ids`; true, with no keys, means all rows. Counts the
+/// rows of a table that it reads.
 pub fn candidates(
     step: Step, index: Option<ScanIndex>, rows: [Vec<Value>], mut row: Vec<Value>, db: Catalog, mut run: Run, mut ids: Vec<u32>
 ) -> bool fails { SqlError } {
@@ -319,11 +322,19 @@ pub fn candidates(
         if is_null(v) { return false }
         probe.push(v)
     }
-    if step.unique is .Some(col) && step.kind is .Table(id) {
-        for k in db.tables[id].keys {
-            if k.col == col && k.map.lookup(probe[0]) is .Some(at) { ids.push(at) }
+    if step.kind is .Table(id) {
+        if step.unique is .Some(col) {
+            for k in db.tables[id].keys {
+                if k.col == col && k.map.lookup(probe[0]) is .Some(at) { ids.push(at) }
+            }
+            run.reads += ids.len()
+            return false
         }
-        return false
+        if step.named is .Some(at) {
+            db.tables[id].find(at, probe.view_of(), mut ids)
+            run.reads += ids.len()
+            return false
+        }
     }
     if index is .Some(x) {
         let n = probe.len()
@@ -335,6 +346,7 @@ pub fn candidates(
         }
         return false
     }
+    if step.kind is .Table(_) { run.reads += rows.len() }
     for i in 0..rows.len() {
         if same_row(probe, build_key(step, rows[i], mut row, db, mut run)?) { ids.push(i.to_u32()) }
     }
@@ -348,6 +360,7 @@ pub fn matching_rows(step: Step, db: Catalog, mut run: Run) -> Vec<u32> fails { 
     let ids: Vec<u32> = []
     let row: Vec<Value> = Vec.filled(step.width, .Null)
     let all = candidates(step, .None, rows, mut row, db, mut run, mut ids)?
+    if all { run.reads += rows.len() } else { ids.sort() }
     let out: Vec<u32> = []
     for i in 0..(if all { rows.len() } else { ids.len() }) {
         let id = if all { i } else { ids[i].to_u64() }

@@ -4,7 +4,7 @@
 ; catalog.
 ;
 ;   record:  R <length> <check>\n<payload>      payload: ops, each ending with \n
-;   Q <text>                 CREATE or DROP of a table or view, as written
+;   Q <text>                 CREATE or DROP of a table, view or index, as written
 ;   + <table> <value> ...    a row added
 ;   - <table> <value> ...    a row removed
 ;   value: N | I<decimal> | T<bytes>:<text>
@@ -391,6 +391,7 @@ class Journal {
           if (!null? hit) {
             def h:Row (unwrap hit)
             h.live = false
+            t.dropKeys(h)
             t.liveRows = (t.liveRows - 1)
           } {
             def count:int 0
@@ -412,6 +413,7 @@ class Journal {
               set wanted k2 (left - 1)
               pending = (pending - 1)
               r2.live = false
+              t.dropKeys(r2)
               t.liveRows = (t.liveRows - 1)
             }
           }

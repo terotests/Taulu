@@ -135,17 +135,22 @@ class Parser {
     if (this.takeKw("create")) {
       if (this.takeKw("view")) {
         this.createView(st)
-      } {
-        this.needKw("table")
-        this.createTable(st)
+        return st
       }
+      if (this.isKw("unique") || this.isKw("index")) {
+        this.createIndex(st)
+        return st
+      }
+      this.needKw("table")
+      this.createTable(st)
       return st
     }
     if (this.takeKw("drop")) {
-      st.kind = SK.DropView
-      if (false == this.takeKw("view")) {
-        st.kind = SK.DropTable
-        this.needKw("table")
+      st.kind = SK.DropTable
+      if (this.takeKw("view")) {
+        st.kind = SK.DropView
+      } {
+        if (this.takeKw("index")) { st.kind = SK.DropIndex } { this.needKw("table") }
       }
       st.name = (this.name())
       return st
@@ -187,6 +192,17 @@ class Parser {
     if (this.isSym("(")) { st.cols = (this.nameList()) }
     this.needKw("as")
     st.query = (this.query())
+  }
+
+  ; CREATE [UNIQUE] INDEX name ON table (column, ...)
+  fn createIndex:void (st:Stmt) {
+    st.kind = SK.CreateIndex
+    st.unique = (this.takeKw("unique"))
+    this.needKw("index")
+    st.name = (this.name())
+    this.needKw("on")
+    st.table = (this.name())
+    st.cols = (this.nameList())
   }
 
   fn createTable:void (st:Stmt) {

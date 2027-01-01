@@ -43,6 +43,9 @@ pub enum Statement {
     DropTable(String),
     CreateView { name: String, columns: Option<Vec<String>>, query: Rc<Query> },
     DropView(String),
+    /// `CREATE [UNIQUE] INDEX name ON table (column, ...)`.
+    CreateIndex { name: String, table: String, columns: Vec<String>, unique: bool },
+    DropIndex(String),
     Insert { table: String, columns: Option<Vec<String>>, source: InsertSource },
     Update { table: String, set: Vec<(String, Expr)>, filter: Option<Expr> },
     Delete { table: String, filter: Option<Expr> },

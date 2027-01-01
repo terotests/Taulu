@@ -163,3 +163,49 @@ case!(a_change_of_another_process_is_seen, {
     run_with("INSERT INTO t VALUES (5);", Some(&p), &mut |t| second.push_str(t)).unwrap();
     run_file("SELECT a FROM t;", &p)
 }, "a\n5\n(1 rows)\n");
+
+// Indexes
+script!(create_and_drop_index_print_ok, "CREATE TABLE n (a INT, b TEXT); CREATE INDEX i ON n (a); CREATE UNIQUE INDEX u ON n (b, a); DROP INDEX i; DROP INDEX U;", "ok\n".repeat(5));
+after!(index_errors_in_their_order, "CREATE INDEX t ON nope (zz); CREATE INDEX i ON nope (zz); CREATE INDEX i ON t (zz); CREATE INDEX i ON t (a, A); CREATE UNIQUE INDEX i ON t (zz); CREATE UNIQUE INDEX i ON t (s);",
+    "error: table\nerror: table\nerror: column\nerror: column\nerror: column\nok\n");
+after!(index_names_are_shared_with_tables_and_views, "CREATE INDEX i ON t (a); CREATE TABLE i (x INT); CREATE VIEW i AS SELECT 1; CREATE INDEX I ON t (s); DROP TABLE i; DROP VIEW i; SELECT * FROM i; DROP INDEX t;",
+    "ok\nerror: table\nerror: table\nerror: table\nerror: table\nerror: table\nerror: table\nerror: table\n");
+after!(an_index_does_not_change_what_a_query_prints, "CREATE INDEX i ON t (a, s); SELECT id FROM t WHERE s = 'b' AND a = 20; SELECT id FROM t WHERE a = NULL AND s = 'c';", "ok\nid\n2\n(1 rows)\nid\n(0 rows)\n");
+after!(a_unique_index_on_broken_rows_is_not_made, "UPDATE t SET a = 1; CREATE UNIQUE INDEX i ON t (a); CREATE INDEX i ON t (a);", "updated 3\nerror: constraint\nok\n");
+after!(a_unique_index_is_a_constraint, "CREATE UNIQUE INDEX i ON t (a, s); INSERT INTO t (id, a, s) VALUES (4, 10, 'a'); INSERT INTO t (id, a, s) VALUES (4, 10, 'b'), (5, NULL, 'a'), (6, NULL, 'a'); UPDATE t SET s = 'a' WHERE id = 4; SELECT COUNT(*) AS n FROM t;",
+    "ok\nerror: constraint\ninserted 3\nerror: constraint\nn\n6\n(1 rows)\n");
+after!(a_unique_index_judges_an_update_on_the_finished_table, "UPDATE t SET a = 30 WHERE id = 3; CREATE UNIQUE INDEX i ON t (a); UPDATE t SET a = a + 10; SELECT a FROM t ORDER BY a;", "updated 1\nok\nupdated 3\na\n20\n30\n40\n(3 rows)\n");
+after!(drop_table_frees_the_index_names, "CREATE INDEX i ON t (a); DROP TABLE t; CREATE TABLE i (x INT); DROP INDEX i;", "ok\nok\nok\nerror: table\n");
+after!(rollback_undoes_index_statements, "CREATE INDEX i ON t (a); BEGIN; DROP INDEX i; CREATE INDEX j ON t (s); CREATE UNIQUE INDEX k ON t (a); DROP TABLE t; ROLLBACK; DROP INDEX j; DROP INDEX k; DROP INDEX i; SELECT id FROM t WHERE a = 10;",
+    "ok\nok\nok\nok\nok\nok\nok\nerror: table\nerror: table\nok\nid\n1\n(1 rows)\n");
+after!(an_index_follows_update_and_delete, "CREATE INDEX i ON t (a); UPDATE t SET a = 20 WHERE a = 10; DELETE FROM t WHERE a = 20 AND id = 2; INSERT INTO t (id, a) VALUES (7, 20); SELECT id FROM t WHERE a = 20 ORDER BY id;",
+    "ok\nupdated 1\ndeleted 1\ninserted 1\nid\n1\n7\n(2 rows)\n");
+
+const INDEX_PARTS: [&str; 5] = [
+    "CREATE TABLE t (id INT PRIMARY KEY, g INT, s TEXT); INSERT INTO t VALUES (1, 1, 'a'), (2, 1, 'b'), (3, 2, NULL); CREATE INDEX tg ON t (g);",
+    "CREATE UNIQUE INDEX ts ON t (g, s); INSERT INTO t VALUES (4, 1, 'a'); INSERT INTO t VALUES (4, 1, NULL), (5, 1, NULL); UPDATE t SET g = 3 WHERE g = 2;",
+    "BEGIN; DROP INDEX tg; CREATE INDEX tg2 ON t (s); COMMIT; BEGIN; DROP TABLE t; ROLLBACK; DELETE FROM t WHERE s = 'b';",
+    "SELECT id FROM t WHERE g = 1 ORDER BY id; SELECT id FROM t WHERE s = 'a'; DROP INDEX tg; INSERT INTO t VALUES (6, 1, 'a'); CREATE INDEX tg ON t (g);",
+    "DROP INDEX tg2; SELECT COUNT(*) AS n FROM t WHERE g = 1; DROP TABLE t; CREATE TABLE tg (x INT); CREATE TABLE ts (x INT);",
+];
+
+#[test]
+fn a_script_with_indexes_run_in_parts_against_one_file_gives_what_it_gives_in_one_run() {
+    let file = path("index-parts");
+    let parts: String = INDEX_PARTS.iter().map(|part| run_file(part, &file)).collect();
+    let whole = run(&INDEX_PARTS.join(""));
+    assert!(parts == whole, "\n  expected: {:?}\n  came:     {:?}", whole, parts);
+}
+
+#[test]
+fn a_unique_index_read_from_the_file_is_not_checked_again() {
+    let p = path("index-unchecked");
+    let ops = [
+        crate::journal::Op::Sql("CREATE TABLE t (a INT)".to_string()),
+        crate::journal::Op::Add("t".to_string(), vec![crate::value::Value::Int(1)].into()),
+        crate::journal::Op::Add("t".to_string(), vec![crate::value::Value::Int(1)].into()),
+        crate::journal::Op::Sql("CREATE UNIQUE INDEX u ON t (a)".to_string()),
+    ];
+    std::fs::write(&p, [crate::journal::HEADER.to_vec(), crate::journal::record(&ops)].concat()).unwrap();
+    assert_eq!(run_file("DROP INDEX u; SELECT COUNT(*) AS n FROM t;", &p), "ok\nn\n2\n(1 rows)\n");
+}

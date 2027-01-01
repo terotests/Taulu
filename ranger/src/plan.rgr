@@ -56,6 +56,10 @@ class SourcePlan {
   ; which of them is a UNIQUE column of a table, and the column
   def uniqueKey:int -1
   def uniqueCol:int -1
+  ; else an index of the table all of whose columns are in build: for each
+  ; column its place in build
+  def index@(optional):Index
+  def indexKeys:[int]
   ; the rest of ON for LEFT JOIN, and the conditions of WHERE after the join
   def match:[PExpr]
   def after:[PExpr]
@@ -325,6 +329,13 @@ class Conjunct {
   def used:boolean false
 }
 
+; An index that finds the rows of a source, and for each of its columns the
+; place of the key in SourcePlan.build.
+class IndexChoice {
+  def index@(optional):Index
+  def keys:[int]
+}
+
 ; Chooses the order of the sources and where each condition is checked.
 class JoinPlanner {
   def scope:Scope
@@ -397,16 +408,52 @@ class JoinPlanner {
     return -1
   }
 
+  ; The index of the table of a source whose columns are all among `cols`,
+  ; where cols[i] is the column of build[i] or -1; a UNIQUE one when there is.
+  fn indexFor:IndexChoice (sp:SourcePlan cols:[int]) {
+    def choice:IndexChoice (new IndexChoice)
+    if (null? sp.table) { return choice }
+    def t:Table (unwrap sp.table)
+    def better:boolean true
+    for t.indexes ix:Index i {
+      def at:[int]
+      for ix.cols c:int j {
+        def place:int -1
+        for cols have:int m {
+          if ((place < 0) && (have == c)) { place = m }
+        }
+        if (place >= 0) { push at place }
+      }
+      if (better && ((array_length at) == (array_length ix.cols))) {
+        choice.index = ix
+        choice.keys = at
+        better = (false == ix.unique)
+      }
+    }
+    return choice
+  }
+
+  ; The column of each build expression that is just a column, else -1.
+  sfn columnsOf:[int] (list:[PExpr]) {
+    def out:[int]
+    for list e:PExpr i {
+      if (e.kind == EK.Col) { push out e.col } { push out -1 }
+    }
+    return out
+  }
+
   ; How good it is to take source k next.
   fn score:int (k:int) {
     def b:Bound (itemAt scope.sources k)
     def sp:SourcePlan (unwrap b.plan)
     def best:int 0
     if ((sp.kind == 3) && ((array_length order) == 0)) { return 100 }
+    def keyed:[PExpr]
     for conjuncts c:Conjunct i {
       def w:int (this.keySide(c k))
       def s:int 0
       if (w > 0) {
+        push keyed (this.side(c w))
         def constant:boolean (c.mid == c.start)
         if (w == 1) { constant = (c.stop == c.mid) }
         s = 40
@@ -417,6 +464,8 @@ class JoinPlanner {
       }
       if (s > best) { best = s }
     }
+    def usable:IndexChoice (this.indexFor(sp JoinPlanner.columnsOf(keyed)))
+    if ((!null? usable.index) && (best < 55)) { best = 55 }
     return best
   }
 
@@ -429,6 +478,11 @@ class JoinPlanner {
       def c:Conjunct (itemAt conjuncts i)
       if (false == c.used) { this.assign(c k sp) }
       i = (i + 1)
+    }
+    if (sp.uniqueKey < 0) {
+      def chosen:IndexChoice (this.indexFor(sp JoinPlanner.columnsOf(sp.build)))
+      sp.index = chosen.index
+      sp.indexKeys = chosen.keys
     }
     set_at placed k true
     push order k

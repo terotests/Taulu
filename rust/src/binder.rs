@@ -152,6 +152,16 @@ fn places<'n>(columns: &[Column], names: impl Iterator<Item = &'n String>) -> Bo
     Ok(places)
 }
 
+/// Checks a CREATE INDEX and gives the places of its columns: `table` when the
+/// name is taken or the table is none, `column` for a column that is not the
+/// table's or is there twice.
+pub fn bind_index(catalog: &Catalog, name: &str, table: &str, columns: &[String]) -> Bound<Vec<usize>> {
+    if catalog.is_taken(name) {
+        return Err(Error::Table);
+    }
+    places(&catalog.table(table)?.columns, columns.iter())
+}
+
 /// Binds an UPDATE; a DELETE is one that sets nothing.
 pub fn bind_update(
     catalog: &Catalog,
