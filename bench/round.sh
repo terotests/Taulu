@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."; R=$1; DOC=$2; W=$3/r$1; REV=${4:-origin/main}; BINS=${B
 mkdir -p "$W"; git archive "$REV" third_party | tar x -C "$W"
 for l in blood rust rgr rs; do
   d=$W/$l; mkdir "$d" "$d/.check"; src=$l; [ $l = rgr ] && src=ranger; [ $l = rs ] && src=ranger-rs
-  git archive "$REV:$src" | tar x -C "$d"; git archive "$REV" tests | tar x -C "$d/.check"; git show "$REV:docs/SPEC.md" > "$d/SPEC.md"; cp "$DOC" "$d/ROUND.md"
+  git archive "$REV:$src" | tar x -C "$d"; git archive "$REV" tests | tar x -C "$d/.check"; git show "$REV:docs/SPEC.md" > "$d/SPEC.md"; git show "$REV:docs/STRUCTURE.md" > "$d/STRUCTURE.md"; git show "$REV:docs/RANGER.md" > "$d/RANGER.md"; cp "$DOC" "$d/ROUND.md"
   case $l in
     blood) lang=Blood; file="this Blood package"; b='blood build --release -o .check/out/blood/taulu && echo $PWD/.check/out/blood/taulu > .check/out/blood/run'
       docs="\`blood guide\`, \`blood guide std\`, and the skill /root/.blood/toolchains/v0.0.28/share/skill/SKILL.md";;
@@ -29,6 +29,8 @@ You are adding a feature to an existing SQL engine written in $lang.
 
 Working directory: $d (write only there). The program is $file.
 SPEC.md describes what the engine does now; ROUND.md describes the feature to add. Implement all of ROUND.md and keep everything in SPEC.md working.
+STRUCTURE.md says which files the code is in and which unit tests it has; follow it, also for the new modules, and add the unit tests of everything new. \`./unit.sh\` runs the unit tests and must pass.
+RANGER.md lists forms that Ranger's other targets get wrong (it matters for the Ranger versions, whose source is later compiled to Go, C++, Rust, Python, PHP and Java too).
 Language documentation: $docs.
 Run \`export PATH=$BINS:\$PATH\` at the start of every shell command; that puts the toolchain on PATH.
 \`./check.sh\` builds the program and runs the tests of the old features. There are no tests of the new feature there.
