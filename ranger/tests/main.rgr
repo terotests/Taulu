@@ -13,6 +13,7 @@ Import "journal_test.rgr"
 Import "security_test.rgr"
 Import "sync_test.rgr"
 Import "engine_test.rgr"
+Import "api_test.rgr"
 
 class Check {
   def module:string ""
@@ -189,6 +190,8 @@ class TestMain {
     SyncTest.all(c)
     c.module = "engine"
     EngineTest.all(c)
+    c.module = "api"
+    ApiTest.all(c)
     if (c.failed > 0) {
       print ((to_string c.failed) + " of " + (to_string c.count) + " tests failed")
       exit 1

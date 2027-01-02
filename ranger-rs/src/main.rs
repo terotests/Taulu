@@ -1,4 +1,5 @@
-//! Reads `input.sql`, runs it and prints the result.
+//! Reads `input.sql`, runs it and prints the result. With `--api` it holds
+//! requests of the library interface instead, see `api::serve`.
 use ranger::prelude::*;
 
 mod value;
@@ -19,6 +20,7 @@ mod journal;
 mod security;
 mod sync;
 mod engine;
+mod api;
 
 #[cfg(test)]
 #[path = "../tests/value_test.rs"]
@@ -62,6 +64,9 @@ mod sync_test;
 #[cfg(test)]
 #[path = "../tests/engine_test.rs"]
 mod engine_test;
+#[cfg(test)]
+#[path = "../tests/api_test.rs"]
+mod api_test;
 
 fn read_input() -> String {
     let s: string = ranger::native!(
@@ -122,17 +127,18 @@ fn argument(i: int) -> String {
     s
 }
 
-/// The command line: an optional path of the database file and an optional
-/// `--user name`, in any order. The name is in lower case.
+/// The command line: an optional path of the database file, an optional
+/// `--user name` and `--api`, in any order. The name is in lower case.
 struct Options {
     path: string,
     user: string,
+    api: bool,
     /// `--user` without a name
     broken: bool,
 }
 
 fn options() -> Options {
-    let mut out = Options { path: String::new(), user: String::new(), broken: false };
+    let mut out = Options { path: String::new(), user: String::new(), api: false, broken: false };
     let mut i: int = 1;
     loop {
         let a = argument(i);
@@ -141,6 +147,8 @@ fn options() -> Options {
             out.user = value::show(&functions::lower(&value::text(&argument(i))));
             out.broken = out.user == "";
             i += 1;
+        } else if a == "--api" {
+            out.api = true;
         } else if a == "" {
             break;
         } else if out.path == "" {
@@ -160,6 +168,15 @@ fn main() {
         let o = options();
         if o.broken {
             stop("permission");
+        } else if o.api {
+            match api::open(&o.path, &o.user) {
+                Ok(db) => {
+                    let mut session = db;
+                    print!("{}", api::serve(&mut session, &read_input()));
+                    session.close();
+                }
+                Err(kind) => stop(&kind),
+            }
         } else if o.path == "" {
             print!("{}", engine::run(&read_input(), &o.user));
         } else {

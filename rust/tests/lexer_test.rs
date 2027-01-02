@@ -29,7 +29,7 @@ case!(
     tokenize("(),;.*/%+=<>"),
     ["(", ")", ",", ";", ".", "*", "/", "%", "+", "=", "<>"].map(Sym).to_vec()
 );
-case!(unknown_characters_are_bad, tokenize("? | !"), vec![Bad, Bad, Bad]);
+case!(unknown_characters_are_bad, tokenize("# | !"), vec![Bad, Bad, Bad]);
 case!(a_text_without_end_is_bad, tokenize("'a; b"), vec![Bad]);
 case!(a_name_cannot_begin_with_a_digit, tokenize("12ab"), vec![Bad]);
 case!(newlines_and_tabs_separate_tokens, tokenize("a\n\tb\r\n"), vec![name("a"), name("b")]);
@@ -48,3 +48,4 @@ case!(one_past_the_largest_int_is_big_and_may_be_the_smallest, tokenize("9223372
 case!(larger_integers_are_big, tokenize("9223372036854775809 18446744073709551616 99999999999999999999999"), vec![Token::Big(false); 3]);
 case!(a_long_run_of_digits_with_a_letter_is_bad, tokenize("99999999999999999999a"), vec![Bad]);
 case!(the_words_of_constraints_are_keywords, tokenize("check References foreign KEY cascade restrict no action set"), vec![Key("CHECK"), Key("REFERENCES"), Key("FOREIGN"), Key("KEY"), Key("CASCADE"), Key("RESTRICT"), Key("NO"), Key("ACTION"), Key("SET")]);
+case!(a_question_mark_is_a_parameter, tokenize("a=?"), vec![name("a"), Sym("="), Sym("?")]);

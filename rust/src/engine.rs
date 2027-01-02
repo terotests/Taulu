@@ -26,6 +26,31 @@ pub fn run(script: &str) -> String {
     out
 }
 
+/// What a statement that succeeds gives.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outcome {
+    /// What prints `ok`.
+    Ok,
+    /// `inserted`, `updated` or `deleted`, and the number of rows.
+    Count(&'static str, usize),
+    /// Of a SYNC: the transactions pushed and rejected.
+    Synced(usize, usize),
+    /// Of a query: the column names and the rows.
+    Rows(Vec<String>, Vec<Row>),
+}
+
+impl Outcome {
+    /// What the statement prints.
+    pub fn text(&self) -> String {
+        match self {
+            Outcome::Ok => "ok\n".to_string(),
+            Outcome::Count(word, n) => format!("{} {}\n", word, n),
+            Outcome::Synced(pushed, rejected) => format!("pushed {} rejected {}\n", pushed, rejected),
+            Outcome::Rows(names, rows) => table_text(names, rows),
+        }
+    }
+}
+
 /// Runs the statements of a script, on the database file when a path is given,
 /// as the user when one is given, and prints each result as soon as it is there.
 /// `storage` when the file cannot be opened or is not a database, `permission` when
@@ -36,31 +61,15 @@ pub fn run_with(
     user: Option<&str>,
     print: &mut dyn FnMut(&str),
 ) -> Result<(), Error> {
-    let mut engine = Engine {
-        catalog: Catalog::default(),
-        journal: None,
-        copies: Copies::default(),
-        ops: Vec::new(),
-        sql: Vec::new(),
-    };
-    if let Some(path) = path {
-        engine.journal = Some(Journal::open(path)?);
-        engine.take(Lock::Shared)?;
-        engine.release()?;
-    }
-    engine.catalog.set_user(&security::session_user(user, engine.copies.user())?);
+    let mut engine = Engine::open(path, user)?;
     let mut parser = Parser::new(script);
     while let Some(statement) = parser.next_statement() {
-        let result = statement.and_then(|s| engine.statement(s, &parser));
-        match result {
-            Ok(text) => print(&text),
+        match statement.and_then(|s| engine.statement(s, &parser)) {
+            Ok(outcome) => print(&outcome.text()),
             Err(kind) => print(&format!("error: {}\n", kind)),
         }
     }
-    // A transaction still open leaves nothing in the file.
-    if let Some(journal) = &mut engine.journal {
-        let _ = journal.release();
-    }
+    engine.close();
     Ok(())
 }
 
@@ -93,7 +102,8 @@ fn run_sql(catalog: &mut Catalog, sql: &str) {
     }
 }
 
-struct Engine {
+/// A session on a database: in memory, or on a database file.
+pub struct Engine {
     catalog: Catalog,
     journal: Option<Journal>,
     /// What the file says about local copies.
@@ -105,8 +115,50 @@ struct Engine {
 }
 
 impl Engine {
+    /// A session on the database file when a path is given, otherwise on an empty
+    /// database in memory, as the user when one is given. `storage` when the file
+    /// cannot be opened or is not a database, `permission` when it is the local copy
+    /// of another user.
+    pub fn open(path: Option<&str>, user: Option<&str>) -> Result<Engine, Error> {
+        let mut engine = Engine {
+            catalog: Catalog::default(),
+            journal: None,
+            copies: Copies::default(),
+            ops: Vec::new(),
+            sql: Vec::new(),
+        };
+        if let Some(path) = path {
+            engine.journal = Some(Journal::open(path)?);
+            engine.take(Lock::Shared)?;
+            engine.release()?;
+        }
+        engine.catalog.set_user(&security::session_user(user, engine.copies.user())?);
+        Ok(engine)
+    }
+
+    /// Runs `sql`, which is one statement, with the values of its `?` in order;
+    /// `syntax` when it is none or more than one.
+    pub fn run_one(&mut self, sql: &str, values: Vec<Value>) -> Result<Outcome, Error> {
+        let mut parser = Parser::with_values(sql, values);
+        if parser.count_statements() != 1 {
+            return Err(Error::Syntax);
+        }
+        let statement = parser.next_statement().ok_or(Error::Syntax)??;
+        self.statement(statement, &parser)
+    }
+
+    /// Ends the session as the end of a script does: an open transaction leaves
+    /// nothing in the file, and the lock of the file is let go.
+    pub fn close(&mut self) {
+        self.ops.clear();
+        self.sql.clear();
+        if let Some(journal) = &mut self.journal {
+            let _ = journal.release();
+        }
+    }
+
     /// Runs a statement; with a file, under its lock, and commits to it.
-    fn statement(&mut self, statement: Statement, parser: &Parser) -> Result<String, Error> {
+    fn statement(&mut self, statement: Statement, parser: &Parser) -> Result<Outcome, Error> {
         let open = self.catalog.in_transaction();
         if self.journal.is_none() {
             self.check(&statement, open)?;
@@ -116,17 +168,17 @@ impl Engine {
             Statement::Begin if !open => {
                 self.take(Lock::Exclusive)?;
                 self.catalog.begin()?;
-                Ok("ok\n".to_string())
+                Ok(Outcome::Ok)
             }
             Statement::Commit if open => {
                 let ended = self.commit();
                 self.release()?;
-                ended.map(|_| "ok\n".to_string())
+                ended.map(|_| Outcome::Ok)
             }
             Statement::Rollback if open => {
                 let ended = self.rollback();
                 self.release()?;
-                ended.map(|_| "ok\n".to_string())
+                ended.map(|_| Outcome::Ok)
             }
             Statement::Begin | Statement::Commit | Statement::Rollback => Err(Error::Transaction),
             Statement::Sync(_) | Statement::Vacuum if open => Err(Error::Transaction),
@@ -148,7 +200,7 @@ impl Engine {
                 self.take(Lock::Exclusive).map_err(|_| Error::Storage)?;
                 let result = self.vacuum();
                 self.release()?;
-                result.map(|_| "ok\n".to_string()).map_err(|_| Error::Storage)
+                result.map(|_| Outcome::Ok).map_err(|_| Error::Storage)
             }
             _ => {
                 self.take(Lock::Exclusive)?;
@@ -169,7 +221,7 @@ impl Engine {
     }
 
     /// Runs a statement in a transaction of its own.
-    fn alone(&mut self, statement: Statement, parser: &Parser) -> Result<String, Error> {
+    fn alone(&mut self, statement: Statement, parser: &Parser) -> Result<Outcome, Error> {
         self.catalog.begin()?;
         let result = self.change(statement, parser, false);
         match result {
@@ -179,12 +231,12 @@ impl Engine {
     }
 
     /// Runs a statement in the transaction, and keeps what it changed for the file.
-    fn change(&mut self, statement: Statement, parser: &Parser, open: bool) -> Result<String, Error> {
+    fn change(&mut self, statement: Statement, parser: &Parser, open: bool) -> Result<Outcome, Error> {
         self.check(&statement, open)?;
         let before = self.ops.len();
         let result = execute(&mut self.catalog, statement, parser.statement_text(), Some(&mut self.ops));
         if self.ops.len() > before && self.copies.user().is_some() {
-            self.sql.push(parser.statement_source().to_string());
+            self.sql.push(parser.statement_source());
         }
         result
     }
@@ -236,11 +288,11 @@ impl Engine {
         self.catalog.rollback()
     }
 
-    fn sync(&mut self, path: &str) -> Result<String, Error> {
+    fn sync(&mut self, path: &str) -> Result<Outcome, Error> {
         let Some(journal) = &mut self.journal else { return Err(Error::Storage) };
         let (pushed, rejected) = sync::sync(&mut self.catalog, journal, &mut self.copies, path, run_sql)?;
         self.vacuum_if_large();
-        Ok(format!("pushed {} rejected {}\n", pushed, rejected))
+        Ok(Outcome::Synced(pushed, rejected))
     }
 
     /// Takes the lock of the file and applies what other processes committed.
@@ -274,7 +326,7 @@ fn execute(
     statement: Statement,
     text: &str,
     log: Option<&mut Vec<Op>>,
-) -> Result<String, Error> {
+) -> Result<Outcome, Error> {
     let definition = statement.is_definition();
     if definition {
         catalog.set_statement(text);
@@ -337,7 +389,7 @@ fn execute(
             };
             security::check_new(&plan.guard, rows.iter(), catalog)?;
             let count = Effects::run(catalog, log, |effects, catalog| effects.insert(catalog, &table, rows))?;
-            return Ok(format!("inserted {}\n", count));
+            return Ok(Outcome::Count("inserted", count));
         }
         Statement::Update { table, set, filter } => {
             let plan = binder::bind_update(catalog, &table, &set, &filter)?;
@@ -352,25 +404,32 @@ fn execute(
             }
             security::check_new(&plan.guard, changes.iter().map(|(_, row)| row), catalog)?;
             let count = Effects::run(catalog, log, |effects, catalog| effects.update(catalog, &table, changes))?;
-            return Ok(format!("updated {}\n", count));
+            return Ok(Outcome::Count("updated", count));
         }
         Statement::Delete { table, filter } => {
             let plan = binder::bind_update(catalog, &table, &[], &filter)?;
             let found = exec::matching(&table, &plan, catalog)?;
             let places: Vec<u32> = found.iter().map(|(p, _)| *p).collect();
             let count = Effects::run(catalog, log, |effects, catalog| effects.delete(catalog, &table, &places))?;
-            return Ok(format!("deleted {}\n", count));
+            return Ok(Outcome::Count("deleted", count));
         }
         Statement::Query(query) => {
             let plan = binder::bind_query(catalog, &query)?;
             let rows = exec::run_query(&plan, None, catalog, None)?;
-            return Ok(table_text(&plan.names, &rows));
+            return Ok(Outcome::Rows(plan.names, rows));
         }
     }
     if let (Some(log), true) = (log, definition) {
         log.push(Op::Sql(text.to_string()));
     }
-    Ok("ok\n".to_string())
+    Ok(Outcome::Ok)
+}
+
+impl Drop for Engine {
+    /// A session that was not closed ends as if it were.
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 /// A parent row whose key is gone, with what has to happen to the rows that refer to

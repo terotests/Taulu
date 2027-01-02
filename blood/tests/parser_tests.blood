@@ -26,6 +26,7 @@ priv fn show_exs(list: Vec<Ex>) -> str { std.text.join(list.map { e => show_ex(e
 priv fn show_ex(e: Ex) -> str {
     match e {
         .Lit(v) => if v is .Text(t) { "'$t'" } else { show_value(v) }
+        .Param(k) => "?$k"
         .CurrentUser => "user"
         .Col { table, name } => if table.is_empty() { name.clone() } else { "$table.$name" }
         .Neg(a) => "(neg ${show_ex(a)})"
@@ -58,7 +59,7 @@ priv fn show_ex(e: Ex) -> str {
 priv fn ex_text(s: str) -> str {
     let p = Parser.new(s)
     match try expr(mut p, 0) {
-        .Ok(e) => if p.toks[p.at] is .End { show_ex(e) } else { "rest" }
+        .Ok(e) => if p.overflow { "overflow" } else if p.toks[p.at] is .End { show_ex(e) } else { "rest" }
         .Err(e) => e.kind.word()
     }
 }
@@ -420,3 +421,55 @@ test "parser: ON DELETE and ON UPDATE in either order" {
 test "parser: each ON at most once" { assert parse_word("CREATE TABLE t (a INT REFERENCES p ON DELETE CASCADE ON DELETE CASCADE)") == "syntax" && parse_word("CREATE TABLE t (a INT REFERENCES p ON UPDATE CASCADE ON UPDATE RESTRICT)") == "syntax" }
 test "parser: an action is one of the four" { assert parse_word("CREATE TABLE t (a INT REFERENCES p ON DELETE NO)") == "syntax" && parse_word("CREATE TABLE t (a INT REFERENCES p ON DELETE SET DEFAULT)") == "syntax" }
 test "parser: FOREIGN needs KEY and a column list" { assert parse_word("CREATE TABLE t (a INT, FOREIGN (a) REFERENCES p)") == "syntax" && parse_word("CREATE TABLE t (a INT, FOREIGN KEY REFERENCES p)") == "syntax" }
+
+/// `parse_word` of a statement that is run with `given` values.
+priv fn parse_given(s: str, given: u64) -> str {
+    let p = Parser.new(s)
+    p.given = given
+    match try next_statement(mut p) {
+        .Ok(_) => "ok"
+        .Err(e) => e.kind.word()
+    }
+}
+
+/// The text of the statement that `s` starts with, its `?` filled with `values`.
+priv fn filled(s: str, values: Vec<Value>) -> str {
+    let p = Parser.new(s)
+    p.given = values.len()
+    let _ = try next_statement(mut p)
+    p.filled_text(values)
+}
+
+test "parser: parameters are numbered from left to right" { assert ex_text("? + ? * ?") == "(?0 + (?1 * ?2))" }
+test "parser: a parameter is a function argument, in IN, CASE and BETWEEN" { assert ex_text("LENGTH(?) IN (?, CASE ? WHEN ? THEN ? END) AND ? BETWEEN ? AND ?") == "(((call ?0) in ?1 (case ?2 [?3 ?4] )) and (?5 between ?6 ?7))" }
+test "parser: a parameter after a unary minus" { assert ex_text("-?") == "(neg ?0)" }
+test "parser: parameters in every statement that takes expressions" {
+    assert parse_given("INSERT INTO t VALUES (?, ?)", 2) == "ok" && parse_given("UPDATE t SET a = ? WHERE b = ?", 2) == "ok"
+    assert parse_given("DELETE FROM t WHERE a IN (SELECT ? FROM u)", 1) == "ok" && parse_given("WITH w AS (SELECT ?) SELECT * FROM w ORDER BY ?", 2) == "ok"
+}
+test "parser: a parameter where a literal must stand is a syntax error" {
+    assert parse_given("SELECT 1 LIMIT ?", 1) == "syntax" && parse_given("SELECT 1 LIMIT 1 OFFSET ?", 1) == "syntax"
+    assert parse_given("CREATE TABLE t (a INT DEFAULT ?)", 1) == "syntax" && parse_given("SELECT NTILE(?) OVER () FROM t", 1) == "syntax"
+    assert parse_given("SELECT LAG(a, ?) OVER () FROM t", 1) == "syntax" && parse_given("SYNC ?", 1) == "syntax"
+}
+test "parser: a parameter as a name is a syntax error" { assert parse_given("SELECT * FROM ?", 1) == "syntax" && parse_given("SET USER ?", 1) == "syntax" }
+test "parser: a parameter in a script is a parameter error" { assert parse_word("SELECT ?") == "parameter" }
+test "parser: a parameter in a kept statement is a parameter error" {
+    assert parse_given("CREATE VIEW v AS SELECT ?", 1) == "parameter" && parse_given("CREATE TABLE t (a INT CHECK (a > ?))", 1) == "parameter"
+    assert parse_given("CREATE POLICY p ON t TO r USING (a = ?)", 1) == "parameter"
+}
+test "parser: more or fewer values than parameters is a parameter error" { assert parse_given("SELECT ?, ?", 1) == "parameter" && parse_given("SELECT ?", 2) == "parameter" && parse_given("SELECT 1", 1) == "parameter" }
+test "parser: a syntax error comes before a parameter error" { assert parse_given("SELECT ? FROM", 0) == "syntax" }
+test "parser: a parameter error comes before a literal too large" { assert parse_given("SELECT ?, 9223372036854775808", 0) == "parameter" && parse_given("SELECT ?, 9223372036854775808", 1) == "overflow" }
+test "parser: a literal too large before a syntax error is still overflow with a parameter" { assert parse_given("SELECT ?, 9223372036854775808 FROM", 0) == "overflow" }
+test "parser: the statement text has each parameter replaced by its literal" {
+    assert filled("INSERT INTO t VALUES (?, ?,?) -- ?\n;", [.Int(-5), .Text("it's"), .Null]) == "INSERT INTO t VALUES (-5, 'it''s',NULL) -- ?\n"
+}
+test "parser: a ? in a text is kept in the statement text" { assert filled("SELECT '?', ?", [.Int(1)]) == "SELECT '?', 1" }
+test "parser: only semicolons after a statement are the end" {
+    let p = Parser.new("SELECT 1; ;")
+    let _ = try next_statement(mut p)
+    let q = Parser.new("SELECT 1; SELECT 2")
+    let _ = try next_statement(mut q)
+    assert p.only_end_left() && !q.only_end_left()
+}

@@ -33,6 +33,7 @@ class ParserTest {
       case EK.Scalar { return "(query)" }
       case EK.Exists { return "(exists)" }
       case EK.User { return "user" }
+      case EK.Param { return ("?" + (to_string (e.slot + 1))) }
       case EK.Call { return ("(call " + list + ")") }
       case EK.Agg { return ("(agg " + list + ")") }
     }
@@ -123,6 +124,7 @@ class ParserTest {
   }
 
   sfn all:void (t:Check) {
+    ParserTest.params(t)
     ParserTest.round9(t)
     ParserTest.round8(t)
     ParserTest.round7(t)
@@ -135,6 +137,47 @@ class ParserTest {
     ParserTest.queries(t)
     ParserTest.windows(t)
     ParserTest.errors(t)
+  }
+
+  ; The parameters of a statement: their count and where they begin in its source.
+  sfn marks:string (sql:string) {
+    def st:Stmt (ParserTest.parse(sql))
+    def out:[string]
+    push out (to_string st.params)
+    for st.marks m:int i {
+      push out (to_string m)
+    }
+    return (join out " ")
+  }
+
+  sfn params:void (t:Check) {
+    t.equal("a question mark is a parameter" ParserTest.expr("?") "?1")
+    t.equal("parameters are numbered from left to right" ParserTest.expr("? + ? * (?)") "(?1+(?2*?3))")
+    t.equal("parameters stand in IN, BETWEEN, LIKE and CASE" ParserTest.expr("CASE ? WHEN ? THEN ? IN (?, ?) END") "(caseof ?1 ?2 (in ?3 ?4 ?5))")
+    t.equal("a parameter may be a function argument" ParserTest.expr("SUBSTR(?, ?, 2) LIKE ?") "(like (call ?1 ?2 2) ?3)")
+    t.equal("a parameter may be negated" ParserTest.expr("-?") "(-?1)")
+    def q:Query (ParserTest.query("SELECT a FROM t WHERE a = ? ORDER BY ?"))
+    def o:OrderItem (itemAt q.order 0)
+    t.equal("a parameter in ORDER BY is an expression, not a position" ParserTest.show((unwrap o.e)) "?2")
+    t.equal("parameters in a subquery count on" ParserTest.expr("(SELECT ? FROM t WHERE b = ?) + ?") "((query)+?3)")
+    t.equal("the numbers start again in each statement" ParserTest.marks("SELECT ?, ?; SELECT ?") "2 7 10")
+    t.equal("a statement counts its parameters and where they are" ParserTest.marks("INSERT INTO t VALUES (?, 'a?', ?)") "2 22 31")
+    t.equal("a statement without parameters has none" ParserTest.marks("SELECT 1") "0")
+    t.equal("a bad statement still counts its parameters" ParserTest.marks("SELECT ?, 99999999999999999999, ?") "2 7 32")
+    t.equal("LIMIT takes no parameter" ParserTest.problem("SELECT 1 LIMIT ?") "syntax")
+    t.equal("OFFSET takes no parameter" ParserTest.problem("SELECT 1 LIMIT 1 OFFSET ?") "syntax")
+    t.equal("DEFAULT takes no parameter" ParserTest.problem("CREATE TABLE t (a INT DEFAULT ?)") "syntax")
+    t.equal("NTILE takes no parameter" ParserTest.problem("SELECT NTILE(?) OVER () FROM t") "syntax")
+    t.equal("the n of LAG takes no parameter" ParserTest.problem("SELECT LAG(a, ?) OVER () FROM t") "syntax")
+    t.equal("the n of LEAD takes no parameter" ParserTest.problem("SELECT LEAD(a, ?) OVER () FROM t") "syntax")
+    t.equal("a frame bound takes no parameter" ParserTest.problem("SELECT COUNT(*) OVER (ROWS BETWEEN ? PRECEDING AND CURRENT ROW) FROM t") "syntax")
+    t.equal("the path of SYNC takes no parameter" ParserTest.problem("SYNC ?") "syntax")
+    t.equal("a name is not a parameter" ParserTest.problem("SELECT a FROM ?") "syntax")
+    t.equal("GROUP BY takes no parameter" ParserTest.problem("SELECT a FROM t GROUP BY ?") "syntax")
+    def kept:Stmt (ParserTest.parse("CREATE VIEW v AS SELECT ?"))
+    t.yes("a statement that begins with CREATE is known to be kept" kept.creates)
+    def asked:Stmt (ParserTest.parse("SELECT ?"))
+    t.no("a query is not kept" asked.creates)
   }
 
   ; The error of a statement: "" when it is read.

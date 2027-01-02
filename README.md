@@ -30,6 +30,9 @@ The full description is [docs/SPEC.md](docs/SPEC.md). In short:
 - **Compaction:** `VACUUM` rewrites the file as one record of the data (written aside, then renamed
   over it, so a crash leaves the old file), and a commit does it by itself when the file has grown
   past 1 MiB and twice the data. Other processes notice the new file and read it.
+- **Library interface:** each version has a module `api`: `open(path, user)`, `run(sql, values)` with
+  `?` parameters (a value never becomes SQL text) and typed results, `close`. `taulu --api` runs it
+  from another program, with requests and results in the file's length-prefixed value form
 - **Users and row-level security:** `CREATE ROLE`, `CREATE USER`, and `CREATE POLICY … USING (cond)`,
   which says which rows a role sees and changes, everywhere the table is read or changed
 - **Offline copies:** `SYNC 'server.taulu'` makes a copy with only the rows its user may read. It works
@@ -57,7 +60,7 @@ SELECT city, s, RANK() OVER (ORDER BY s DESC) AS place FROM totals ORDER BY plac
 ```
 
 **Not there:** decimals and dates, ordered indexes (ranges and ORDER BY do not use an index), `ALTER TABLE`,
-`RIGHT` and `FULL JOIN`, `GROUP BY` an expression, parameters, and a library interface: one process runs one script. The file is read whole into memory
+`RIGHT` and `FULL JOIN`, `GROUP BY` an expression, prepared statements, and the library interface in WebAssembly (the playground still runs whole scripts). The file is read whole into memory
 when a process starts; `VACUUM` (also by itself, when the file is twice the data) keeps it near the size of the data; see [docs/STORAGE.md](docs/STORAGE.md). What each gap means in practice, next to SQLite: [docs/SQLiteComparison.md](docs/SQLiteComparison.md).
 
 ## Speed against SQLite

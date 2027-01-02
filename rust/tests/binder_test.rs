@@ -319,3 +319,25 @@ fn from_file(sql: &str) -> Bound<Vec<String>> {
 case!(a_table_of_the_file_keeps_the_foreign_keys_that_fit, from_file("CREATE TABLE n (id INT PRIMARY KEY, x INT REFERENCES t, up INT REFERENCES n)"), Ok(vec!["t".to_string(), "n".to_string()]));
 case!(a_table_of_the_file_leaves_out_a_parent_that_is_not_there, from_file("CREATE TABLE n (x INT REFERENCES later, y INT REFERENCES t, z INT REFERENCES v)"), Ok(vec!["t".to_string()]));
 case!(a_table_of_the_file_still_needs_a_free_name, from_file("CREATE TABLE t (x INT REFERENCES later)"), Err(Error::Table));
+
+// Parameters
+fn with_values(sql: &str, values: &[Value]) -> Bound<(Vec<String>, Vec<Type>)> {
+    match Parser::with_values(sql, values.to_vec()).next_statement().unwrap()? {
+        Statement::Query(q) => bind_query(&catalog(), &q).map(|q| (q.names, q.types)),
+        Statement::Insert { table, columns, source } => {
+            bind_insert(&catalog(), &table, &columns, &source).map(|_| (Vec::new(), Vec::new()))
+        }
+        other => panic!("nothing to bind in {:?}", other),
+    }
+}
+
+case!(
+    a_parameter_has_the_type_of_its_value,
+    with_values("SELECT ?, ?, ?", &[Value::Int(1), Value::text("a"), Value::Null]).map(|(_, t)| t),
+    Ok(vec![Type::Int, Type::Text, Type::Any])
+);
+case!(a_parameter_of_the_wrong_type_is_a_type_error, with_values("SELECT ? + 1", &[Value::text("a")]), Err(Error::Type));
+case!(an_inserted_parameter_of_the_wrong_type_is_a_type_error, with_values("INSERT INTO t VALUES (?, 'x')", &[Value::text("a")]), Err(Error::Type));
+case!(a_null_parameter_fits_everywhere, with_values("SELECT b FROM t WHERE a = ? AND b LIKE ?", &[Value::Null, Value::Null]).is_ok(), true);
+case!(a_parameter_is_named_by_its_alias_or_question_mark, with_values("SELECT ?, ? AS x", &[Value::Int(1), Value::Int(2)]).map(|(n, _)| n.join(",")), Ok("?,x".to_string()));
+case!(an_integer_parameter_in_order_by_is_no_column_position, with_values("SELECT a FROM t ORDER BY ?", &[Value::Int(5)]).is_ok(), true);

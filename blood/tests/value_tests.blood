@@ -97,3 +97,27 @@ test "value: INTs past 53 bits compare exactly" { assert order_word("90071992547
 test "value: the least and the largest INT" { assert order_word("-9223372036854775808", "9223372036854775807") == "less" }
 test "value: INTs past 53 bits hash apart" { assert hash_value(7, val("9007199254740993")) != hash_value(7, val("9007199254740992")) }
 test "value: the least INT prints exactly" { assert show_value(val("-9223372036854775808")) == "-9223372036854775808" }
+test "value: the parameter error has its word" { assert Kind.Parameter.word() == "parameter" }
+test "value: the literal of a value" { assert sql_literal(.Null) == "NULL" && sql_literal(.Int(-12)) == "-12" && sql_literal(.Text("a'b''")) == "'a''b'''''" }
+
+priv fn value_form(v: Value) -> str {
+    let out = std.bytes.Bytes.new()
+    put_value(v, mut out)
+    out.into_str_lossy()
+}
+
+/// The value in value form at the start of `s`, with where it ends, or the error's word.
+priv fn read_form(s: str) -> str {
+    let at: u64 = 0
+    match try read_value(s, mut at) {
+        .Ok(v) => "${value_form(v)}@$at"
+        .Err(e) => e.kind.word()
+    }
+}
+
+test "value: the value form of each value" { assert value_form(.Null) == "N" && value_form(.Int(-9223372036854775808)) == "I-9223372036854775808" && value_form(.Text("ä b\n")) == "T5:ä b\n" }
+test "value: reading the value form" { assert read_form("N x") == "N@1" && read_form("I-42 ") == "I-42@4" && read_form("T3:a\nbc") == "T3:a\nb@6" && read_form("I-9223372036854775808") == "I-9223372036854775808@21" }
+test "value: what is not in the value form fails with storage" {
+    assert read_form("X") == "storage" && read_form("I") == "storage" && read_form("I9223372036854775808") == "storage"
+    assert read_form("T9:ab") == "storage" && read_form("T2ab") == "storage" && read_form("") == "storage"
+}

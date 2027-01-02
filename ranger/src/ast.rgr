@@ -3,8 +3,9 @@ Import "value.rgr"
 
 ; Kinds of expressions, parsed and bound alike. In a bound expression Col is a
 ; place in the row of a query; aggregates and window functions become Col too.
-; User is CURRENT_USER.
-Enum EK ( Const Col Neg Not And Or Arith Cmp IsNull InList InQuery Between Like Case CaseOf Scalar Exists Call Agg Win User )
+; User is CURRENT_USER. Param is a `?`, whose value the statement is run with;
+; bound, it is a Const.
+Enum EK ( Const Col Neg Not And Or Arith Cmp IsNull InList InQuery Between Like Case CaseOf Scalar Exists Call Agg Win User Param )
 
 Enum Op (
   None
@@ -27,6 +28,8 @@ class Expr {
   def over@(optional):Over
   def distinct:boolean false
   def hasElse:boolean false
+  ; a Param: which one of the statement, from 0
+  def slot:int 0
   ; an aggregate or a window function of this very query is inside
   def hasAgg:boolean false
   def hasWin:boolean false
@@ -210,6 +213,11 @@ class Stmt {
   def hasQuery:boolean false
   ; SYNC
   def path:string ""
+  ; the `?` of the statement, counted in its tokens also when it is Bad, and
+  ; where each begins in `source`; whether it begins with CREATE (is kept)
+  def params:int 0
+  def marks:[int]
+  def creates:boolean false
 }
 
 ; What operators and functions are called in a script.

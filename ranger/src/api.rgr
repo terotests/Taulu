@@ -1,0 +1,134 @@
+; The engine as a library: a session on a database, one statement at a time
+; with the values of its `?` given apart from the SQL text, and typed results.
+; The values never become SQL text. `taulu --api` runs it from outside.
+Import "value.rgr"
+Import "engine.rgr"
+
+; What open gives: the session, or the kind of the error for which there is none.
+class Opened {
+  def db@(optional):Db
+  def error:string ""
+}
+
+class Db {
+  def en:Engine
+  def closed:boolean false
+
+  Constructor () {
+    en = (new Engine)
+  }
+
+  ; A session on the database file at `path`, or without a file when `path` is
+  ; "". `user` "" is admin; otherwise the session runs as that user.
+  sfn open:Opened (path:string user:string) {
+    def o:Opened (new Opened)
+    def d:Db (new Db)
+    def e:Engine (unwrap d.en)
+    o.error = (e.start(path user))
+    if (o.error == "") { o.db = d }
+    return o
+  }
+
+  ; Runs one statement with a value for each of its `?`. An error is a result;
+  ; the session goes on as after a failed statement of a script.
+  fn run:Result (sql:string values:[Value]) {
+    if closed { return Result.failed("storage") }
+    def e:Engine (unwrap en)
+    return e.one(sql values)
+  }
+
+  ; Ends the session as the end of a script does. Running after it is `storage`.
+  fn close:void () {
+    if closed { return }
+    closed = true
+    def e:Engine (unwrap en)
+    e.finish()
+  }
+}
+
+; The requests of `taulu --api`: one a line, in the value form of the database
+; file, `<text sql> <value> ...`, and each result in that form too.
+class Api {
+  ; The results of the requests in `input`, run on `db`, one line or more each.
+  sfn serve:string (db:Db input:string) {
+    def out:[string]
+    def n:int (strlen input)
+    def at:int 0
+    while (at < n) {
+      def req:ApiRequest (Api.request(input at n))
+      if req.ok {
+        def r:Result (db.run(req.sql req.values))
+        push out (Api.form(r))
+        at = (req.stop + 1)
+      } {
+        push out "error: syntax"
+        at = (Api.lineEnd(input at n) + 1)
+      }
+    }
+    return (join out "\n")
+  }
+
+  ; The request that begins at unit `at` of `s`, up to its line end.
+  sfn request:ApiRequest (s:string at:int n:int) {
+    def req:ApiRequest (new ApiRequest)
+    def pos:JournalPos (new JournalPos)
+    pos.at = at
+    def q:Value (Engine.readValue(s pos n))
+    if (pos.bad || (q.kind != 2)) { return req }
+    req.sql = q.s
+    while ((pos.at < n) && (Api.code(s pos.at) == 32)) {
+      pos.at = (pos.at + 1)
+      def v:Value (Engine.readValue(s pos n))
+      if pos.bad { return req }
+      push req.values v
+    }
+    if ((pos.at < n) && (Api.code(s pos.at) != 10)) { return req }
+    req.stop = pos.at
+    req.ok = true
+    return req
+  }
+
+  sfn code:int (s:string i:int) {
+    def c:int (charAt s i)
+    return c
+  }
+
+  ; Where the line that unit `at` is on ends: its `\n`, or the end of the text.
+  sfn lineEnd:int (s:string at:int n:int) {
+    def i:int at
+    while ((i < n) && (Api.code(s i) != 10)) {
+      i = (i + 1)
+    }
+    return i
+  }
+
+  ; A result as `--api` prints it: `rows C R`, the names and the rows in the
+  ; value form; the other kinds as a script prints them.
+  sfn form:string (r:Result) {
+    if (r.kind != RK.Rows) { return r.show() }
+    def lines:[string]
+    push lines ("rows " + (to_string (array_length r.names)) + " " + (to_string (array_length r.rows)))
+    def names:[string]
+    for r.names name:string i {
+      push names (Engine.valueForm(Val.text(name)))
+    }
+    push lines (join names " ")
+    for r.rows row:Row j {
+      def cells:[string]
+      for row.v v:Value k {
+        push cells (Engine.valueForm(v))
+      }
+      push lines (join cells " ")
+    }
+    return (join lines "\n")
+  }
+}
+
+; A request line read: whether it is in the form, its statement and values,
+; and the unit where it ends.
+class ApiRequest {
+  def ok:boolean false
+  def sql:string ""
+  def values:[Value]
+  def stop:int 0
+}

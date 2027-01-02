@@ -1,4 +1,4 @@
-//! Reads `input.sql`, runs it and prints the results.
+//! Reads `input.sql`, runs it (a script, or with `--api` requests) and prints the results.
 
 /// A named unit test: what came must be what was expected.
 #[cfg(test)]
@@ -12,6 +12,7 @@ macro_rules! case {
     };
 }
 
+mod api;
 mod ast;
 mod binder;
 mod catalog;
@@ -35,18 +36,20 @@ use std::io::Write;
 const STACK: usize = 1 << 28;
 
 fn main() {
-    let script = match std::fs::read("input.sql") {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+    let input = match std::fs::read("input.sql") {
+        Ok(bytes) => bytes,
         Err(error) => {
             eprintln!("input.sql: {}", error);
             std::process::exit(1);
         }
     };
-    let (mut path, mut user) = (None, None);
+    let (mut path, mut user, mut api) = (None, None, false);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--user" {
             user = args.next();
+        } else if arg == "--api" {
+            api = true;
         } else if path.is_none() {
             path = Some(arg);
         }
@@ -55,12 +58,18 @@ fn main() {
         let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
         // With a file each result is out as soon as it is committed.
         let live = path.is_some();
-        let opened = engine::run_with(&script, path.as_deref(), user.as_deref(), &mut |text| {
-            let _ = stdout.write_all(text.as_bytes());
+        let mut print = |bytes: &[u8]| {
+            let _ = stdout.write_all(bytes);
             if live {
                 let _ = stdout.flush();
             }
-        });
+        };
+        let opened = if api {
+            api::serve(&input, path.as_deref().unwrap_or(""), user.as_deref().unwrap_or(""), &mut print)
+        } else {
+            let script = String::from_utf8_lossy(&input);
+            engine::run_with(&script, path.as_deref(), user.as_deref(), &mut |text| print(text.as_bytes()))
+        };
         let _ = stdout.flush();
         if let Err(kind) = opened {
             let _ = writeln!(stdout, "error: {}", kind);

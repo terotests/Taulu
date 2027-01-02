@@ -70,7 +70,8 @@ struct BoundParts {
 /// `queries`, `sources` and `works` count the places a run needs. Scopes from
 /// `base` and WITH names from `cte_base` are visible. `low` is the lowest level
 /// whose columns the query being checked has used. `access` has the user whose
-/// statement this is and what the policies let through.
+/// statement this is and what the policies let through; `values` are the
+/// values of its parameters.
 pub struct Binder {
     pub queries: int,
     pub sources: int,
@@ -81,6 +82,7 @@ pub struct Binder {
     cte_base: usize,
     low: int,
     access: Rc<Access>,
+    values: Vec<Value>,
 }
 
 fn exprs(list: Vec<Typed>) -> Vec<PExpr> {
@@ -163,7 +165,17 @@ impl Binder {
 
     /// A binder for the statements of a user.
     pub fn of(access: Rc<Access>) -> Binder {
-        Binder { queries: 0, sources: 0, works: 0, scopes: vec![], base: 0, ctes: vec![], cte_base: 0, low: NO_LEVEL, access: access }
+        Binder { queries: 0, sources: 0, works: 0, scopes: vec![], base: 0, ctes: vec![], cte_base: 0, low: NO_LEVEL, access: access, values: vec![] }
+    }
+
+    /// A binder for a statement of a user whose parameters have these values:
+    /// `?` number k stands for the literal of value k.
+    pub fn given(access: Rc<Access>, values: &Vec<Value>) -> Binder {
+        let mut b = Binder::of(access);
+        for v in values.iter() {
+            b.values.push(v.clone());
+        }
+        b
     }
 
     /// The level of the query being checked; the outermost one has 0.
@@ -552,6 +564,7 @@ impl Binder {
         match e {
             Expr::Lit(l) => Ok(literal(&l.v)),
             Expr::Column(c) => self.column(c),
+            Expr::Param(k) => self.param(*k),
             Expr::User => Ok(typed(PExpr::Const(Constant { v: value::text(&self.access.user) }), Ty::Text)),
             Expr::Call(c) => self.call(cat, c),
             Expr::Chain(c) => self.chain(cat, c),
@@ -561,6 +574,14 @@ impl Binder {
             Expr::Agg(a) => self.aggregate(cat, a),
             Expr::Window(w) => self.window(cat, w),
         }
+    }
+
+    /// `parameter` when the statement has no value for it.
+    fn param(&self, k: int) -> Result<Typed, string> {
+        if k < 1 || k > self.values.len() as int {
+            return Err(fail("parameter"));
+        }
+        Ok(literal(&self.values[(k - 1) as usize]))
     }
 
     fn call(&mut self, cat: &Catalog, c: &Call) -> Result<Typed, string> {

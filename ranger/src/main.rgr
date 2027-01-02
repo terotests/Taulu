@@ -1,6 +1,8 @@
 ; Runs input.sql of the current directory, against the database file given as
-; an argument, or in memory without one; as the user after `--user`.
+; an argument, or in memory without one; as the user after `--user`. With
+; `--api` input.sql holds requests of the library interface instead.
 Import "engine.rgr"
+Import "api.rgr"
 
 operators {
   ; Makes the printed text UTF-8 where the target would print it otherwise.
@@ -32,6 +34,7 @@ class Main {
     def en:Engine (new Engine)
     def path:string ""
     def user:string ""
+    def api:boolean false
     def n:int (shell_arg_cnt)
     def i:int 0
     while (i < n) {
@@ -40,9 +43,13 @@ class Main {
         i = (i + 1)
         user = (shell_arg i)
       } {
-        path = a
+        if (a == "--api") { api = true } { path = a }
       }
       i = (i + 1)
+    }
+    if api {
+      Main.requests((unwrap script) path user)
+      return
     }
     def problem:string (en.start(path user))
     if (problem != "") {
@@ -51,6 +58,20 @@ class Main {
       return
     }
     def out:string (en.script((unwrap script)))
+    if (out != "") { print out }
+  }
+
+  ; `--api`: each request of the script run on one session, and its result.
+  sfn requests:void (input:string path:string user:string) {
+    def o:Opened (Db.open(path user))
+    if (o.error != "") {
+      print ("error: " + o.error)
+      exit 1
+      return
+    }
+    def d:Db (unwrap o.db)
+    def out:string (Api.serve(d input))
+    d.close()
     if (out != "") { print out }
   }
 }

@@ -83,6 +83,76 @@ class ChildPlan {
   }
 }
 
+Enum RK ( Ok Count Synced Rows Failed )
+
+; What a statement gives: ok, a count with its word (`inserted`, `updated`,
+; `deleted`), what a SYNC pushed and rejected, rows with the names of their
+; columns, or an error with its kind. A script prints it with show().
+class Result {
+  def kind:RK RK.Ok
+  def word:string ""
+  def count:int 0
+  def pushed:int 0
+  def rejected:int 0
+  def names:[string]
+  def rows:[Row]
+  def error:string ""
+
+  sfn ok:Result () {
+    return (new Result)
+  }
+  sfn counted:Result (word:string n:int) {
+    def r:Result (new Result)
+    r.kind = RK.Count
+    r.word = word
+    r.count = n
+    return r
+  }
+  sfn synced:Result (pushed:int rejected:int) {
+    def r:Result (new Result)
+    r.kind = RK.Synced
+    r.pushed = pushed
+    r.rejected = rejected
+    return r
+  }
+  sfn table:Result (names:[string] rows:[Row]) {
+    def r:Result (new Result)
+    r.kind = RK.Rows
+    r.names = names
+    r.rows = rows
+    return r
+  }
+  sfn failed:Result (kind:string) {
+    def r:Result (new Result)
+    r.kind = RK.Failed
+    r.error = kind
+    return r
+  }
+
+  ; As a script prints it.
+  fn show:string () {
+    switch kind {
+      case RK.Count { return (word + " " + (to_string count)) }
+      case RK.Synced { return ("pushed " + (to_string pushed) + " rejected " + (to_string rejected)) }
+      case RK.Failed { return ("error: " + error) }
+      case RK.Rows {
+        def lines:[string]
+        push lines (join names "|")
+        for rows r:Row i {
+          def cells:[string]
+          for r.v v:Value j {
+            push cells (Val.show(v))
+          }
+          push lines (join cells "|")
+        }
+        push lines ("(" + (to_string (array_length rows)) + " rows)")
+        return (join lines "\n")
+      }
+    }
+    return "ok"
+  }
+}
+
 class Engine {
   def db:Database
   def cat:Catalog
@@ -106,9 +176,14 @@ class Engine {
   ; applying what the file says: CREATE UNIQUE INDEX, CREATE VIEW and who may
   ; run what are not checked again
   def replaying:boolean false
+  ; the values of the `?` of the statement that is running
+  def params:[Value]
 
+  ; (not this.clear(): Ranger's Rust output has no self for a method called in a constructor)
   Constructor () {
-    this.clear()
+    def fresh:Database (new Database)
+    db = fresh
+    cat = fresh.cat
   }
 
   ; An empty database.
@@ -147,8 +222,30 @@ class Engine {
       def following:Stmt (ps.nextStmt())
       st = following
     }
-    this.detach()
+    this.finish()
     return (join out "\n")
+  }
+
+  ; One statement, with or without its `;` and white space or comments around
+  ; it, run with the values of its `?`. None or more than one is `syntax`.
+  fn one:Result (sql:string values:[Value]) {
+    def ps:Parser (new Parser(sql))
+    def st:Stmt (ps.nextStmt())
+    if (st.kind == SK.End) { return Result.failed("syntax") }
+    def more:Stmt (ps.nextStmt())
+    if (more.kind != SK.End) { return Result.failed("syntax") }
+    return this.runWith(st values false)
+  }
+
+  ; Ends the session as the end of a script does: a transaction still open is
+  ; rolled back and leaves nothing in the file, whose lock is let go of.
+  fn finish:void () {
+    if cat.inTransaction {
+      this.rollback()
+      clear txOps
+      clear txSql
+    }
+    this.detach()
   }
 
   ; ---- the database file ----
@@ -290,9 +387,9 @@ class Engine {
     def ps:Parser (new Parser(text))
     def st:Stmt (ps.nextStmt())
     replaying = true
-    def ignored:string (this.execute(st))
+    def ignored:Result (this.execute(st))
     replaying = false
-    if (ignored != "ok") { error = "" }
+    if (ignored.kind != RK.Ok) { error = "" }
   }
 
   ; Appends the ops that the statements in `sql` made as a record, which in a
@@ -323,21 +420,80 @@ class Engine {
 
   ; ---- statements ----
 
+  ; A statement of a script, printed. A `?` has no value there.
   fn statement:string (st:Stmt) {
+    def none:[Value]
+    def r:Result (this.runWith(st none true))
+    return r.show()
+  }
+
+  ; Runs a statement with the values of its `?`; `inScript` when it is one of
+  ; a script, where `?` is not allowed.
+  fn runWith:Result (st:Stmt values:[Value] inScript:boolean) {
     error = ""
-    def text:string ""
+    def problem:string (Engine.paramProblem(st (array_length values) inScript))
+    if (problem != "") { return Result.failed(problem) }
+    if ((st.params > 0) && (st.kind != SK.Bad)) { st.source = (Engine.withLiterals(st.source st.marks values)) }
+    params = values
+    def r:Result (Result.ok())
     if (null? file) {
-      text = (this.execute(st))
+      r = (this.execute(st))
     } {
-      text = (this.stored(st))
+      r = (this.stored(st))
     }
-    if (error != "") { return ("error: " + error) }
-    return text
+    def none:[Value]
+    params = none
+    if (error != "") { return Result.failed(error) }
+    return r
+  }
+
+  ; `parameter` for a `?` in a script or in a statement that is kept, and for
+  ; a count of values other than the count of `?`; after `syntax`, before the
+  ; other kinds. "" when there is none.
+  sfn paramProblem:string (st:Stmt count:int inScript:boolean) {
+    if ((st.kind == SK.Bad) && (st.problem == "syntax")) { return "" }
+    if (st.params != count) { return "parameter" }
+    if (st.params == 0) { return "" }
+    if (inScript || st.creates) { return "parameter" }
+    def k:SK st.kind
+    if ((k == SK.Select) || ((k == SK.Insert) || ((k == SK.Update) || (k == SK.Delete)))) { return "" }
+    if (k == SK.Bad) { return "" }
+    return "parameter"
+  }
+
+  ; The text of a statement with each `?` (at the units in `marks`) as the
+  ; literal of its value.
+  sfn withLiterals:string (text:string marks:[int] values:[Value]) {
+    def out:string ""
+    def at:int 0
+    for marks m:int i {
+      out = (out + (substring text at m) + (Engine.literal((itemAt values i))))
+      at = (m + 1)
+    }
+    return (out + (substring text at (strlen text)))
+  }
+
+  ; NULL, the decimal INT, or the TEXT in quotes with each quote doubled.
+  sfn literal:string (v:Value) {
+    if (v.kind == 1) { return ("" + v.i) }
+    if (v.kind == 2) { return ("'" + (join (strsplit v.s "'") "''") + "'") }
+    return "NULL"
+  }
+
+  ; The value form of the database file (`N`, `I5`, `T3:abc`), for the
+  ; library interface, which speaks it too.
+  sfn valueForm:string (v:Value) {
+    return Journal.value(v)
+  }
+  ; A value in that form at `pos.at` of `s`, before unit `stop`; `pos.bad`
+  ; when there is none.
+  sfn readValue:Value (s:string pos:JournalPos stop:int) {
+    return Journal.parseValue(s pos stop)
   }
 
   ; A statement with the database file: outside a transaction it takes the lock
   ; for its own run, and a change is committed at once.
-  fn stored:string (st:Stmt) {
+  fn stored:Result (st:Stmt) {
     clear stmtOps
     if (st.kind == SK.Bad) { return this.execute(st) }
     def own:boolean (false == cat.inTransaction)
@@ -348,22 +504,22 @@ class Engine {
       if (false == this.lockAndRead(writes)) {
         this.release()
         error = "storage"
-        return ""
+        return Result.ok()
       }
     }
     if tx { return this.storedTransaction(st own) }
     if (own && (st.kind == SK.Sync)) {
-      def done:string (this.sync(st))
+      def done:Result (this.sync(st))
       this.release()
       return done
     }
     if (own && (st.kind == SK.Vacuum)) {
       if (false == this.vacuum()) { error = "storage" }
       this.release()
-      return "ok"
+      return Result.ok()
     }
     if (own && writes) { this.begin() }
-    def text:string (this.execute(st))
+    def text:Result (this.execute(st))
     if (false == own) {
       if (error == "") {
         for stmtOps o:string i {
@@ -387,7 +543,7 @@ class Engine {
     return text
   }
 
-  fn storedTransaction:string (st:Stmt own:boolean) {
+  fn storedTransaction:Result (st:Stmt own:boolean) {
     def sql:string (join txSql "; ")
     def commits:boolean ((st.kind == SK.Commit) && (false == own))
     if commits {
@@ -397,10 +553,10 @@ class Engine {
         clear txSql
         this.release()
         error = "storage"
-        return ""
+        return Result.ok()
       }
     }
-    def text:string (this.transaction(st))
+    def text:Result (this.transaction(st))
     if (error != "") {
       if own { this.release() }
       return text
@@ -418,13 +574,13 @@ class Engine {
   ; SYNC with a server's file, holding the exclusive lock of this one. Other
   ; engines on the two files wait, so the server's is read, tried on and
   ; appended to as one transaction.
-  fn sync:string (st:Stmt) {
+  fn sync:Result (st:Stmt) {
     def server:Engine (new Engine)
     def mine:Copies (unwrap db.copies)
     def empty:boolean (end == headLength)
-    def text:string ""
+    def text:Result (Result.ok())
     error = "storage"
-    if ((st.path == path) || ((mine.id == 0) && (false == empty))) { return "" }
+    if ((st.path == path) || ((mine.id == 0) && (false == empty))) { return Result.ok() }
     if (server.openFile(st.path false)) {
       def theirs:Copies (unwrap server.db.copies)
       if (theirs.id == 0) { text = (this.exchange(server)) }
@@ -435,13 +591,13 @@ class Engine {
 
   ; Appends to the server first: a copy that stops before its snapshot is whole
   ; pushes again, and the server knows what it has decided.
-  fn exchange:string (server:Engine) {
+  fn exchange:Result (server:Engine) {
     def f:Vfs (unwrap file)
     def mine:Copies (unwrap db.copies)
     def text:string ""
     if (mine.pending > 0) {
       text = (f.readAt(mine.start (end - mine.start)))
-      if (text == "") { return "" }
+      if (text == "") { return Result.ok() }
     }
     def sdb:Database (unwrap server.db)
     def b:Binder (new Binder((unwrap sdb.cat)))
@@ -450,19 +606,19 @@ class Engine {
       if ((array_length t.checks) > 0) { sdb.checks.put(t.name b.checks(t)) }
     }
     def x:Exchange (Sync.exchange(sdb mine user text))
-    if (x.error != "") { return "" }
+    if (x.error != "") { return Result.ok() }
     if (x.serverRecords != "") {
       def theirs:Vfs (unwrap server.file)
-      if (Journal.appendRecords(theirs server.end x.serverRecords) < 0) { return "" }
+      if (Journal.appendRecords(theirs server.end x.serverRecords) < 0) { return Result.ok() }
     }
-    if (Journal.append(f end x.snapshot) < 0) { return "" }
+    if (Journal.append(f end x.snapshot) < 0) { return Result.ok() }
     if (false == this.catchUp()) {
       error = "storage"
-      return ""
+      return Result.ok()
     }
     this.tidy()
     error = ""
-    return ("pushed " + (to_string x.accepted) + " rejected " + (to_string x.rejected))
+    return Result.synced(x.accepted x.rejected)
   }
 
   ; ---- VACUUM ----
@@ -642,20 +798,21 @@ class Engine {
     return true
   }
 
-  fn execute:string (st:Stmt) {
+  fn execute:Result (st:Stmt) {
     def c:Catalog (unwrap cat)
     def copies:Copies (unwrap db.copies)
     if ((false == replaying) && (false == Security.mayRun(user (copies.id > 0) st.kind))) {
       error = "permission"
-      return ""
+      return Result.ok()
     }
     def b:Binder (new Binder(c))
+    b.params = params
     def sec:Security (unwrap db.sec)
     b.rules = (sec.accessOf(user))
     switch st.kind {
       case SK.Bad {
         error = st.problem
-        return ""
+        return Result.ok()
       }
       case SK.Select { return this.select(st b) }
       case SK.Insert { return this.insertRows(st b) }
@@ -669,7 +826,7 @@ class Engine {
           c.addTable(t)
           this.logQuery(st)
         }
-        return "ok"
+        return Result.ok()
       }
       case SK.CreateView {
         def v:View (b.createView(st (false == replaying)))
@@ -678,7 +835,7 @@ class Engine {
           c.addView(v)
           this.logQuery(st)
         }
-        return "ok"
+        return Result.ok()
       }
       case SK.CreateIndex { return this.createIndex(st b) }
       case SK.DropTable { return this.drop(st b) }
@@ -692,20 +849,20 @@ class Engine {
       case SK.Vacuum {
         ; with a file and outside a transaction it does not come here
         if cat.inTransaction { error = "transaction" }
-        return "ok"
+        return Result.ok()
       }
       case SK.Sync {
         ; with a file and outside a transaction it does not come here
         error = "transaction"
         if (null? file) { error = "storage" }
-        return ""
+        return Result.ok()
       }
     }
     return this.transaction(st)
   }
 
   ; CREATE ROLE, USER and POLICY, and DROP POLICY
-  fn declare:string (st:Stmt b:Binder) {
+  fn declare:Result (st:Stmt b:Binder) {
     def sec:Security (unwrap db.sec)
     def seq:int (cat.nextSeq())
     switch st.kind {
@@ -719,19 +876,19 @@ class Engine {
       }
     }
     if (error == "") { this.logQuery(st) }
-    return "ok"
+    return Result.ok()
   }
 
-  fn setUser:string (st:Stmt) {
+  fn setUser:Result (st:Stmt) {
     if cat.inTransaction {
       error = "transaction"
-      return ""
+      return Result.ok()
     }
     user = st.name
-    return "ok"
+    return Result.ok()
   }
 
-  fn drop:string (st:Stmt b:Binder) {
+  fn drop:Result (st:Stmt b:Binder) {
     b.drop(st)
     error = b.error
     if (error == "") {
@@ -742,66 +899,56 @@ class Engine {
       cat.drop(st.name)
       this.logQuery(st)
     }
-    return "ok"
+    return Result.ok()
   }
 
-  fn createIndex:string (st:Stmt b:Binder) {
+  fn createIndex:Result (st:Stmt b:Binder) {
     def ix:Index (b.createIndex(st))
     error = b.error
-    if (error != "") { return "ok" }
+    if (error != "") { return Result.ok() }
     def home:Entry (cat.find(ix.table))
     def t:Table (unwrap home.table)
     if (false == cat.addIndex(t ix (false == replaying))) {
       error = "constraint"
-      return ""
+      return Result.ok()
     }
     this.logQuery(st)
-    return "ok"
+    return Result.ok()
   }
 
-  fn transaction:string (st:Stmt) {
+  fn transaction:Result (st:Stmt) {
     def wanted:boolean (st.kind != SK.Begin)
     if (cat.inTransaction != wanted) {
       error = "transaction"
-      return ""
+      return Result.ok()
     }
     switch st.kind {
       case SK.Begin { this.begin() }
       case SK.Commit { cat.commit() }
       case SK.Rollback { this.rollback() }
     }
-    return "ok"
+    return Result.ok()
   }
 
-  fn select:string (st:Stmt b:Binder) {
+  fn select:Result (st:Stmt b:Binder) {
     def none@(optional):Env
     def noScope@(optional):Scope
     def noCtes@(optional):CteDef
     def q:Query (unwrap st.query)
     def plan:QueryPlan (b.query(q noScope noCtes))
     error = b.error
-    if (error != "") { return "" }
+    if (error != "") { return Result.ok() }
     def rn:Run (new Run(user))
     def rows:[Row] (Exec.query(rn plan none -1))
     error = rn.error
-    if (error != "") { return "" }
-    def lines:[string]
-    push lines (join plan.names "|")
-    for rows r:Row i {
-      def cells:[string]
-      for r.v v:Value j {
-        push cells (Val.show(v))
-      }
-      push lines (join cells "|")
-    }
-    push lines ("(" + (to_string (array_length rows)) + " rows)")
-    return (join lines "\n")
+    if (error != "") { return Result.ok() }
+    return Result.table(plan.names rows)
   }
 
-  fn insertRows:string (st:Stmt b:Binder) {
+  fn insertRows:Result (st:Stmt b:Binder) {
     def ip:InsertPlan (b.insert(st))
     error = b.error
-    if (error != "") { return "" }
+    if (error != "") { return Result.ok() }
     def rn:Run (new Run(user))
     def t:Table (unwrap ip.table)
     def fresh:[Row]
@@ -824,16 +971,16 @@ class Engine {
       }
     }
     error = rn.error
-    if (error != "") { return "" }
+    if (error != "") { return Result.ok() }
     if (false == Security.mayAdd(rn ip.access fresh)) {
       error = "permission"
-      return ""
+      return Result.ok()
     }
     def mark:int (this.watch())
     def ok:boolean (cat.insert(t fresh))
     def none:[Step]
-    if (false == this.settle(ok none rn b mark)) { return "" }
-    return ("inserted " + (to_string (array_length fresh)))
+    if (false == this.settle(ok none rn b mark)) { return Result.ok() }
+    return Result.counted("inserted" (array_length fresh))
   }
 
   ; A row with the values at their places and defaults elsewhere.
@@ -849,16 +996,16 @@ class Engine {
   }
 
   ; UPDATE and DELETE
-  fn change:string (st:Stmt b:Binder) {
+  fn change:Result (st:Stmt b:Binder) {
     def cp:ChangePlan (b.change(st))
     error = b.error
-    if (error != "") { return "" }
+    if (error != "") { return Result.ok() }
     def none@(optional):Env
     def rn:Run (new Run(user))
     def t:Table (unwrap cp.table)
     def sp:SelectPlan (unwrap cp.rows)
     def rows:[Row] (Exec.source(rn sp none -1))
-    def count:string (to_string (array_length rows))
+    def count:int (array_length rows)
     def steps:[Step]
     def first:Step (new Step)
     first.table = t
@@ -871,7 +1018,7 @@ class Engine {
         first.gone = rows
         this.settle(true steps rn b at)
       }
-      return ("deleted " + count)
+      return Result.counted("deleted" count)
     }
     def fresh:[Row]
     for rows r:Row i {
@@ -886,10 +1033,10 @@ class Engine {
       push fresh made
     }
     error = rn.error
-    if (error != "") { return "" }
+    if (error != "") { return Result.ok() }
     if (false == Security.mayAdd(rn cp.access fresh)) {
       error = "permission"
-      return ""
+      return Result.ok()
     }
     for rows old:Row k2 {
       def copy:Row (new Row)
@@ -899,7 +1046,7 @@ class Engine {
     first.moved = rows
     def mark:int (this.watch())
     def ok:boolean (cat.update(t rows fresh))
-    if (false == this.settle(ok steps rn b mark)) { return "" }
-    return ("updated " + count)
+    if (false == this.settle(ok steps rn b mark)) { return Result.ok() }
+    return Result.counted("updated" count)
   }
 }

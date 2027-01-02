@@ -442,7 +442,7 @@ test "engine: a commit into a replaced file goes into the new one" {
         let out = std.bytes.Bytes.new()
         let p = Parser.new("INSERT INTO t VALUES (5);")
         let .Some(s) = next_statement(mut p)? else { fail SqlError { kind: .Syntax } }
-        perform_stored(s, p, mut store, mut db, mut out)
+        print_outcome(perform_stored(s, p, [], mut store, mut db), mut out)
         store.file.close()
         assert out.into_str_lossy() == "inserted 1\n" && run_file("SELECT a FROM t ORDER BY a;", path)? == "a\n2\n5\n(2 rows)\n"
     }
@@ -463,4 +463,81 @@ test "engine: a file is not made compact before it passes 1 MiB" {
     let script = "CREATE TABLE t (a INT);"
     for _ in 0..100 { script.push("INSERT INTO t VALUES (1); DELETE FROM t;") }
     provide { std.sys.Host } { assert file_after([script]).starts_with("taulu 1\n") }
+}
+test "engine: a ? in a script is a parameter error, and the next statement runs" { assert printed("SELECT ?; INSERT INTO nope VALUES (?); SELECT 1 x;") == "error: parameter/error: parameter/x/1/(1 rows)" }
+test "engine: a parameter error comes before permission" { assert printed("SET USER bob; CREATE VIEW v AS SELECT ?; CREATE VIEW v AS SELECT 1;") == "ok/error: parameter/error: permission" }
+test "engine: a script without ? prints as before, ? in texts and comments included" { assert printed("SELECT '?' q; -- ?\nSELECT 1 AS n;") == "q/?/(1 rows)/n/1/(1 rows)" }
+
+/// What the outcome prints as.
+priv fn outcome_text(o: Outcome) -> str {
+    let out = std.bytes.Bytes.new()
+    print_outcome(o, mut out)
+    out.into_str_lossy()
+}
+
+test "engine: every outcome prints as a script prints it" {
+    assert outcome_text(.Done) == "ok\n" && outcome_text(.Count { word: "deleted", n: 3 }) == "deleted 3\n"
+    assert outcome_text(.Synced { pushed: 1, rejected: 2 }) == "pushed 1 rejected 2\n" && outcome_text(.Failed(.Parameter)) == "error: parameter\n"
+    assert outcome_text(.Rows { names: ["a", "?"], rows: [[.Int(1), .Null], [.Int(-2), .Text("x")]] }) == "a|?\n1|NULL\n-2|x\n(2 rows)\n"
+}
+
+/// Runs each statement of `script`, the `k`-th with the values `values[k]`, in one session in memory.
+priv fn session_outcomes(script: str, values: Vec<Vec<Value>>) -> str needs { std.sys.Fs } {
+    let session = Session.memory("admin")
+    let p = Parser.new(script)
+    let out = std.bytes.Bytes.new()
+    let k: u64 = 0
+    loop {
+        p.given = if k < values.len() { values[k].len() } else { 0 }
+        let given: Vec<Value> = if k < values.len() { values[k].clone() } else { [] }
+        k += 1
+        let outcome: Outcome = match try next_statement(mut p) {
+            .Ok(s) => {
+                let .Some(statement) = s else { break }
+                session.perform(statement, p, given)
+            }
+            .Err(e) => .Failed(e.kind)
+        }
+        print_outcome(outcome, mut out)
+    }
+    session.close()
+    std.text.join(out.into_str_lossy().trim().split("\n"), "/")
+}
+
+test "engine: a session runs statements with the values of their ?" {
+    provide { std.sys.Host } {
+        let got = session_outcomes("CREATE TABLE t (a INT, b TEXT); INSERT INTO t VALUES (?, ?); SELECT b FROM t WHERE a = ?;", [[], [.Int(1), .Text("x")], [.Int(1)]])
+        assert got == "ok/inserted 1/b/x/(1 rows)"
+    }
+}
+test "engine: a session keeps its transaction between statements" {
+    provide { std.sys.Host } {
+        assert session_outcomes("CREATE TABLE t (a INT); BEGIN; INSERT INTO t VALUES (1); ROLLBACK; SELECT COUNT(*) FROM t;", []) == "ok/ok/inserted 1/ok/?/0/(1 rows)"
+    }
+}
+test "engine: a closed session runs nothing" {
+    provide { std.sys.Host } {
+        let session = Session.memory("")
+        session.close()
+        let p = Parser.new("SELECT 1;")
+        let .Some(s) = next_statement(mut p)? else { fail SqlError { kind: .Syntax } }
+        assert session.perform(s, p, []).failed()
+    }
+}
+test "engine: a local copy keeps the statement with the literals of its values" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let server = dir.join("server.taulu")?
+        let local = dir.join("local.taulu")?
+        let _ = run_file("CREATE TABLE t (a INT, b TEXT); CREATE ROLE r; CREATE USER al ROLE r; CREATE POLICY p ON t TO r USING (1);", server)?
+        let _ = run_file("SYNC '$server';", local, .Some("al"))?
+        let session = Session.open(local, .None)?
+        let p = Parser.new("INSERT INTO t VALUES (?, ?) ;")
+        p.given = 2
+        let .Some(s) = next_statement(mut p)? else { fail SqlError { kind: .Syntax } }
+        let _ = session.perform(s, p, [.Int(-1), .Text("o'k")])
+        session.close()
+        assert run_file("SELECT sql FROM taulu_pending;", local)? == "sql\nINSERT INTO t VALUES (-1, 'o''k') \n(1 rows)\n"
+    }
 }

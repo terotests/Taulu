@@ -21,6 +21,9 @@ pub enum Error {
     Permission,
     /// An INT literal or result outside the 64 bits.
     Overflow,
+    /// A `?` where none may stand, or a count of values that differs from the
+    /// count of `?`.
+    Parameter,
 }
 
 impl fmt::Display for Error {
@@ -38,6 +41,7 @@ impl fmt::Display for Error {
             Error::Storage => "storage",
             Error::Permission => "permission",
             Error::Overflow => "overflow",
+            Error::Parameter => "parameter",
         })
     }
 }
@@ -87,6 +91,67 @@ impl fmt::Display for Value {
             Value::Int(i) => write!(f, "{}", i),
             Value::Text(t) => f.write_str(t),
         }
+    }
+}
+
+/// The value form of the database file and of `--api`: `N`, `I<decimal>`
+/// (with `-` when negative) or `T<n>:<n bytes>`.
+pub fn write_form(out: &mut Vec<u8>, value: &Value) {
+    match value {
+        Value::Null => out.push(b'N'),
+        Value::Int(i) => out.extend_from_slice(format!("I{}", i).as_bytes()),
+        Value::Text(t) => {
+            out.extend_from_slice(format!("T{}:", t.len()).as_bytes());
+            out.extend_from_slice(t.as_bytes());
+        }
+    }
+}
+
+/// A decimal number at `at`; moves `at` behind it.
+pub fn number(bytes: &[u8], at: &mut usize) -> Option<u64> {
+    let start = *at;
+    let mut n: u64 = 0;
+    while let Some(d) = bytes.get(*at).filter(|b| b.is_ascii_digit()) {
+        n = n.checked_mul(10)?.checked_add((d - b'0') as u64)?;
+        *at += 1;
+    }
+    (*at > start).then_some(n)
+}
+
+/// The byte at `at` if it is `byte`; moves `at` behind it.
+pub fn expect(bytes: &[u8], at: &mut usize, byte: u8) -> Option<()> {
+    (bytes.get(*at) == Some(&byte)).then(|| *at += 1)
+}
+
+/// A value in the value form at `at`; moves `at` behind it.
+pub fn read_form(bytes: &[u8], at: &mut usize) -> Option<Value> {
+    let kind = *bytes.get(*at)?;
+    *at += 1;
+    match kind {
+        b'N' => Some(Value::Null),
+        b'I' => {
+            let negative = expect(bytes, at, b'-').is_some();
+            let n = number(bytes, at)? as i128;
+            Some(Value::Int(i64::try_from(if negative { -n } else { n }).ok()?))
+        }
+        b'T' => {
+            let length = number(bytes, at)? as usize;
+            expect(bytes, at, b':')?;
+            let text = bytes.get(*at..at.checked_add(length)?)?;
+            *at += length;
+            Some(Value::Text(Rc::from(String::from_utf8_lossy(text).as_ref())))
+        }
+        _ => None,
+    }
+}
+
+/// The SQL literal of a value: `NULL`, the decimal INT (with `-` when negative), or
+/// the TEXT between single quotes with each `'` doubled.
+pub fn literal(value: &Value) -> String {
+    match value {
+        Value::Null => "NULL".to_string(),
+        Value::Int(i) => i.to_string(),
+        Value::Text(t) => format!("'{}'", t.replace('\'', "''")),
     }
 }
 

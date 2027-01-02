@@ -69,7 +69,43 @@ class BinderTest {
     BinderTest.is(t "SELECT id FROM t ORDER BY 9223372036854775807" "arity")
   }
 
+  ; A query bound with the values of its `?`: its error, or its column types.
+  sfn bound:string (sql:string values:[Value]) {
+    def f:Fixture (BinderTest.fixture())
+    def b:Binder (new Binder((unwrap f.cat)))
+    b.params = values
+    def st:Stmt (Fixture.parse(sql))
+    def none@(optional):Scope
+    def noCtes@(optional):CteDef
+    def p:QueryPlan (b.query((unwrap st.query) none noCtes))
+    if (b.error != "") { return b.error }
+    def out:[string]
+    for p.types n:int i {
+      push out (to_string n)
+    }
+    return ((join out "|") + " " + (join p.names "|"))
+  }
+
+  sfn params:void (t:Check) {
+    def one:[Value]
+    push one (Val.int(1))
+    def text:[Value]
+    push text (Val.text("a"))
+    def nul:[Value]
+    push nul (Val.nul())
+    t.equal("an INT parameter is an INT" BinderTest.bound("SELECT ?" one) "1 ?")
+    t.equal("a TEXT parameter is a TEXT" BinderTest.bound("SELECT ?" text) "2 ?")
+    t.equal("a NULL parameter is untyped, as the literal NULL" BinderTest.bound("SELECT ?" nul) "0 ?")
+    t.equal("a parameter keeps its alias" BinderTest.bound("SELECT ? AS x" one) "1 x")
+    t.equal("a TEXT parameter in arithmetic is a type error" BinderTest.bound("SELECT ? + 1" text) "type")
+    t.equal("a parameter compared with another type is a type error" BinderTest.bound("SELECT id FROM t WHERE s = ?" one) "type")
+    t.equal("a NULL parameter fits everywhere" BinderTest.bound("SELECT id FROM t WHERE s = ? AND id = ?" ([] _:Value ((Val.nul()) (Val.nul())))) "1 id")
+    t.equal("a parameter in ORDER BY is not a position" BinderTest.bound("SELECT id FROM t ORDER BY ?" ([] _:Value ((Val.int(5))))) "1 id")
+    t.equal("a parameter in a subquery is bound too" BinderTest.bound("SELECT (SELECT ? FROM t) || 'x'" one) "2 ?")
+  }
+
   sfn all:void (t:Check) {
+    BinderTest.params(t)
     BinderTest.positions(t)
     BinderTest.recursion(t)
     BinderTest.outputs(t)

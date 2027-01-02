@@ -23,3 +23,5 @@ jobs:
       - run: python3 tests/storage.py -n 10
       - run: python3 tests/security.py -n 10
       - run: python3 tests/sync.py -n 2 --steps 30
+      - run: python3 tests/vacuum.py -n 2 --steps 30
+      - run: python3 tests/params.py -n 10

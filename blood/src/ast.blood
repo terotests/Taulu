@@ -25,6 +25,9 @@ pub const FAR: i64 = 1_000_000_000_000_000
 
 pub enum Ex {
     Lit(Value)
+    /// `?`: the value given apart from the SQL text; the parameters of a statement are numbered
+    /// 0, 1, … from left to right.
+    Param(u64)
     CurrentUser
     Col { table: str, name: str }
     Neg(Ex)
@@ -126,6 +129,15 @@ pub enum Statement {
     Select(Query)
 }
 
+/// Whether the statement is kept (in the database file, as a view, a table or a policy), where a
+/// `?` cannot stand.
+pub fn is_kept(s: Statement) -> bool {
+    match s {
+        .CreateTable { .. } | .CreateView { .. } | .CreateIndex { .. } | .CreatePolicy { .. } => true
+        _ => false
+    }
+}
+
 /// The scalar function of a name.
 pub fn scalar_func(w: str) -> Option<Func> {
     match w {
@@ -169,7 +181,7 @@ priv fn count_in(list: Vec<Ex>, windows: bool) -> u64 {
 /// How many aggregates `e` has outside its subqueries; `windows` counts the window functions too.
 pub fn count_aggregates(e: Ex, windows: bool) -> u64 {
     match e {
-        .Lit(_) | .CurrentUser | .Col { .. } | .Scalar(_) | .Exists(_) => 0
+        .Lit(_) | .Param(_) | .CurrentUser | .Col { .. } | .Scalar(_) | .Exists(_) => 0
         .Neg(a) | .Not(a) | .IsNull(a) => count_aggregates(a, windows)
         .Bin { a, b, .. } => count_aggregates(a, windows) + count_aggregates(b, windows)
         .InList { e: a, list } => count_aggregates(a, windows) + count_in(list, windows)
@@ -195,7 +207,7 @@ priv fn any_subquery(list: Vec<Ex>) -> bool { list.any { e => has_subquery(e) } 
 /// Whether a query stands anywhere in `e`.
 pub fn has_subquery(e: Ex) -> bool {
     match e {
-        .Lit(_) | .CurrentUser | .Col { .. } => false
+        .Lit(_) | .Param(_) | .CurrentUser | .Col { .. } => false
         .Scalar(_) | .Exists(_) | .InQuery { .. } => true
         .Neg(a) | .Not(a) | .IsNull(a) => has_subquery(a)
         .Bin { a, b, .. } => has_subquery(a) || has_subquery(b)

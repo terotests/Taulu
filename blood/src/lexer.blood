@@ -119,7 +119,7 @@ pub fn scan(script: str, mut spans: Vec<u64>) -> Vec<Tok> {
                 i += 2
             } else {
                 let known = match c {
-                    '(' | ')' | ',' | ';' | '.' | '*' | '/' | '%' | '+' | '-' | '=' | '<' | '>' => true
+                    '(' | ')' | ',' | ';' | '.' | '*' | '/' | '%' | '+' | '-' | '=' | '<' | '>' | '?' => true
                     _ => false
                 }
                 out.push(if known { .Sym(slice_text(src, i, i + 1)) } else { .Bad })

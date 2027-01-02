@@ -35,6 +35,8 @@ pub struct Binder {
     /// How many names were found in enclosing queries, and how many subqueries used as values.
     outer_hits: u64
     scalars: u64
+    /// The values of the statement's `?`, in order.
+    params: Vec<Value>
 }
 
 pub struct SelectOut { plan: SelectPlan, cols: Vec<ColInfo>, order: Vec<SortKey> }
@@ -53,7 +55,7 @@ pub fn Scope.new() -> Scope {
 pub fn Binder.new() -> Binder {
     Binder {
         scopes: [], ctes: [], scope_floor: 0, cte_floor: 0,
-        common: Common { temps: [], subs: 0, scans: 0 }, lowest: NOWHERE, outer_hits: 0, scalars: 0,
+        common: Common { temps: [], subs: 0, scans: 0 }, lowest: NOWHERE, outer_hits: 0, scalars: 0, params: [],
     }
 }
 
@@ -130,15 +132,22 @@ priv fn bind_alike(mut b: Binder, db: Catalog, list: Vec<Ex>, ty: Ty) -> (Vec<Ex
     (out, all)
 }
 
+priv fn literal(v: Value) -> (Expr, Ty) {
+    let ty: Ty = match v {
+        .Null => .Untyped
+        .Int(_) => .Int
+        .Text(_) => .Text
+    }
+    (Expr.Lit(v.clone()), ty)
+}
+
 pub fn bind_expr(mut b: Binder, db: Catalog, e: Ex) -> (Expr, Ty) fails { SqlError } {
     match e {
-        .Lit(v) => {
-            let ty: Ty = match v {
-                .Null => .Untyped
-                .Int(_) => .Int
-                .Text(_) => .Text
-            }
-            (Expr.Lit(v.clone()), ty)
+        .Lit(v) => literal(v)
+        // A parameter is what the literal of its value would be.
+        .Param(k) => {
+            let .Some(v) = b.params.get_view(k) else { fail bad(.Parameter) }
+            literal(v)
         }
         .CurrentUser => (Expr.Lit(.Text(db.user.clone())), Ty.Text)
         .Col { table, name } => resolve(mut b, table, name)?

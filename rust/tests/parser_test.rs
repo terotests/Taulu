@@ -7,6 +7,7 @@ fn show(e: &Expr) -> String {
     match e {
         Expr::Literal(Value::Text(t)) => format!("'{}'", t),
         Expr::Literal(v) => v.to_string(),
+        Expr::Param(v) => format!("?{}", v),
         Expr::CurrentUser => "user".to_string(),
         Expr::Column(None, c) => c.clone(),
         Expr::Column(Some(t), c) => format!("{}.{}", t, c),
@@ -209,7 +210,7 @@ case!(
         "SELECT a FROM t JOIN u", "SELECT a FROM t LEFT u ON 1", "SELECT a FROM t CROSS JOIN u ON 1",
         "SELECT a WHERE", "SELECT a LIMIT b", "SELECT a OFFSET 1", "SELECT a ORDER a", "SELECT a UNION",
         "(SELECT 1)", "SELECT 1 ORDER BY 1 UNION SELECT 2", "SELECT (1", "SELECT 1)", "SELECT +1", "SELECT 1 2",
-        "WITH a AS SELECT 1 SELECT 2", "SELECT 1 UNION WITH a AS (SELECT 1) SELECT 2", "SELECT ?"]),
+        "WITH a AS SELECT 1 SELECT 2", "SELECT 1 UNION WITH a AS (SELECT 1) SELECT 2", "SELECT #"]),
     none()
 );
 case!(group_by_takes_columns_only, accepted(&["SELECT 1 FROM t GROUP BY 1", "SELECT 1 FROM t GROUP BY a + 1"]), none());
@@ -417,3 +418,88 @@ case!(constraint_syntax_errors, accepted(&[
     "CREATE TABLE t (a INT,)",
 ]), none());
 case!(the_new_keywords_are_no_names, accepted(&["CREATE TABLE no (a INT)", "SELECT 1 AS cascade", "SELECT check FROM t", "CREATE TABLE t (action INT)", "SELECT restrict, foreign, references FROM t"]), none());
+
+// Parameters
+fn with_values(sql: &str, values: &[Value]) -> Result<Statement, Error> {
+    Parser::with_values(sql, values.to_vec()).next_statement().unwrap_or(Err(Error::Syntax))
+}
+
+fn param_expr(text: &str, values: &[Value]) -> String {
+    match with_values(&format!("SELECT {}", text), values) {
+        Ok(Statement::Query(q)) => match &q.first.items[..] {
+            [Item::Expr(e, None)] => show(e),
+            other => panic!("{}: expected one expression, came {:?}", text, other),
+        },
+        Err(kind) => kind.to_string(),
+        other => panic!("{}: expected a query, came {:?}", text, other),
+    }
+}
+
+fn parameter_errors(list: &[(&str, usize)]) -> Vec<String> {
+    let values = |n: usize| vec![Value::Int(1); n];
+    let failing = list.iter().filter(|(sql, n)| with_values(sql, &values(*n)) != Err(Error::Parameter));
+    failing.map(|(sql, n)| format!("{} with {} values", sql, n)).collect()
+}
+
+case!(parameters_take_their_values_from_left_to_right, param_expr("? - ? || ?", &[Value::Int(1), Value::text("x"), Value::Null]), "(?1 Sub (?x Concat ?NULL))");
+case!(a_parameter_binds_as_a_literal_does, param_expr("-? * ?", &[Value::Int(2), Value::Int(3)]), "((-?2) Mul ?3)");
+case!(
+    a_parameter_stands_wherever_an_expression_does,
+    [
+        "SELECT ? FROM t WHERE a = ? GROUP BY a HAVING COUNT(*) > ? ORDER BY ?",
+        "SELECT * FROM t JOIN u ON t.a = ? WHERE b IN (?, ?) AND c BETWEEN ? AND ? AND d LIKE ?",
+        "SELECT CASE ? WHEN ? THEN ? ELSE ? END, SUBSTR(?, ?, ?), (SELECT ?), EXISTS (SELECT ? FROM t)",
+        "INSERT INTO t VALUES (?, ?)",
+        "UPDATE t SET a = ? WHERE b = ?",
+        "DELETE FROM t WHERE a IN (SELECT ? FROM u)",
+        "WITH x AS (SELECT ? AS n) SELECT n FROM x",
+        "SELECT LAG(a, 1, ?) OVER (PARTITION BY ? ORDER BY ?) FROM t",
+    ]
+    .iter()
+    .filter(|sql| {
+        let count = sql.matches('?').count();
+        with_values(sql, &vec![Value::Int(1); count]).is_err()
+    })
+    .count(),
+    0
+);
+case!(
+    a_parameter_where_a_literal_or_a_name_is_asked_is_a_syntax_error,
+    [
+        "SELECT 1 LIMIT ?", "SELECT 1 LIMIT 1 OFFSET ?", "CREATE TABLE t (a INT DEFAULT ?)",
+        "SELECT NTILE(?) OVER () FROM t", "SELECT LAG(a, ?) OVER () FROM t", "SYNC ?",
+        "SELECT a FROM ?", "SELECT a AS ? FROM t", "UPDATE t SET ? = 1", "SELECT a FROM t GROUP BY ?",
+        "SELECT SUM(a) OVER (ROWS BETWEEN ? PRECEDING AND CURRENT ROW) FROM t", "SET USER ?",
+    ]
+    .iter()
+    .filter(|sql| with_values(sql, &[Value::Int(1)]) != Err(Error::Syntax))
+    .count(),
+    0
+);
+case!(
+    a_parameter_in_a_kept_statement_is_a_parameter_error,
+    parameter_errors(&[
+        ("CREATE VIEW v AS SELECT ?", 1),
+        ("CREATE TABLE t (a INT CHECK (a > ?))", 1),
+        ("CREATE POLICY p ON t TO r USING (a = ?)", 1),
+    ]),
+    none()
+);
+case!(a_parameter_in_a_script_is_a_parameter_error, parse("SELECT ?"), Err(Error::Parameter));
+case!(
+    a_count_of_values_other_than_the_count_of_parameters_is_a_parameter_error,
+    parameter_errors(&[("SELECT ?", 0), ("SELECT ?", 2), ("SELECT 1", 1), ("SELECT ?, ?", 1)]),
+    none()
+);
+case!(a_syntax_error_comes_before_a_parameter_error, with_values("SELECT ? FROM", &[]), Err(Error::Syntax));
+case!(
+    the_source_of_a_statement_has_the_literals_of_its_values,
+    {
+        let values = vec![Value::Int(-5), Value::text("it's"), Value::Null];
+        let mut parser = Parser::with_values("UPDATE t SET a = ?, b = ? WHERE c IS ? ;", values);
+        let _ = parser.next_statement();
+        parser.statement_source()
+    },
+    "UPDATE t SET a = -5, b = 'it''s' WHERE c IS NULL "
+);
+case!(statements_that_are_not_empty_are_counted, Parser::new(";; SELECT 1; ;SELECT 'a;b' -- ;x\n;").count_statements(), 2);

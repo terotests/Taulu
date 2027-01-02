@@ -102,22 +102,6 @@ pub fn checksum(b: [u8]) -> u64 {
     check
 }
 
-priv fn put_value(v: Value, mut out: std.bytes.Bytes) {
-    match v {
-        .Null => out.push_byte('N')
-        .Int(i) => {
-            out.push_byte('I')
-            out.push_i64(i)
-        }
-        .Text(t) => {
-            out.push_byte('T')
-            out.push_u64(t.len())
-            out.push_byte(':')
-            out.push_str(t)
-        }
-    }
-}
-
 pub fn put_row(sign: u8, table: str, row: Vec<Value>, mut out: std.bytes.Bytes) {
     out.push_byte(sign)
     out.push_byte(' ')
@@ -195,40 +179,9 @@ priv fn Reader.takes(mut r: Reader, b: [u8], c: u8) -> bool {
 }
 
 /// A decimal number; `None` when there is no digit.
-priv fn Reader.number(mut r: Reader, b: [u8]) -> Option<u64> {
-    let from = r.at
-    let n: u64 = 0
-    while r.at < b.len() && b[r.at] >= '0' && b[r.at] <= '9' && r.at - from < 19 {
-        n = n * 10 + (b[r.at] - '0').to_u64()
-        r.at += 1
-    }
-    if r.at == from { .None } else { .Some(n) }
-}
+priv fn Reader.number(mut r: Reader, b: [u8]) -> Option<u64> { read_digits(b, mut r.at) }
 
-priv fn Reader.value(mut r: Reader, b: [u8]) -> Value fails { SqlError } {
-    match r.byte(b)? {
-        'N' => .Null
-        'I' => {
-            let negative = r.at < b.len() && b[r.at] == '-'
-            if negative { r.at += 1 }
-            let .Some(n) = r.number(b) else { fail storage_error() }
-            // 2^63 is an INT only as the least one; negated in u64, which cannot overflow.
-            let most: u64 = 1 << 63
-            if n > most || n == most && !negative { fail storage_error() }
-            let zero: u64 = 0
-            .Int(if negative { zero.wrapping_sub(n).cast_signed() } else { n.cast_signed() })
-        }
-        'T' => {
-            let .Some(n) = r.number(b) else { fail storage_error() }
-            r.expect(b, ':')?
-            if n > b.len() - r.at { fail storage_error() }
-            let text = std.text.from_utf8_slice(b[r.at..r.at + n]) catch { std.Malformed { .. } => fail storage_error() }
-            r.at += n
-            .Text(text)
-        }
-        _ => fail storage_error()
-    }
-}
+priv fn Reader.value(mut r: Reader, b: [u8]) -> Value fails { SqlError } { read_value(b, mut r.at)? }
 
 priv fn Reader.int(mut r: Reader, b: [u8]) -> i64 fails { SqlError } {
     let .Int(n) = r.value(b)? else { fail storage_error() }

@@ -13,10 +13,9 @@
 //! one equal row), and the marks of local copies, whose meaning `sync` knows. A value is `N`, `I<decimal>` or `T<n>:<n bytes>`.
 
 use crate::catalog::Catalog;
-use crate::value::{Error, FastBuild, Row, Value};
+use crate::value::{expect, number, read_form, write_form, Error, FastBuild, Row, Value};
 use crate::vfs::{first_line, rename, Lock, Vfs, LINE};
 use std::collections::HashMap;
-use std::rc::Rc;
 
 pub const HEADER: &[u8] = b"taulu 1\n";
 
@@ -50,17 +49,6 @@ pub type RunOp<'a> = dyn FnMut(&mut Catalog, &Op) + 'a;
 /// `check = (check * 31 + b) % 65521` over the bytes, from 0.
 pub fn checksum(bytes: &[u8]) -> u32 {
     bytes.iter().fold(0, |check, &b| (check * 31 + b as u32) % 65521)
-}
-
-fn encode_value(out: &mut Vec<u8>, value: &Value) {
-    match value {
-        Value::Null => out.push(b'N'),
-        Value::Int(i) => out.extend_from_slice(format!("I{}", i).as_bytes()),
-        Value::Text(t) => {
-            out.extend_from_slice(format!("T{}:", t.len()).as_bytes());
-            out.extend_from_slice(t.as_bytes());
-        }
-    }
 }
 
 /// The letter and the values of an op that is not about a row.
@@ -106,7 +94,7 @@ pub fn payload(ops: &[Op]) -> Vec<u8> {
                 out.extend_from_slice(table.as_bytes());
                 for value in row.iter() {
                     out.push(b' ');
-                    encode_value(&mut out, value);
+                    write_form(&mut out, value);
                 }
             }
             _ => {
@@ -114,7 +102,7 @@ pub fn payload(ops: &[Op]) -> Vec<u8> {
                 out.push(kind);
                 for value in &values {
                     out.push(b' ');
-                    encode_value(&mut out, value);
+                    write_form(&mut out, value);
                 }
             }
         }
@@ -129,21 +117,6 @@ pub fn record(ops: &[Op]) -> Vec<u8> {
     let mut out = format!("R {} {}\n", payload.len(), checksum(&payload)).into_bytes();
     out.extend_from_slice(&payload);
     out
-}
-
-/// A decimal number at `at`; moves `at` behind it.
-fn number(bytes: &[u8], at: &mut usize) -> Option<u64> {
-    let start = *at;
-    let mut n: u64 = 0;
-    while let Some(d) = bytes.get(*at).filter(|b| b.is_ascii_digit()) {
-        n = n.checked_mul(10)?.checked_add((d - b'0') as u64)?;
-        *at += 1;
-    }
-    (*at > start).then_some(n)
-}
-
-fn expect(bytes: &[u8], at: &mut usize, byte: u8) -> Option<()> {
-    (bytes.get(*at) == Some(&byte)).then(|| *at += 1)
 }
 
 /// The payloads of the whole records at the start of `bytes`, and the number of
@@ -171,27 +144,6 @@ fn one_record<'b>(bytes: &'b [u8], at: &mut usize) -> Option<(&'b [u8], usize)> 
     (checksum(payload) as u64 == check).then_some((payload, *at + length))
 }
 
-fn value(bytes: &[u8], at: &mut usize) -> Option<Value> {
-    let kind = *bytes.get(*at)?;
-    *at += 1;
-    match kind {
-        b'N' => Some(Value::Null),
-        b'I' => {
-            let negative = expect(bytes, at, b'-').is_some();
-            let n = number(bytes, at)? as i128;
-            Some(Value::Int(i64::try_from(if negative { -n } else { n }).ok()?))
-        }
-        b'T' => {
-            let length = number(bytes, at)? as usize;
-            expect(bytes, at, b':')?;
-            let text = bytes.get(*at..at.checked_add(length)?)?;
-            *at += length;
-            Some(Value::Text(Rc::from(String::from_utf8_lossy(text).as_ref())))
-        }
-        _ => None,
-    }
-}
-
 /// The ops of a payload; `storage` when it is not made of ops.
 pub fn ops(payload: &[u8]) -> Result<Vec<Op>, Error> {
     let mut out = Vec::new();
@@ -217,7 +169,7 @@ fn op(bytes: &[u8], at: &mut usize) -> Option<Op> {
     }
     let mut row = Vec::new();
     while expect(bytes, at, b' ').is_some() {
-        row.push(value(bytes, at)?);
+        row.push(read_form(bytes, at)?);
     }
     expect(bytes, at, b'\n')?;
     match kind {

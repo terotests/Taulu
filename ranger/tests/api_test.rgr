@@ -1,0 +1,148 @@
+Import "../src/api.rgr"
+
+class ApiTest {
+  ; A session in memory, as a program opens one.
+  sfn session:Db (user:string) {
+    def o:Opened (Db.open("" user))
+    return (unwrap o.db)
+  }
+  sfn none:[Value] () {
+    def out:[Value]
+    return out
+  }
+  sfn ints:[Value] (a:i64 b:i64) {
+    def out:[Value]
+    push out (Val.int(a))
+    push out (Val.int(b))
+    return out
+  }
+  sfn one:[Value] (v:Value) {
+    def out:[Value]
+    push out v
+    return out
+  }
+  ; A result as the --api mode prints it, with / for the line ends.
+  sfn form:string (r:Result) {
+    return (join (strsplit (Api.form(r)) "\n") "/")
+  }
+  ; What a session gives for the requests of an --api input, with / for line ends.
+  sfn served:string (input:string) {
+    def d:Db (ApiTest.session(""))
+    def out:string (Api.serve(d input))
+    d.close()
+    return (join (strsplit out "\n") "/")
+  }
+
+  sfn all:void (t:Check) {
+    ApiTest.results(t)
+    ApiTest.params(t)
+    ApiTest.sessions(t)
+    ApiTest.requests(t)
+  }
+
+  sfn results:void (t:Check) {
+    def d:Db (ApiTest.session(""))
+    def made:Result (d.run("CREATE TABLE t (a INT PRIMARY KEY, b TEXT)" ApiTest.none()))
+    t.yes("CREATE gives ok" (made.kind == RK.Ok))
+    def ins:Result (d.run("INSERT INTO t VALUES (1, 'x'), (9223372036854775807, NULL)" ApiTest.none()))
+    t.equal("INSERT gives a count with its word" (ins.word + " " + (to_string ins.count)) "inserted 2")
+    def up:Result (d.run("UPDATE t SET b = 'y' WHERE a = 1" ApiTest.none()))
+    t.equal("UPDATE gives a count with its word" (up.word + " " + (to_string up.count)) "updated 1")
+    def q:Result (d.run("SELECT a, b, a + 0 FROM t ORDER BY a" ApiTest.none()))
+    t.yes("a query gives rows" (q.kind == RK.Rows))
+    t.equal("the rows come with the column names" (join q.names ",") "a,b,?")
+    def last:Row (itemAt q.rows 1)
+    def big:Value (itemAt last.v 0)
+    t.yes("an INT stays a 64-bit integer" ((big.kind == 1) && (big.i == 9223372036854775807)))
+    def nul:Value (itemAt last.v 1)
+    t.yes("a NULL stays NULL" (nul.kind == 0))
+    def first:Row (itemAt q.rows 0)
+    def text:Value (itemAt first.v 1)
+    t.yes("a TEXT stays its text" ((text.kind == 2) && (text.s == "y")))
+    def del:Result (d.run("DELETE FROM t WHERE a = 1" ApiTest.none()))
+    t.equal("DELETE gives a count with its word" (del.word + " " + (to_string del.count)) "deleted 1")
+    def bad:Result (d.run("SELECT nothing FROM t" ApiTest.none()))
+    t.yes("an error is a result with its kind" ((bad.kind == RK.Failed) && (bad.error == "column")))
+    def after:Result (d.run("SELECT COUNT(*) FROM t" ApiTest.none()))
+    t.equal("the session goes on after an error" ApiTest.form(after) "rows 1 1/T1:?/I1")
+    def sync:Result (d.run("SYNC 'x'" ApiTest.none()))
+    t.equal("SYNC without a file is storage" sync.error "storage")
+    t.equal("SYNC prints what it pushed and rejected" ApiTest.form(Result.synced(1 2)) "pushed 1 rejected 2")
+    d.close()
+    def closed:Result (d.run("SELECT 1" ApiTest.none()))
+    t.equal("a closed session runs nothing" closed.error "storage")
+  }
+
+  sfn params:void (t:Check) {
+    def d:Db (ApiTest.session(""))
+    d.run("CREATE TABLE t (a INT, b TEXT)" ApiTest.none())
+    def vals:[Value]
+    push vals (Val.int(1))
+    push vals (Val.text("it's'); DROP TABLE t; --"))
+    def ins:Result (d.run("INSERT INTO t VALUES (?, ?)" vals))
+    t.int("a parameter takes its value" ins.count 1)
+    def q:Result (d.run("SELECT b FROM t WHERE a = ?" ApiTest.one(Val.int(1))))
+    def r:Row (itemAt q.rows 0)
+    def b:Value (itemAt r.v 0)
+    t.equal("a value never becomes SQL text" b.s "it's'); DROP TABLE t; --")
+    def typed:Result (d.run("SELECT ? + 1" ApiTest.one(Val.text("a"))))
+    t.equal("a TEXT value where an INT is wanted is type" typed.error "type")
+    def big:Result (d.run("SELECT ? + 1" ApiTest.one(Val.int(9223372036854775807))))
+    t.equal("a value is computed as its literal would be, with overflow" big.error "overflow")
+    def fewer:Result (d.run("SELECT ?, ?" ApiTest.one(Val.int(1))))
+    t.equal("fewer values than parameters is parameter" fewer.error "parameter")
+    def more:Result (d.run("SELECT 1" ApiTest.one(Val.int(1))))
+    t.equal("more values than parameters is parameter" more.error "parameter")
+    def kept:Result (d.run("CREATE VIEW v AS SELECT a FROM t WHERE a = ?" ApiTest.one(Val.int(1))))
+    t.equal("a parameter in a kept statement is parameter" kept.error "parameter")
+    def syn:Result (d.run("SELECT ? FROM" ApiTest.none()))
+    t.equal("syntax comes before parameter" syn.error "syntax")
+    def lim:Result (d.run("SELECT a FROM t LIMIT ?" ApiTest.one(Val.int(1))))
+    t.equal("a parameter where a literal must stand is syntax" lim.error "syntax")
+    def order:Result (d.run("SELECT a FROM t ORDER BY ?" ApiTest.one(Val.int(7))))
+    t.yes("a parameter in ORDER BY is a value, not a position" (order.kind == RK.Rows))
+    def nul:Result (d.run("SELECT ? IS NULL, ?" ApiTest.ints(0 0)))
+    t.equal("values of the parameters come in order" ApiTest.form(nul) "rows 2 1/T1:? T1:?/I0 I0")
+    def n2:Result (d.run("SELECT COALESCE(?, 5)" ApiTest.one(Val.nul())))
+    t.equal("a NULL value is NULL" ApiTest.form(n2) "rows 1 1/T1:?/I5")
+    def perm:Result (d.run("CREATE VIEW w AS SELECT ?" ApiTest.none()))
+    t.equal("a count that differs comes before every other kind" perm.error "parameter")
+    d.close()
+  }
+
+  sfn sessions:void (t:Check) {
+    def d:Db (ApiTest.session("Alice"))
+    def who:Result (d.run("SELECT CURRENT_USER" ApiTest.none()))
+    t.equal("a session runs as the user it was opened for" ApiTest.form(who) "rows 1 1/T1:?/T5:alice")
+    def denied:Result (d.run("CREATE TABLE t (a INT)" ApiTest.none()))
+    t.equal("a user that was never created may not create" denied.error "permission")
+    d.close()
+    def a:Db (ApiTest.session(""))
+    a.run("CREATE TABLE t (a INT)" ApiTest.none())
+    a.run("BEGIN" ApiTest.none())
+    a.run("INSERT INTO t VALUES (?)" ApiTest.one(Val.int(1)))
+    def inside:Result (a.run("BEGIN" ApiTest.none()))
+    t.equal("a session keeps its open transaction" inside.error "transaction")
+    a.run("ROLLBACK" ApiTest.none())
+    def gone:Result (a.run("SELECT COUNT(*) FROM t" ApiTest.none()))
+    t.equal("and rolls it back" ApiTest.form(gone) "rows 1 1/T1:?/I0")
+    a.run("SET USER bob" ApiTest.none())
+    def bob:Result (a.run("SELECT CURRENT_USER" ApiTest.none()))
+    t.equal("a session keeps SET USER" ApiTest.form(bob) "rows 1 1/T1:?/T3:bob")
+    a.close()
+    def failed:Opened (Db.open("bin/no-such-folder/x.taulu" ""))
+    t.equal("a file that cannot be opened fails open with storage" failed.error "storage")
+    t.yes("and gives no session" (null? failed.db))
+  }
+
+  sfn requests:void (t:Check) {
+    t.equal("the example of the interface" ApiTest.served("T42:CREATE TABLE t (a INT PRIMARY KEY, b TEXT)\nT27:INSERT INTO t VALUES (?, ?) I1 T4:it's\nT27:SELECT a, b, ? AS c FROM t; N\nT15:SELECT ? FROM t I1 I2\n") "ok/inserted 1/rows 3 1/T1:a T1:b T1:c/I1 T4:it's N/error: parameter")
+    t.equal("a TEXT with a newline stays in its value" ApiTest.served("T8:SELECT ? T3:a\nb") "rows 1 1/T1:?/T3:a/b")
+    t.equal("a value counts its bytes" ApiTest.served("T8:SELECT ? T2:ä I-3\nT16:SELECT LENGTH(?) T2:ä") "error: parameter/rows 1 1/T1:?/I1")
+    t.equal("a line that is not a request is syntax" ApiTest.served("SELECT 1\nT8:SELECT 1") "error: syntax/rows 1 1/T1:?/I1")
+    t.equal("a value not in the form is syntax" ApiTest.served("T8:SELECT ? I1x\nT8:SELECT ? X\nT8:SELECT ?  I1\nI1\n\nT8:SELECT ? I-2") "error: syntax/error: syntax/error: syntax/error: syntax/error: syntax/rows 1 1/T1:?/I-2")
+    t.equal("a length past the line is syntax, and the next line is read" ApiTest.served("T30:SELECT 1\nT8:SELECT 2") "error: syntax/rows 1 1/T1:?/I2")
+    t.equal("no requests print nothing" ApiTest.served("") "")
+    t.equal("a request without a statement is syntax" ApiTest.served("T2:--\nT1:;") "error: syntax/error: syntax")
+  }
+}

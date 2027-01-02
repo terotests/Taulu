@@ -1,0 +1,120 @@
+/// The engine as a library: a program opens a session on a database, runs one statement at a time
+/// with the values of its `?` given apart from the SQL text, gets typed results, and closes the
+/// session. `serve` runs requests written in the value form, for `taulu --api`.
+namespace taulu
+
+/// A session on a database, as a program holds it.
+pub struct Db { session: Session }
+
+/// A session on the database file at `path`, or on an empty database in memory when `path` is empty,
+/// used by `user` (`admin` when it is empty). Fails with `storage` when the file is not a database,
+/// and with `permission` when it is the local copy of another user.
+pub fn Db.open(path: str, user: str) -> Db needs { std.sys.Fs } fails { SqlError } {
+    if path.is_empty() { return Db { session: Session.memory(if user.is_empty() { ADMIN } else { user }) } }
+    let who: Option<str> = if user.is_empty() { .None } else { .Some(user.clone()) }
+    Db { session: Session.open(path, who)? }
+}
+
+/// Runs `sql`, one statement with or without a final `;`, with `values` for its `?` in order. What
+/// the statement gives is the result, also when it fails: the session goes on after it as a script
+/// does after a failed statement. No statement, or more than one, is `syntax`.
+pub fn Db.run(mut db: Db, sql: str, values: [Value]) -> Outcome needs { std.sys.Fs } {
+    let p = Parser.new(sql)
+    p.given = values.len()
+    let first = try next_statement(mut p)
+    if !p.only_end_left() { return .Failed(.Syntax) }
+    match first {
+        .Ok(found) => {
+            let .Some(s) = found else { return .Failed(.Syntax) }
+            db.session.perform(s, p, values)
+        }
+        .Err(e) => .Failed(e.kind)
+    }
+}
+
+/// Ends the session: an open transaction is rolled back and the lock is let go. After it the session
+/// runs nothing (`storage`).
+pub fn Db.close(mut db: Db) needs { std.sys.Fs } { db.session.close() }
+
+/// One request of `--api`: the SQL and the values of its `?`.
+pub struct Request { sql: str, values: Vec<Value> }
+
+priv fn not_a_request() -> SqlError { SqlError { kind: .Syntax } }
+
+/// The value that starts at `at`; `at` is then after it, or where it started when it is not one.
+priv fn request_value(b: [u8], mut at: u64) -> Value fails { SqlError } {
+    let start = at
+    read_value(b, mut at) catch {
+        SqlError { .. } => {
+            at = start
+            fail not_a_request()
+        }
+    }
+}
+
+/// The request that starts at `at`: `<text sql> <value> ...` and a newline (or the end of the input).
+/// After it `at` is where the next request starts. One that is not in this form fails with `syntax`,
+/// and `at` is then after the end of the line where the problem is.
+pub fn read_request(b: [u8], mut at: u64) -> Request fails { SqlError } {
+    let found = try {
+        let .Text(sql) = request_value(b, mut at)? else { fail not_a_request() }
+        let values: Vec<Value> = []
+        while at < b.len() && b[at] != '\n' {
+            if b[at] != ' ' { fail not_a_request() }
+            at += 1
+            values.push(request_value(b, mut at)?)
+        }
+        at += 1
+        Request { sql, values }
+    }
+    if found.is_err() {
+        while at < b.len() && b[at] != '\n' { at += 1 }
+        at += 1
+    }
+    found?
+}
+
+/// Adds the result as `--api` prints it: as a script prints it, except a query, which is
+/// `rows C R`, a line with the column names as TEXT values, and a line per row, each value in the
+/// value form, separated by one space.
+pub fn put_outcome(o: Outcome, mut out: std.bytes.Bytes) {
+    let .Rows { names, rows } = o else {
+        print_outcome(o, mut out)
+        return
+    }
+    out.push_str("rows ${names.len()} ${rows.len()}\n")
+    for i in 0..names.len() {
+        if i > 0 { out.push_byte(' ') }
+        put_value(.Text(names[i].clone()), mut out)
+    }
+    out.push_byte('\n')
+    for r in rows {
+        for i in 0..r.len() {
+            if i > 0 { out.push_byte(' ') }
+            put_value(r[i], mut out)
+        }
+        out.push_byte('\n')
+    }
+}
+
+/// Runs the requests in `input` on one session opened as `Db.open(path, user)` and prints the result
+/// of each; the session is closed after the last. When the session cannot be opened it prints the
+/// error and fails with it.
+pub fn serve(input: str, path: str, user: str, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { SqlError } {
+    let db = Db.open(path, user) catch {
+        SqlError { kind } => {
+            put_outcome(.Failed(kind), mut out)
+            fail SqlError { kind }
+        }
+    }
+    let b: [u8] = input
+    let at: u64 = 0
+    while at < b.len() {
+        let outcome: Outcome = match try read_request(b, mut at) {
+            .Ok(r) => db.run(r.sql, r.values)
+            .Err(e) => .Failed(e.kind)
+        }
+        put_outcome(outcome, mut out)
+    }
+    db.close()
+}

@@ -196,7 +196,7 @@ class Lexer {
     }
     def one:string (substring src pos (pos + 1))
     pos = (pos + 1)
-    if ((indexOf "(),.;*/%+-=<>" one) >= 0) {
+    if ((indexOf "(),.;*/%+-=<>?" one) >= 0) {
       this.add(TK.Sym one 0)
     } {
       this.add(TK.Bad one 0)

@@ -18,6 +18,8 @@ class Parser {
   def nest:int 0
   def peak:int 0
   def lastHeight:int 0
+  ; the `?` of the statement read so far
+  def params:int 0
 
   Constructor (script:string) {
     src = script
@@ -145,6 +147,7 @@ class Parser {
     problem = ""
     nest = 0
     peak = 0
+    params = 0
     def t:Token (this.peekAt(0))
     if (t.kind == TK.End) {
       def none:Stmt (new Stmt)
@@ -173,7 +176,24 @@ class Parser {
         t2 = (this.peekAt(0))
       }
     }
+    this.markParams(st from)
     return st
+  }
+
+  ; Counts the `?` tokens of the statement, from token `from` up to where the
+  ; parser stands, and notes where each begins in its source.
+  fn markParams:void (st:Stmt from:int) {
+    def first:Token (itemAt toks from)
+    st.creates = ((first.kind == TK.Keyword) && (first.text == "create"))
+    def i:int from
+    while (i < p) {
+      def t:Token (itemAt toks i)
+      if ((t.kind == TK.Sym) && (t.text == "?")) {
+        st.params = (st.params + 1)
+        push st.marks (t.start - first.start)
+      }
+      i = (i + 1)
+    }
   }
 
   fn statement:Stmt () {
@@ -898,6 +918,12 @@ class Parser {
     }
     if (this.takeKw("case")) { return this.caseExpr() }
     if (this.takeKw("current_user")) { return Parser.node(EK.User Op.None) }
+    if (this.takeSym("?")) {
+      def q2:Expr (Parser.node(EK.Param Op.None))
+      q2.slot = params
+      params = (params + 1)
+      return q2
+    }
     return this.literal()
   }
 

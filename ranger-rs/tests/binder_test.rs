@@ -831,3 +831,44 @@ fn the_key_columns_follow_the_order_of_the_parent_index() {
     let f = Binder::new().constraints(&c, 2, &s).unwrap_or(vec![]);
     assert_eq!(format!("{:?} {} {}", f[0].cols, f[0].parent, f[0].key), "[1, 0] 1 1");
 }
+
+// ---- parameters
+
+/// The output columns of a query whose parameters have these values, or its error.
+fn cols_with(src: &str, values: Vec<Value>) -> string {
+    let q = match Parser::new(src).statement() {
+        Ok(Statement::Select(q)) => q,
+        _ => return "not a query".to_string(),
+    };
+    let access = Rc::new(Access { user: "admin".to_string(), guards: vec![] });
+    match Binder::given(access, &values).query(&catalog(), &q) {
+        Ok(p) => {
+            let mut out: Vec<string> = Vec::new();
+            for c in p.cols.iter() {
+                out.push(format!("{}:{:?}", c.name, c.ty));
+            }
+            out.join(" ")
+        }
+        Err(e) => e,
+    }
+}
+
+#[test]
+fn a_parameter_has_the_type_of_its_value_and_no_name() {
+    assert_eq!(cols_with("SELECT ?, ?, ?, ? AS p;", vec![Value::Int(1), crate::value::text("a"), Value::Null, Value::Int(2)]), "?:Int ?:Text ?:Any p:Int");
+}
+
+#[test]
+fn a_parameter_is_checked_as_the_literal_of_its_value() {
+    assert_eq!((cols_with("SELECT ? + 1;", vec![crate::value::text("a")]), cols_with("SELECT a FROM t WHERE s = ?;", vec![Value::Int(1)]), cols_with("SELECT ? + 1;", vec![Value::Null])), ("type".to_string(), "type".to_string(), "?:Int".to_string()));
+}
+
+#[test]
+fn a_parameter_in_order_by_is_never_a_position() {
+    assert_eq!(cols_with("SELECT a FROM t ORDER BY ?;", vec![Value::Int(5)]), "a:Int");
+}
+
+#[test]
+fn a_parameter_without_a_value_is_a_parameter_error() {
+    assert_eq!(cols_with("SELECT ?, ?;", vec![Value::Int(1)]), "parameter");
+}

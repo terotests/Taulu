@@ -169,3 +169,8 @@ fn a_big_integer_is_one_token() {
 fn the_words_of_constraints_are_keywords() {
     assert_eq!(show("check references foreign key cascade restrict no action set"), "Keyword:check Keyword:references Keyword:foreign Keyword:key Keyword:cascade Keyword:restrict Keyword:no Keyword:action Keyword:set");
 }
+
+#[test]
+fn a_question_mark_is_a_symbol() {
+    assert_eq!(show("? (?)"), "Symbol:? Symbol:( Symbol:? Symbol:)");
+}

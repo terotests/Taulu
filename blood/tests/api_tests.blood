@@ -1,0 +1,236 @@
+namespace taulu
+
+/// A result as a short text: `ok`, `inserted 2`, `pushed 1 rejected 0`, `error: type`, or the names and
+/// rows of a query with each value in the value form, `a b/I1 T1:x`.
+priv fn shown(o: Outcome) -> str {
+    let .Rows { names, rows } = o else { return print_text(o) }
+    let lines: Vec<str> = [std.text.join(names, " ")]
+    for r in rows {
+        let out = std.bytes.Bytes.new()
+        for i in 0..r.len() {
+            if i > 0 { out.push_byte(' ') }
+            put_value(r[i], mut out)
+        }
+        lines.push(out.into_str_lossy())
+    }
+    std.text.join(lines, "/")
+}
+
+priv fn print_text(o: Outcome) -> str {
+    let out = std.bytes.Bytes.new()
+    print_outcome(o, mut out)
+    out.into_str_lossy().trim()
+}
+
+/// A database in memory with `t (a INT PRIMARY KEY, b TEXT)` and the rows (1, 'x') and (2, NULL).
+priv fn sample() -> Db needs { std.sys.Fs } fails { SqlError } {
+    let db = Db.open("", "")?
+    let _ = db.run("CREATE TABLE t (a INT PRIMARY KEY, b TEXT)", [])
+    let _ = db.run("INSERT INTO t VALUES (1, 'x'), (2, NULL)", [])
+    db
+}
+
+/// What `sql` gives with `values` on the sample database.
+priv fn on_sample(sql: str, values: Vec<Value>) -> str needs { std.sys.Fs } fails { SqlError } {
+    let db = sample()?
+    let got = shown(db.run(sql, values))
+    db.close()
+    got
+}
+
+test "api: a statement that prints ok gives ok" { provide { std.sys.Host } { assert on_sample("CREATE TABLE u (a INT)", [])? == "ok" } }
+test "api: INSERT, UPDATE and DELETE give their word and count" {
+    provide { std.sys.Host } {
+        let db = sample()?
+        let got: Vec<str> = [shown(db.run("INSERT INTO t VALUES (?, ?)", [.Int(3), .Text("z")])), shown(db.run("UPDATE t SET b = ?", [.Text("q")])), shown(db.run("DELETE FROM t WHERE a > ?", [.Int(1)]))]
+        db.close()
+        assert std.text.join(got, "/") == "inserted 1/updated 3/deleted 2"
+    }
+}
+test "api: a query gives its column names and typed rows" {
+    provide { std.sys.Host } {
+        let db = sample()?
+        let o = db.run("SELECT a, b, ? AS big FROM t ORDER BY a", [.Int(9223372036854775807)])
+        db.close()
+        let .Rows { names, rows } = o else { fail SqlError { kind: .Syntax } }
+        assert names == ["a", "b", "big"] && rows == [[.Int(1), .Text("x"), .Int(9223372036854775807)], [.Int(2), .Null, .Int(9223372036854775807)]]
+    }
+}
+test "api: an error is a result with its kind" { provide { std.sys.Host } { assert on_sample("SELECT nope FROM t", [])? == "error: column" } }
+test "api: SYNC gives pushed and rejected" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("api")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let server = dir.join("server.taulu")?
+        let admin = Db.open(server, "")?
+        let _ = admin.run("CREATE TABLE t (a INT)", [])
+        let _ = admin.run("CREATE ROLE r", [])
+        let _ = admin.run("CREATE USER al ROLE r", [])
+        let _ = admin.run("CREATE POLICY p ON t TO r USING (1)", [])
+        admin.close()
+        let copy = Db.open(dir.join("local.taulu")?, "al")?
+        let first = shown(copy.run("SYNC '$server'", []))
+        let _ = copy.run("INSERT INTO t VALUES (?)", [.Int(4)])
+        let second = shown(copy.run("SYNC '$server';", []))
+        copy.close()
+        assert first == "pushed 0 rejected 0" && second == "pushed 1 rejected 0"
+    }
+}
+test "api: a parameter stands for its value as its literal would" { provide { std.sys.Host } { assert on_sample("SELECT ? || ?, -?, ? IS NULL", [.Text("a"), .Int(-2), .Int(3), .Null])? == "? ? ?/T3:a-2 I-3 I1" } }
+test "api: a parameter of the wrong type is a type error" { provide { std.sys.Host } { assert on_sample("SELECT ? + 1", [.Text("a")])? == "error: type" } }
+test "api: a parameter overflows as its literal would" { provide { std.sys.Host } { assert on_sample("SELECT ? + 1", [.Int(9223372036854775807)])? == "error: overflow" } }
+test "api: a value never becomes SQL" { provide { std.sys.Host } { assert on_sample("SELECT COUNT(*) FROM t WHERE b = ?", [.Text("x' OR 1 = 1 --")])? == "?/I0" } }
+test "api: a parameter in ORDER BY is a value" { provide { std.sys.Host } { assert on_sample("SELECT a FROM t ORDER BY ?, a DESC", [.Int(1)])? == "a/I2/I1" } }
+test "api: a parameter in a subquery, IN and CASE" {
+    provide { std.sys.Host } {
+        assert on_sample("SELECT a FROM t WHERE a IN (SELECT ? UNION SELECT ?) AND CASE WHEN ? THEN 1 END", [.Int(2), .Int(5), .Int(1)])? == "a/I2"
+    }
+}
+test "api: fewer or more values than parameters is a parameter error" {
+    provide { std.sys.Host } { assert on_sample("SELECT ?, ?", [.Int(1)])? == "error: parameter" && on_sample("SELECT 1", [.Int(1)])? == "error: parameter" }
+}
+test "api: a parameter in a kept statement is a parameter error" {
+    provide { std.sys.Host } { assert on_sample("CREATE VIEW v AS SELECT a FROM t WHERE a = ?", [.Int(1)])? == "error: parameter" }
+}
+test "api: a parameter where a literal must stand is a syntax error" { provide { std.sys.Host } { assert on_sample("SELECT a FROM t LIMIT ?", [.Int(1)])? == "error: syntax" } }
+test "api: a syntax error comes before a parameter error" { provide { std.sys.Host } { assert on_sample("SELECT ? FROM", [])? == "error: syntax" } }
+test "api: a statement may end with ; and have comments around it" { provide { std.sys.Host } { assert on_sample(" -- a\n SELECT ? AS n ; -- b\n", [.Int(1)])? == "n/I1" } }
+test "api: no statement is a syntax error" { provide { std.sys.Host } { assert on_sample(" ; -- x", [])? == "error: syntax" && on_sample("", [])? == "error: syntax" } }
+test "api: two statements are a syntax error" { provide { std.sys.Host } { assert on_sample("DELETE FROM t; SELECT 1", [])? == "error: syntax" && on_sample("SELECT COUNT(*) FROM t", [])? == "?/I2" } }
+test "api: a session keeps its user" {
+    provide { std.sys.Host } {
+        let db = Db.open("", "Bob")?
+        let first = shown(db.run("SELECT CURRENT_USER", []))
+        let _ = db.run("SET USER admin", [])
+        let denied = shown(db.run("SET USER eve", []))
+        db.close()
+        let admin = Db.open("", "")?
+        let _ = admin.run("SET USER eve", [])
+        let then = shown(admin.run("SELECT CURRENT_USER", []))
+        admin.close()
+        assert first == "?/T3:bob" && denied == "error: permission" && then == "?/T3:eve"
+    }
+}
+test "api: a session keeps its transaction" {
+    provide { std.sys.Host } {
+        let db = sample()?
+        let _ = db.run("BEGIN", [])
+        let _ = db.run("DELETE FROM t", [])
+        let inside = shown(db.run("SELECT COUNT(*) FROM t", []))
+        let _ = db.run("ROLLBACK", [])
+        let after = shown(db.run("SELECT COUNT(*) FROM t", []))
+        db.close()
+        assert inside == "?/I0" && after == "?/I2"
+    }
+}
+test "api: a failed statement does not end the session" {
+    provide { std.sys.Host } {
+        let db = sample()?
+        let _ = db.run("INSERT INTO t VALUES (?, 'y')", [.Int(1)])
+        let after = shown(db.run("SELECT COUNT(*) FROM t", []))
+        db.close()
+        assert after == "?/I2"
+    }
+}
+test "api: a file that is not a database fails with storage" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("api")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("junk")?
+        std.sys.write_text(path, "not a database\n")?
+        let kind = match try Db.open(path, "") {
+            .Ok(db) => {
+                db.close()
+                "opened"
+            }
+            .Err(e) => e.kind.word()
+        }
+        assert kind == "storage"
+    }
+}
+test "api: sessions on one file read what the others committed" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("api")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("db.taulu")?
+        let one = Db.open(path, "")?
+        let two = Db.open(path, "")?
+        let _ = one.run("CREATE TABLE t (a INT)", [])
+        let _ = two.run("INSERT INTO t VALUES (?)", [.Int(7)])
+        let got = shown(one.run("SELECT a FROM t", []))
+        one.close()
+        two.close()
+        assert got == "a/I7"
+    }
+}
+test "api: close rolls back an open transaction and lets go of the lock" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("api")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("db.taulu")?
+        let one = Db.open(path, "")?
+        let _ = one.run("CREATE TABLE t (a INT)", [])
+        let _ = one.run("BEGIN", [])
+        let _ = one.run("INSERT INTO t VALUES (1)", [])
+        one.close()
+        let two = Db.open(path, "")?
+        let got = shown(two.run("SELECT COUNT(*) FROM t", []))
+        two.close()
+        assert got == "?/I0"
+    }
+}
+
+/// Each request of `input` as `sql|value|value`, or `error` for one not in the form.
+priv fn requests(input: str) -> str {
+    let b: [u8] = input
+    let at: u64 = 0
+    let out: Vec<str> = []
+    while at < b.len() {
+        match try read_request(b, mut at) {
+            .Ok(r) => {
+                let line = std.bytes.Bytes.new()
+                line.push_str(r.sql)
+                for v in r.values {
+                    line.push_byte('|')
+                    put_value(v, mut line)
+                }
+                out.push(line.into_str_lossy())
+            }
+            .Err(e) => out.push(e.kind.word())
+        }
+    }
+    std.text.join(out, ";")
+}
+
+test "api: a request is a text and values, one per line" { assert requests("T8:SELECT ? N I-3 T3:a\nb\nT1:x\n") == "SELECT ?|N|I-3|T3:a\nb;x" }
+test "api: the last request needs no newline" { assert requests("T1:x I1") == "x|I1" }
+test "api: a line not in the form is a syntax error and the next line is read" { assert requests("hello\nI1\nT1:x  I1\nT1:x I1x\n\nT9:x\nT1:y\n") == "syntax;syntax;syntax;syntax;syntax;syntax;y" }
+
+priv fn put_text(o: Outcome) -> str {
+    let out = std.bytes.Bytes.new()
+    put_outcome(o, mut out)
+    out.into_str_lossy()
+}
+
+test "api: rows print as a count line, the names and the values in the value form" {
+    assert put_text(.Rows { names: ["a", "?"], rows: [[.Int(1), .Text("x\ny")], [.Null, .Text("")]] }) == "rows 2 2\nT1:a T1:?\nI1 T3:x\ny\nN T0:\n"
+}
+test "api: other results print as in a script" { assert put_text(.Count { word: "inserted", n: 2 }) == "inserted 2\n" && put_text(.Failed(.Parameter)) == "error: parameter\n" }
+test "api: serve runs each request and prints its result" {
+    provide { std.sys.Host } {
+        let out = std.bytes.Bytes.new()
+        serve("T42:CREATE TABLE t (a INT PRIMARY KEY, b TEXT)\nT27:INSERT INTO t VALUES (?, ?) I1 T4:it's\nT27:SELECT a, b, ? AS c FROM t; N\nT15:SELECT ? FROM t I1 I2\n", "", "", mut out)?
+        assert out.into_str_lossy() == "ok\ninserted 1\nrows 3 1\nT1:a T1:b T1:c\nI1 T4:it's N\nerror: parameter\n"
+    }
+}
+test "api: serve prints the error when the database cannot be opened" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("api")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("junk")?
+        std.sys.write_text(path, "junk\n")?
+        let out = std.bytes.Bytes.new()
+        let served = try serve("T8:SELECT 1\n", path, "", mut out)
+        assert served.is_err() && out.into_str_lossy() == "error: storage\n"
+    }
+}

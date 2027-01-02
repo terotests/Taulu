@@ -213,3 +213,53 @@ fn the_hash_of_any_integer_is_a_small_number() {
     }
     assert!(ok);
 }
+
+// ---- SQL literals and the value form
+
+#[test]
+fn the_sql_literal_of_null_and_integers_is_their_decimal_form() {
+    assert_eq!((sql_literal(&Value::Null), sql_literal(&Value::Int(-42)), sql_literal(&Value::Int(smallest()))), ("NULL".to_string(), "-42".to_string(), "-9223372036854775808".to_string()));
+}
+
+#[test]
+fn the_sql_literal_of_a_text_doubles_its_quotes() {
+    assert_eq!(sql_literal(&text("'it's'ä")), "'''it''s''ä'");
+}
+
+#[test]
+fn put_form_writes_null_int_and_text_with_its_byte_length() {
+    let mut out = String::new();
+    put_form(&mut out, &Value::Null);
+    put_form(&mut out, &Value::Int(-7));
+    put_form(&mut out, &text("ä\nb"));
+    assert_eq!(out, "NI-7T4:ä\nb");
+}
+
+fn read(s: &str, at: usize) -> string {
+    let b = s.as_bytes().to_vec();
+    let r = read_form(&b, at);
+    if r.next < 0 {
+        return "broken".to_string();
+    }
+    format!("{} {}", show(&r.v), r.next)
+}
+
+#[test]
+fn read_form_reads_each_kind_and_says_where_it_ends() {
+    assert_eq!((read("N x", 0), read("xI-12 ", 1), read("T3:a b\n", 0), read("T0:", 0)), ("NULL 1".to_string(), "-12 5".to_string(), "a b 6".to_string(), " 3".to_string()));
+}
+
+#[test]
+fn read_form_reads_the_whole_int_range() {
+    assert_eq!((read("I9223372036854775807", 0), read("I-9223372036854775808", 0)), ("9223372036854775807 20".to_string(), "-9223372036854775808 21".to_string()));
+}
+
+#[test]
+fn read_form_refuses_an_int_outside_the_range() {
+    assert_eq!((read("I9223372036854775808", 0), read("I-9223372036854775809", 0), read("I99999999999999999999", 0)), ("broken".to_string(), "broken".to_string(), "broken".to_string()));
+}
+
+#[test]
+fn read_form_refuses_what_is_not_a_value() {
+    assert_eq!((read("", 0), read("X", 0), read("I", 0), read("I-", 0), read("T3a", 0), read("T:", 0), read("T5:ab", 0)), ("broken".to_string(), "broken".to_string(), "broken".to_string(), "broken".to_string(), "broken".to_string(), "broken".to_string(), "broken".to_string()));
+}

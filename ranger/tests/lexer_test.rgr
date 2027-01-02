@@ -54,6 +54,7 @@ class LexerTest {
     t.equal("an unfinished text is bad" LexerTest.show("'abc; d") "bad end")
     t.equal("an unknown character is bad" LexerTest.show("a # b") "n:a bad n:b end")
     t.equal("a single bar is bad" LexerTest.show("|") "bad end")
+    t.equal("a question mark is a parameter token" LexerTest.show("a=?,??") "n:a = ? , ? ? end")
   }
 
   sfn texts:void (t:Check) {

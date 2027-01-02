@@ -28,6 +28,7 @@ fn tree(e: &Expr) -> string {
             }
         }
         Expr::User => "CURRENT_USER".to_string(),
+        Expr::Param(k) => format!("?{}", k),
         Expr::Call(c) => format!("({:?}{})", c.op, list(&c.args)),
         Expr::Chain(c) => {
             let mut out = tree(&c.first);
@@ -981,5 +982,76 @@ fn written_keeps_everything_up_to_the_semicolon() {
     let mut p = Parser::new("SELECT 'ä'; DELETE  FROM t -- é\n ; SELECT 2;");
     let both = p.statement().is_ok() && p.statement().is_ok();
     assert!(both);
-    assert_eq!(p.written(), "DELETE  FROM t -- é\n ");
+    assert_eq!(p.written_with(&vec![]), "DELETE  FROM t -- é\n ");
+}
+
+// ---- parameters
+
+/// The tree of the only statement of a text, or its error.
+fn only(src: &str) -> string {
+    let mut p = Parser::new(src);
+    match p.only_statement() {
+        Ok(s) => statement_tree(&s),
+        Err(e) => e,
+    }
+}
+
+#[test]
+fn parameters_are_numbered_from_left_to_right() {
+    assert_eq!(ex("?, (? + ?)"), "?1 (Add ?2 ?3)");
+}
+
+#[test]
+fn a_parameter_stands_where_an_expression_stands() {
+    assert_eq!(st("UPDATE t SET a = ? WHERE b IN (?, ?) AND c BETWEEN ? AND ? AND d LIKE ?;"), "update t a:=?1 where (And (InList b ?2 ?3) (Between c ?4 ?5) (Like d ?6))");
+}
+
+#[test]
+fn a_parameter_in_order_by_is_a_value_not_a_position() {
+    let mut p = Parser::new("SELECT a FROM t ORDER BY ?;");
+    let ok = match p.statement() {
+        Ok(Statement::Select(q)) => match &q.order[0].e {
+            Expr::Param(k) => *k == 1,
+            _ => false,
+        },
+        _ => false,
+    };
+    assert!(ok);
+}
+
+#[test]
+fn a_parameter_where_a_literal_is_needed_is_a_syntax_error() {
+    assert_eq!((st("SELECT 1 LIMIT ?;"), st("SELECT 1 LIMIT 1 OFFSET ?;"), st("CREATE TABLE k (a INT DEFAULT ?);"), st("SELECT NTILE(?) OVER () FROM t;"), st("SELECT LAG(a, ?) OVER () FROM t;"), st("SYNC ?;"), st("SELECT a FROM t GROUP BY ?;")), ("syntax".to_string(), "syntax".to_string(), "syntax".to_string(), "syntax".to_string(), "syntax".to_string(), "syntax".to_string(), "syntax".to_string()));
+}
+
+#[test]
+fn a_parameter_is_not_a_name() {
+    assert_eq!((st("SELECT a FROM ?;"), st("SET USER ?;")), ("syntax".to_string(), "syntax".to_string()));
+}
+
+#[test]
+fn params_counts_the_parameters_of_the_last_statement() {
+    let mut p = Parser::new("SELECT ?, ?; SELECT ?;");
+    let first = p.statement().is_ok();
+    let two = p.params();
+    let second = p.statement().is_ok();
+    assert_eq!((first, two, second, p.params()), (true, 2, true, 1));
+}
+
+#[test]
+fn only_statement_takes_one_statement_with_or_without_a_semicolon() {
+    assert_eq!((only("SELECT 1"), only(" SELECT 1 ; -- done\n")), ("select 1".to_string(), "select 1".to_string()));
+}
+
+#[test]
+fn only_statement_refuses_no_statement_or_two() {
+    assert_eq!((only(""), only(" -- nothing\n"), only(";"), only("SELECT 1; SELECT 2"), only("SELECT 1;;")), ("syntax".to_string(), "syntax".to_string(), "syntax".to_string(), "syntax".to_string(), "syntax".to_string()));
+}
+
+#[test]
+fn written_with_puts_the_literal_of_each_value_in_place_of_its_parameter() {
+    let mut p = Parser::new("INSERT INTO t VALUES (?, ?, ?) -- ?\n");
+    let ok = p.only_statement().is_ok();
+    let values = vec![Value::Int(-5), crate::value::text("it's"), Value::Null];
+    assert_eq!((ok, p.written_with(&values)), (true, "INSERT INTO t VALUES (-5, 'it''s', NULL) -- ?\n".to_string()));
 }

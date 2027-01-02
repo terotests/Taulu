@@ -2,7 +2,7 @@
 
 use crate::ast::*;
 use crate::lexer::{located, Token};
-use crate::value::{Error, Value};
+use crate::value::{literal, Error, Value};
 use std::rc::Rc;
 
 type Parsed<T> = Result<T, Error>;
@@ -37,10 +37,19 @@ pub struct Parser {
     /// The greatest height of the expressions built in the current nested
     /// construct (a call, a subquery, ...).
     seen: usize,
+    /// The values of the `?` of a statement, and how many `?` the current statement
+    /// has so far. A script has none.
+    values: Vec<Value>,
+    params: usize,
 }
 
 impl Parser {
     pub fn new(script: &str) -> Parser {
+        Parser::with_values(script, Vec::new())
+    }
+
+    /// A parser of one statement whose `?` stand for the values, in order.
+    pub fn with_values(script: &str, values: Vec<Value>) -> Parser {
         let (tokens, spans) = located(script);
         Parser {
             script: script.to_string(),
@@ -52,7 +61,23 @@ impl Parser {
             depth: 0,
             height: 0,
             seen: 0,
+            values,
+            params: 0,
         }
+    }
+
+    /// How many statements that are not empty the script has.
+    pub fn count_statements(&self) -> usize {
+        let mut count = 0;
+        let mut empty = true;
+        for token in &self.tokens {
+            if *token == Token::Sym(";") {
+                empty = true;
+            } else if std::mem::replace(&mut empty, false) {
+                count += 1;
+            }
+        }
+        count
     }
 
     /// The text of the last statement, from its first token to its last.
@@ -64,12 +89,29 @@ impl Parser {
     }
 
     /// The text of the last statement from its first token up to its `;`, or to its
-    /// last token when the script ends without one.
-    pub fn statement_source(&self) -> &str {
-        match (self.spans.get(self.start), self.spans.get(self.end)) {
-            (Some(first), Some(end)) if self.start < self.end => &self.script[first.0..end.0],
-            _ => self.statement_text(),
+    /// last token when the script ends without one, with each `?` replaced by the
+    /// literal of its value.
+    pub fn statement_source(&self) -> String {
+        let (from, to) = match (self.spans.get(self.start), self.spans.get(self.end)) {
+            (Some(first), Some(end)) if self.start < self.end => (first.0, end.0),
+            _ => match (self.spans.get(self.start), self.spans.get(self.end.wrapping_sub(1))) {
+                (Some(first), Some(last)) if self.start < self.end => (first.0, last.1),
+                _ => return String::new(),
+            },
+        };
+        let mut out = String::new();
+        let mut at = from;
+        let mut values = self.values.iter();
+        for i in self.start..self.end {
+            if self.tokens[i] == Token::Sym("?") {
+                let (start, stop) = self.spans[i];
+                out.push_str(&self.script[at..start]);
+                out.push_str(&literal(values.next().unwrap_or(&Value::Null)));
+                at = stop;
+            }
         }
+        out.push_str(&self.script[at..to]);
+        out
     }
 
     /// The next statement that is not empty; None at the end of the script.
@@ -88,9 +130,15 @@ impl Parser {
             }
             self.at += 1;
         }
-        (self.depth, self.height, self.seen) = (0, 0, 0);
+        (self.depth, self.height, self.seen, self.params) = (0, 0, 0, 0);
         let result = self.statement().and_then(|s| {
-            if self.at == self.end { Ok(s) } else { Err(Error::Syntax) }
+            if self.at != self.end {
+                Err(Error::Syntax)
+            } else if self.params != self.values.len() || (self.params > 0 && s.is_kept()) {
+                Err(Error::Parameter)
+            } else {
+                Ok(s)
+            }
         });
         self.at = self.end + 1;
         Some(result)
@@ -764,6 +812,12 @@ impl Parser {
         if let Some(value) = self.literal()? {
             self.built(0)?;
             return Ok(Expr::Literal(value));
+        }
+        if self.sym("?") {
+            self.built(0)?;
+            let value = self.values.get(self.params).cloned().unwrap_or(Value::Null);
+            self.params += 1;
+            return Ok(Expr::Param(value));
         }
         if self.sym("(") {
             let inner = self.level(|p| {

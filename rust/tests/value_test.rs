@@ -69,3 +69,20 @@ case!(ints_past_2_to_53_are_different_keys, { let mut k = KeyTable::new(1); k.in
 case!(a_position_below_zero_is_zero, position(i64::MIN), 0);
 case!(a_position_is_never_cut_to_fewer_bits, (position(i64::MAX), position(4294967298)), (usize::try_from(i64::MAX).unwrap_or(usize::MAX), usize::try_from(4294967298u64).unwrap_or(usize::MAX)));
 case!(overflow_is_an_error_kind, Error::Overflow.to_string(), "overflow");
+
+// The value form and literals
+fn form(value: &Value) -> String {
+    let mut out = Vec::new();
+    write_form(&mut out, value);
+    String::from_utf8(out).unwrap()
+}
+
+fn read(text: &str) -> Option<Value> {
+    let mut at = 0;
+    read_form(text.as_bytes(), &mut at).filter(|_| at == text.len())
+}
+
+case!(the_value_form_of_each_kind, [form(&Value::Null), form(&int(-5)), form(&Value::text("a b\nä"))], ["N", "I-5", "T6:a b\nä"]);
+case!(the_value_form_reads_back, [read("N"), read("I-9223372036854775808"), read("T3:a\nb")], [Some(Value::Null), Some(int(i64::MIN)), Some(Value::text("a\nb"))]);
+case!(a_broken_value_form_is_none, [read("X"), read("I"), read("I9223372036854775808"), read("T5:ab"), read("T2ab")], [None, None, None, None, None]);
+case!(literals_of_values, [literal(&Value::Null), literal(&int(-7)), literal(&Value::text("it's"))], ["NULL", "-7", "'it''s'"]);

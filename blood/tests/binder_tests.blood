@@ -334,3 +334,24 @@ test "binder: CHECK errors" {
     assert refs_word("CREATE TABLE c (x INT CHECK (ROW_NUMBER() OVER () > 0))")? == "aggregate"
     assert refs_word("CREATE TABLE c (x INT CHECK (x IN (SELECT 1)))")? == "syntax"
 }
+
+/// The output names and types of a query with `values` for its `?`, or the error's word.
+priv fn header_with(sql: str, values: Vec<Value>) -> str fails { SqlError } {
+    let db = sample_db()?
+    let p = Parser.new(sql)
+    p.given = values.len()
+    let .Some(s) = next_statement(mut p)? else { fail SqlError { kind: .Syntax } }
+    let .Select(q) = s else { fail SqlError { kind: .Syntax } }
+    let b = Binder.new()
+    b.params = values.clone()
+    match try bind_query(mut b, db, q) {
+        .Ok(plan) => std.text.join(plan.cols.map { c => "${c.name}:${c.ty}".replace("Ty.", "") }, " ")
+        .Err(e) => e.kind.word()
+    }
+}
+
+test "binder: a parameter has the type of its value and the name ?" { assert header_with("SELECT ?, ?, ? AS n", [.Int(1), .Text("a"), .Null])? == "?:Int ?:Text n:Untyped" }
+test "binder: a parameter is checked as the literal of its value" { assert header_with("SELECT ? + 1", [.Text("a")])? == "type" && header_with("SELECT a FROM t WHERE ?", [.Text("a")])? == "type" }
+test "binder: a NULL parameter fits everywhere" { assert header_with("SELECT ? + 1, UPPER(?)", [.Null, .Null])? == "?:Int ?:Text" }
+test "binder: a parameter in ORDER BY is a value, never a column position" { assert header_with("SELECT a FROM t ORDER BY ?", [.Int(5)])? == "a:Int" && header_with("SELECT a FROM t ORDER BY 5", [])? == "arity" }
+test "binder: a parameter in a subquery and in IN" { assert header_with("SELECT a IN (?, ?), (SELECT ? FROM u) FROM t", [.Int(1), .Int(2), .Text("x")])? == "?:Int ?:Text" && header_with("SELECT a IN (?) FROM t", [.Text("x")])? == "type" }

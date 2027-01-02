@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use crate::ast::*;
 use crate::lexer::{tokenize, utf8, Tok, Token, MIN};
-use crate::value::{text, Op, Ty, Value};
+use crate::value::{sql_literal, text, Op, Ty, Value};
 
 /// The level of an operand of `||`.
 const UNARY_LEVEL: int = 8;
@@ -16,13 +16,16 @@ const UNARY_LEVEL: int = 8;
 pub const MAX_DEPTH: int = 420;
 
 /// `src` has the bytes of the script; `start` is the first token of the last
-/// statement read.
+/// statement read and `stop` the `;` (or the end) after it. `params` are the
+/// `?` tokens of that statement, in the order written.
 pub struct Parser {
     src: Vec<u8>,
     toks: Vec<Token>,
     pos: usize,
     start: usize,
+    stop: usize,
     depth: int,
+    params: Vec<usize>,
 }
 
 fn syntax() -> string {
@@ -43,7 +46,7 @@ fn need(ok: bool) -> Result<bool, string> {
 
 impl Parser {
     pub fn new(src: &str) -> Parser {
-        Parser { src: src.as_bytes().to_vec(), toks: tokenize(src), pos: 0, start: 0, depth: 0 }
+        Parser { src: src.as_bytes().to_vec(), toks: tokenize(src), pos: 0, start: 0, stop: 0, depth: 0, params: vec![] }
     }
 
     // ---- tokens
@@ -136,23 +139,53 @@ impl Parser {
     pub fn statement(&mut self) -> Result<Statement, string> {
         self.start = self.pos;
         self.depth = 0;
+        self.params = vec![];
         let s = self.statement_body()?;
+        self.stop = self.pos;
         need(self.symbol(";"))?;
         Ok(s)
+    }
+
+    /// The only statement of the text, which may end with a `;`; `syntax`
+    /// when the text has none or more than one.
+    pub fn only_statement(&mut self) -> Result<Statement, string> {
+        self.start = self.pos;
+        self.depth = 0;
+        self.params = vec![];
+        need(self.toks[self.pos].kind != Tok::End)?;
+        let s = self.statement_body()?;
+        self.stop = self.pos;
+        self.symbol(";");
+        need(self.toks[self.pos].kind == Tok::End)?;
+        Ok(s)
+    }
+
+    /// The number of `?` in the last statement read.
+    pub fn params(&self) -> int {
+        self.params.len() as int
     }
 
     /// The last statement read, as written, without its `;`.
     pub fn text(&self) -> string {
         let from = self.toks[self.start].at as usize;
-        let to = self.toks[self.pos - 2].end as usize;
+        let to = self.toks[self.stop - 1].end as usize;
         utf8(&self.src, from, to)
     }
 
-    /// The last statement read, everything from its first word up to its `;`.
-    pub fn written(&self) -> string {
-        let from = self.toks[self.start].at as usize;
-        let to = self.toks[self.pos - 1].at as usize;
-        utf8(&self.src, from, to)
+    /// The last statement read, everything from its first word up to its `;`,
+    /// with each `?` replaced by the literal of its value; there is a value
+    /// for each.
+    pub fn written_with(&self, values: &Vec<Value>) -> string {
+        let mut at = self.toks[self.start].at as usize;
+        let mut out = String::new();
+        for i in 0..self.params.len() {
+            let t = &self.toks[self.params[i]];
+            out.push_str(&utf8(&self.src, at, t.at as usize));
+            out.push_str(&sql_literal(&values[i]));
+            at = t.end as usize;
+        }
+        out.push_str(&utf8(&self.src, at, self.toks[self.stop].at as usize));
+        out
     }
 
     /// After a syntax error: moves to after the next `;`.
@@ -924,6 +957,11 @@ impl Parser {
         }
         if self.word("current_user") {
             return Ok(Expr::User);
+        }
+        if self.is_symbol("?") {
+            self.params.push(self.pos);
+            self.pos += 1;
+            return Ok(Expr::Param(self.params.len() as int));
         }
         self.constant()
     }

@@ -167,7 +167,7 @@ pub fn tokenize(src: &str) -> Vec<Token> {
                 i += 1;
             }
             i += 1;
-            let known = two || "();,.*/%+-=<>".contains(s.as_str());
+            let known = two || "();,.*/%+-=<>?".contains(s.as_str());
             out.push(token(if known { Tok::Symbol } else { Tok::Bad }, s, 0, start, i));
         }
     }

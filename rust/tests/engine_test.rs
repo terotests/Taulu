@@ -473,3 +473,42 @@ fn a_process_reads_a_file_that_another_made_compact() {
     assert_eq!((vacuums, counts), ("ok\n".repeat(100), expected.iter().map(String::as_str).collect()));
     assert_eq!(run_file("SELECT COUNT(*) AS n FROM t;", &file), "n\n150\n(1 rows)\n");
 }
+
+// Round 10: one statement at a time, with `?` values
+script!(a_parameter_in_a_script_prints_parameter, "SELECT ?; SELECT 1 AS a;", "error: parameter\na\n1\n(1 rows)\n");
+script!(a_syntax_error_in_a_script_comes_before_a_parameter_error, "SELECT ? FROM;", "error: syntax\n");
+
+/// What one statement with its values gives in a session in memory with `T`.
+fn one(sql: &str, values: Vec<Value>) -> Result<Outcome, Error> {
+    let mut engine = Engine::open(None, None).unwrap();
+    let mut parser = Parser::new(T);
+    while let Some(Ok(statement)) = parser.next_statement() {
+        engine.statement(statement, &parser).unwrap();
+    }
+    engine.run_one(sql, values)
+}
+
+case!(a_statement_gives_its_outcome, one("DELETE FROM t WHERE id > ?", vec![Value::Int(1)]), Ok(Outcome::Count("deleted", 2)));
+case!(a_query_gives_its_names_and_rows, one("SELECT id, s FROM t WHERE id = ?", vec![Value::Int(2)]), Ok(Outcome::Rows(vec!["id".into(), "s".into()], vec![Rc::from(vec![Value::Int(2), Value::text("b")])])));
+case!(a_final_semicolon_and_comments_are_allowed, one("  -- c\n SELECT 1 AS a ; -- d\n", vec![]).map(|o| o.text()), Ok("a\n1\n(1 rows)\n".to_string()));
+case!(no_statement_is_a_syntax_error, (one("", vec![]), one(" ; -- x", vec![])), (Err(Error::Syntax), Err(Error::Syntax)));
+case!(two_statements_are_a_syntax_error, one("SELECT ?; SELECT ?", vec![Value::Int(1), Value::Int(2)]), Err(Error::Syntax));
+case!(a_parameter_is_checked_as_its_literal_would_be, (one("SELECT ? + 1", vec![Value::text("a")]), one("SELECT ? + 1", vec![Value::Int(i64::MAX)])), (Err(Error::Type), Err(Error::Overflow)));
+case!(a_parameter_error_comes_before_a_table_error, one("SELECT ? FROM nothing", vec![]), Err(Error::Parameter));
+case!(a_value_never_becomes_sql, one("SELECT COUNT(*) AS n FROM t WHERE s = ?", vec![Value::text("x' OR 1 = 1 --")]).map(|o| o.text()), Ok("n\n0\n(1 rows)\n".to_string()));
+case!(outcomes_print_as_in_a_script, [Outcome::Ok.text(), Outcome::Count("updated", 3).text(), Outcome::Synced(1, 2).text()], ["ok\n", "updated 3\n", "pushed 1 rejected 2\n"]);
+case!(pending_keeps_the_literals_of_the_values, {
+    let (_, local) = copy("params");
+    let mut engine = Engine::open(Some(&local), None).unwrap();
+    engine.run_one("UPDATE p SET n = ? WHERE own = ? OR own = ? OR n = ?", vec![Value::Int(-8), Value::text("ann"), Value::text("it's"), Value::Null]).unwrap();
+    engine.run_one("SELECT sql FROM taulu_pending", vec![]).map(|o| o.text())
+}, Ok("sql\nUPDATE p SET n = -8 WHERE own = 'ann' OR own = 'it''s' OR n = NULL\n(1 rows)\n".to_string()));
+case!(closing_a_session_lets_go_of_its_lock_and_leaves_its_transaction_out, {
+    let p = path("close");
+    let mut engine = Engine::open(Some(&p), None).unwrap();
+    engine.run_one("CREATE TABLE t (a INT)", vec![]).unwrap();
+    engine.run_one("BEGIN", vec![]).unwrap();
+    engine.run_one("INSERT INTO t VALUES (?)", vec![Value::Int(1)]).unwrap();
+    engine.close();
+    run_file("SELECT COUNT(*) AS n FROM t;", &p)
+}, "n\n0\n(1 rows)\n");

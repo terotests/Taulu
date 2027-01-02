@@ -685,7 +685,7 @@ impl<'a> Binder<'a> {
     fn expr(&mut self, expr: &ast::Expr) -> Bound<Typed> {
         use ast::Expr as E;
         let bound = match expr {
-            E::Literal(value) => {
+            E::Literal(value) | E::Param(value) => {
                 let ty = match value {
                     Value::Null => Type::Any,
                     Value::Int(_) => Type::Int,

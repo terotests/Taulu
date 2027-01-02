@@ -160,6 +160,7 @@ fn symbol(b: u8, pair: &[u8]) -> (Token, usize) {
         b'=' => "=",
         b'<' => "<",
         b'>' => ">",
+        b'?' => "?",
         _ => return (Token::Bad, 1),
     };
     (Token::Sym(one), 1)

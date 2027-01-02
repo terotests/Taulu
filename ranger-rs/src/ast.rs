@@ -27,6 +27,8 @@ pub enum Expr {
     Column(ColumnRef),
     /// CURRENT_USER
     User,
+    /// `?`: the value given for parameter k of the statement, counted from 1
+    Param(int),
     Call(Call),
     Chain(Chain),
     Scalar(Box<Query>),

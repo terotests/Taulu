@@ -14,6 +14,8 @@ class Binder {
   ; CREATE TABLE from the database file: a foreign key that names a table not
   ; there (dropped, or made later in a compact file) is left out, not an error
   def trusted:boolean false
+  ; the values of the statement's `?`, in order
+  def params:[Value]
 
   Constructor (c:Catalog) {
     cat = c
@@ -64,6 +66,7 @@ class Binder {
       case EK.Agg { return this.aggregate(e s) }
       case EK.Win { return this.window(e s) }
       case EK.User { return this.node(e 2) }
+      case EK.Param { return this.param(e) }
     }
     return this.operation(e s)
   }
@@ -71,6 +74,16 @@ class Binder {
   fn constant:PExpr (e:Expr) {
     def p:PExpr (new PExpr)
     def v:Value (unwrap e.value)
+    p.value = v
+    p.ty = v.kind
+    return p
+  }
+
+  ; A `?` is the literal of its value: the same type, checks and errors.
+  fn param:PExpr (e:Expr) {
+    def p:PExpr (new PExpr)
+    def v:Value (Val.nul())
+    if (e.slot < (array_length params)) { v = (itemAt params e.slot) }
     p.value = v
     p.ty = v.kind
     return p

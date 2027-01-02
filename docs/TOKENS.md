@@ -237,6 +237,32 @@ without a file, and a foreign key whose parent table is missing when a compact f
 | Lines added, with unit tests | 590 | 737 | 826 | 598 |
 | Unit tests | 996 | 1,545 | 874 | 1,031 |
 
+## Round 10: the engine as a library, `?` parameters
+
+One agent per language ([the task](rounds/10-api.md)), starting from round 9: a new module `api`
+(open a session, run one statement with its `?` values, typed results, close), `?` in SQL with the
+new error `parameter`, and `taulu --api`, which runs requests in the file's value form so that the
+interface can be tested from outside. The new tests (`tests/params.py`: hand-made cases, and
+generated scripts with most of their literals sent as parameters, against SQLite's answers) were kept
+out of the agents' folders.
+
+| | Blood | Ranger .rgr | Ranger .rs | Rust |
+| --- | --- | --- | --- | --- |
+| Hidden tests wrong, first run | 0 | 0 | 0 | 0 |
+
+The `.rgr` source did not build for Ranger's Rust targets: its `Engine` constructor calls
+`this.clear()`, and the Rust output of a method called from a constructor uses a `self` that is not
+there yet. The call was written out in the constructor (a fault of Ranger's Rust output).
+
+| | Blood | Ranger .rgr | Ranger .rs | Rust |
+| --- | --- | --- | --- | --- |
+| Net tokens | 147,000 | 133,000 | 147,000 | 116,000 |
+| Time | 9 min | 7 min | 8 min | 7 min |
+| Tool calls | 53 | 48 | 53 | 43 |
+| Lines added, engine | 473 | 430 | 534 | 407 |
+| Lines added, with unit tests | 888 | 784 | 1,061 | 727 |
+| Unit tests | 1,062 | 1,652 | 932 | 1,100 |
+
 ## All rounds
 
 Net tokens with Rust as 1. Round 0 is the mean of five agents, the others one agent each, so
@@ -254,3 +280,4 @@ small differences can be chance.
 | 7: 64-bit integers, overflow, depth | 1.4 | 1.6 | 1.9 | 1 |
 | 8: CHECK, foreign keys | 0.9 | 1.0 | 1.0 | 1 |
 | 9: VACUUM, compact file | 1.2 | 1.1 | 1.0 | 1 |
+| 10: library interface, `?` | 1.3 | 1.1 | 1.3 | 1 |

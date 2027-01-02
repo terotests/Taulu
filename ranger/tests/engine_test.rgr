@@ -158,7 +158,130 @@ class EngineTest {
     t.equal("a compact server still knows the copy" EngineTest.stored(l (sync + " SELECT id FROM t ORDER BY id;")) "pushed 1 rejected 0/id/1/3/4/(3 rows)")
   }
 
+  ; The error `parameter` of a statement run with `count` values, "" when none.
+  sfn paramProblem:string (sql:string count:int inScript:boolean) {
+    def p:Parser (new Parser(sql))
+    def st:Stmt (p.nextStmt())
+    return Engine.paramProblem(st count inScript)
+  }
+
+  sfn round10:void (t:Check) {
+    EngineTest.is(t "a parameter in a script is error: parameter" "SELECT ?; SELECT 1 a;" "error: parameter/a/1/(1 rows)")
+    EngineTest.is(t "a syntax error comes before parameter" "SELECT ? FROM;" "error: syntax")
+    EngineTest.is(t "a question mark inside a text is no parameter" "SELECT 'a?' x;" "x/a?/(1 rows)")
+    EngineTest.is(t "a script without parameters prints as before" "CREATE TABLE a (n INT); INSERT INTO a VALUES (1); SELECT n FROM a;" "ok/inserted 1/n/1/(1 rows)")
+    t.equal("a count of values other than the parameters is parameter" EngineTest.paramProblem("SELECT ?, ?" 1 false) "parameter")
+    t.equal("values for a statement without parameters are parameter" EngineTest.paramProblem("SELECT 1" 1 false) "parameter")
+    t.equal("a value for each parameter is fine" EngineTest.paramProblem("SELECT ?, ?" 2 false) "")
+    t.equal("a parameter in a kept view is parameter" EngineTest.paramProblem("CREATE VIEW v AS SELECT ?" 1 false) "parameter")
+    t.equal("a parameter in a CHECK is parameter" EngineTest.paramProblem("CREATE TABLE a (n INT CHECK (n > ?))" 1 false) "parameter")
+    t.equal("a parameter in a policy is parameter" EngineTest.paramProblem("CREATE POLICY p ON a TO r USING (n = ?)" 1 false) "parameter")
+    t.equal("parameter comes before an overflowing literal" EngineTest.paramProblem("SELECT ?, 99999999999999999999" 0 false) "parameter")
+    t.equal("an overflowing literal stays overflow when the count fits" EngineTest.paramProblem("SELECT ?, 99999999999999999999" 1 false) "")
+    t.equal("syntax comes before parameter" EngineTest.paramProblem("SELECT ? FROM" 0 false) "")
+    t.equal("INSERT, UPDATE, DELETE and WITH take parameters" (EngineTest.paramProblem("INSERT INTO a VALUES (?)" 1 false) + EngineTest.paramProblem("UPDATE a SET n = ?" 1 false) + EngineTest.paramProblem("DELETE FROM a WHERE n = ?" 1 false) + EngineTest.paramProblem("WITH w AS (SELECT ? x) SELECT x FROM w" 1 false)) "")
+    def vals:[Value]
+    push vals (Val.nul())
+    push vals (Val.int(-5))
+    push vals (Val.text("it's"))
+    def marks:[int]
+    push marks 1
+    push marks 4
+    push marks 7
+    t.equal("the kept text has each parameter as the literal of its value" Engine.withLiterals("(?, ?, ?)" marks vals) "(NULL, -5, 'it''s')")
+    t.equal("the literal of the smallest INT is exact" Engine.literal(Val.int(Ints.min())) "-9223372036854775808")
+    t.equal("a value in the value form" Engine.valueForm(Val.text("ä b")) "T4:ä b")
+    def pos:JournalPos (new JournalPos)
+    def read:Value (Engine.readValue("I-7 N" pos 5))
+    t.equal("a value is read in the value form" (Val.show(read) + " " + (to_string pos.at)) "-7 3")
+    EngineTest.results(t)
+    EngineTest.sessions(t)
+  }
+
+  ; A value of a query's first row and column run alone, as a script prints it.
+  sfn cell:string (en:Engine sql:string) {
+    def none:[Value]
+    def r:Result (en.one(sql none))
+    if (r.kind != RK.Rows) { return r.show() }
+    if ((array_length r.rows) == 0) { return "none" }
+    def row:Row (itemAt r.rows 0)
+    return Val.show((itemAt row.v 0))
+  }
+
+  ; Sessions on one file, and what a local copy keeps of a statement with
+  ; parameters.
+  sfn sessions:void (t:Check) {
+    def path:string (EngineTest.emptied("engine-params.taulu"))
+    def a:Engine (new Engine)
+    def b:Engine (new Engine)
+    a.start(path "")
+    b.start(path "")
+    def none:[Value]
+    def two:[Value]
+    push two (Val.int(1))
+    push two (Val.text("x"))
+    a.one("CREATE TABLE t (id INT PRIMARY KEY, s TEXT)" none)
+    a.one("INSERT INTO t VALUES (?, ?)" two)
+    t.equal("a session reads what another on the same file committed" EngineTest.cell(b "SELECT s FROM t WHERE id = 1") "x")
+    a.one("BEGIN" none)
+    a.one("DELETE FROM t" none)
+    t.equal("a session does not see what another has not committed" EngineTest.cell(b "SELECT COUNT(*) FROM t") "1")
+    a.finish()
+    def c:Engine (new Engine)
+    c.start(path "")
+    t.equal("ending a session rolls back its open transaction" EngineTest.cell(c "SELECT COUNT(*) FROM t") "1")
+    b.finish()
+    c.finish()
+
+    def server:string (EngineTest.emptied("engine-params-server.taulu"))
+    def copy:string (EngineTest.emptied("engine-params-copy.taulu"))
+    EngineTest.stored(server "CREATE TABLE t (id INT, s TEXT);")
+    def l:Engine (new Engine)
+    l.start(copy "")
+    l.one(("SYNC '" + server + "'") none)
+    def vals:[Value]
+    push vals (Val.int(-2))
+    push vals (Val.text("it's"))
+    l.one("INSERT INTO t VALUES (?, ?) " vals)
+    def nul:[Value]
+    push nul (Val.nul())
+    l.one("UPDATE t SET s = ? WHERE id = -2" nul)
+    t.equal("taulu_pending keeps each parameter as the literal of its value" EngineTest.cell(l "SELECT sql FROM taulu_pending WHERE n = 1") "INSERT INTO t VALUES (-2, 'it''s')")
+    t.equal("a NULL parameter is kept as NULL" EngineTest.cell(l "SELECT sql FROM taulu_pending WHERE n = 2") "UPDATE t SET s = NULL WHERE id = -2")
+    l.finish()
+  }
+
+  ; Each kind of result prints as a script prints it.
+  sfn results:void (t:Check) {
+    t.equal("ok prints ok" (Result.ok()).show() "ok")
+    t.equal("a count prints its word and number" (Result.counted("deleted" 3)).show() "deleted 3")
+    t.equal("a SYNC prints pushed and rejected" (Result.synced(2 1)).show() "pushed 2 rejected 1")
+    t.equal("an error prints its kind" (Result.failed("parameter")).show() "error: parameter")
+    def row:Row (new Row)
+    push row.v (Val.int(1))
+    push row.v (Val.nul())
+    def names:[string]
+    push names "a"
+    push names "?"
+    def rows:[Row]
+    push rows row
+    t.equal("rows print their names, values and number" (Result.table(names rows)).show() "a|?\n1|NULL\n(1 rows)")
+    def en:Engine (new Engine)
+    def one:[Value]
+    push one (Val.text("x"))
+    def r:Result (en.one("SELECT ? AS v" one))
+    t.equal("a statement run alone gives typed rows" ((to_string (array_length r.rows)) + " " + (join r.names ",")) "1 v")
+    def none:[Value]
+    def e:Result (en.one("SELECT 1; SELECT 2" none))
+    t.equal("two statements at once are syntax" e.error "syntax")
+    def e2:Result (en.one(" -- nothing\n ;" none))
+    t.equal("no statement is syntax" e2.error "syntax")
+    def e3:Result (en.one("  SELECT 1 ; -- done" none))
+    t.yes("a statement with its ; and comments around it runs" (e3.kind == RK.Rows))
+  }
+
   sfn all:void (t:Check) {
+    EngineTest.round10(t)
     EngineTest.round9(t)
     EngineTest.round8(t)
     EngineTest.round7(t)

@@ -100,6 +100,118 @@ pub fn show(v: &Value) -> string {
     }
 }
 
+/// The literal of a value in SQL: `NULL`, the decimal INT (with `-` when
+/// negative), or the TEXT between single quotes with each `'` doubled.
+pub fn sql_literal(v: &Value) -> string {
+    match v {
+        Value::Null => "NULL".to_string(),
+        Value::Int(n) => format!("{}", n),
+        Value::Text(s) => {
+            let mut out = String::new();
+            out.push('\'');
+            let mut first = true;
+            for piece in s.split('\'') {
+                if !first {
+                    out.push_str("''");
+                }
+                out.push_str(piece);
+                first = false;
+            }
+            out.push('\'');
+            out
+        }
+    }
+}
+
+// ---- the value form: `N`, `I<decimal>` or `T<n>:<n bytes>`
+
+/// Appends the value form of a value.
+pub fn put_form(out: &mut String, v: &Value) {
+    match v {
+        Value::Null => out.push('N'),
+        Value::Int(n) => out.push_str(&format!("I{}", n)),
+        Value::Text(s) => {
+            out.push_str(&format!("T{}:", s.as_bytes().len()));
+            out.push_str(s);
+        }
+    }
+}
+
+/// A value read in the value form and the offset after it; `next` is -1
+/// when the bytes there are not a value.
+pub struct FormRead {
+    pub v: Value,
+    pub next: int,
+}
+
+fn form_read(v: Value, next: int) -> FormRead {
+    FormRead { v: v, next: next }
+}
+
+fn is_digit_byte(b: &[u8], at: usize) -> bool {
+    at < b.len() && b[at] >= 48 && b[at] <= 57
+}
+
+/// Reads the value in the value form that starts at byte `at` of `b`. An
+/// INT outside the range, or a TEXT longer than the bytes left, is not one.
+pub fn read_form(b: &[u8], at: usize) -> FormRead {
+    let broken = form_read(Value::Null, -1);
+    if at >= b.len() {
+        return broken;
+    }
+    let c = b[at];
+    let mut i = at + 1;
+    if c == 78 {
+        return form_read(Value::Null, i as int);
+    }
+    if c == 73 {
+        let negative = i < b.len() && b[i] == 45;
+        if negative {
+            i += 1;
+        }
+        if !is_digit_byte(b, i) {
+            return broken;
+        }
+        // counted down, so that the smallest INT fits
+        let mut n: long = 0;
+        while is_digit_byte(b, i) {
+            let d: long = (b[i] as int - 48) as long;
+            if n < -1000000000000000 && n < (smallest() + d) / 10 {
+                return broken;
+            }
+            n = n * 10 - d;
+            i += 1;
+        }
+        if !negative {
+            if n == smallest() {
+                return broken;
+            }
+            n = 0 - n;
+        }
+        return form_read(Value::Int(n), i as int);
+    }
+    if c == 84 {
+        let mut n: int = 0;
+        let mut digits: int = 0;
+        while is_digit_byte(b, i) && digits < 12 {
+            n = n * 10 + (b[i] as int - 48);
+            i += 1;
+            digits += 1;
+        }
+        if digits == 0 || i >= b.len() || b[i] != 58 {
+            return broken;
+        }
+        i += 1;
+        if i as int + n > b.len() as int {
+            return broken;
+        }
+        let end = i + n as usize;
+        let t = String::from_utf8_lossy(&b[i..end]).to_string();
+        return form_read(text(&t), end as int);
+    }
+    broken
+}
+
 pub fn is_null(v: &Value) -> bool {
     match v {
         Value::Null => true,

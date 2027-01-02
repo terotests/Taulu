@@ -18,6 +18,7 @@ and this repository now builds with it. "Here" says what is left of each workaro
 | `.rgr` | Rust | `for list c:T i` copies each `c` with everything in it when `T` is a plain value class. Inside another loop this made window functions 19 s instead of 0.1 s for 50,000 rows | the loop over the big objects stays outside | fixed in 4.3.0, for loops like this one |
 | `.rgr` | PHP | `a == b` of two strings is PHP's loose `==`, which compares numeric strings as numbers: `'0' == '00'` and `'1e1' == '10'` are true | removed: equality is `==`. `Val.cmpText` stays for the order of texts | fixed in 4.3.0 |
 | `.rs` | Go | `native!` code cannot import `syscall`, so it has no `flock` | removed: Go calls `syscall.Flock` | fixed in 4.3.0, `go_import:` arms |
+| `.rgr` | Rust | `Constructor () { this.clear() }` in a class whose methods take `__self_rc`: the constructor calls `Engine::clear(__self_rc)`, which does not exist yet, and rustc refuses it (4.4.0, round 10) | the method's body written out in the constructor | open |
 | `.rgr`, `.rs` | all | the standard library reads and writes whole files only: no appending at an offset, `fsync` or lock | `vfs` defines them with a template (`.rgr`) or `native!` arm (`.rs`) per target; JavaScript and Java have no `flock` and do not lock | by design |
 
 ## 64-bit integers (round 7)

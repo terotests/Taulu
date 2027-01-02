@@ -4,7 +4,7 @@ namespace taulu
 
 /// Why a statement failed; prints as the word after `error: `.
 @derive(Copy, Eq, Show)
-pub enum Kind { Syntax, Table, Column, Type, Aggregate, Arity, Constraint, Cardinality, Transaction, Storage, Permission, Overflow }
+pub enum Kind { Syntax, Table, Column, Type, Aggregate, Arity, Constraint, Cardinality, Transaction, Storage, Permission, Overflow, Parameter }
 
 @derive(Copy)
 pub struct SqlError { kind: Kind }
@@ -23,6 +23,7 @@ pub fn Kind.word(k: Kind) -> str {
         .Storage => "storage"
         .Permission => "permission"
         .Overflow => "overflow"
+        .Parameter => "parameter"
     }
 }
 
@@ -89,6 +90,75 @@ pub fn write_value(v: Value, mut out: std.bytes.Bytes) {
         .Null => out.push_str("NULL")
         .Int(i) => out.push_i64(i)
         .Text(t) => out.push_str(t)
+    }
+}
+
+/// The literal that stands for `v` in a statement: `NULL`, the decimal INT (with `-` when negative),
+/// or the TEXT between single quotes with each `'` doubled.
+pub fn sql_literal(v: Value) -> str {
+    match v {
+        .Null => "NULL"
+        .Int(i) => "$i"
+        .Text(t) => "'${t.replace("'", "''")}'"
+    }
+}
+
+/// Adds the value form of `v`, as the database file and `--api` write it: `N`, `I<decimal>` or
+/// `T<n>:<n bytes>`.
+pub fn put_value(v: Value, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_byte('N')
+        .Int(i) => {
+            out.push_byte('I')
+            out.push_i64(i)
+        }
+        .Text(t) => {
+            out.push_byte('T')
+            out.push_u64(t.len())
+            out.push_byte(':')
+            out.push_str(t)
+        }
+    }
+}
+
+/// A decimal number of at most 19 digits at `at`, which then stands after it; `None` when there is no digit.
+pub fn read_digits(b: [u8], mut at: u64) -> Option<u64> {
+    let from = at
+    let n: u64 = 0
+    while at < b.len() && b[at] >= '0' && b[at] <= '9' && at - from < 19 {
+        n = n * 10 + (b[at] - '0').to_u64()
+        at += 1
+    }
+    if at == from { .None } else { .Some(n) }
+}
+
+/// The value in value form at `at`, which then stands after it. Anything else fails with `storage`.
+pub fn read_value(b: [u8], mut at: u64) -> Value fails { SqlError } {
+    let bad = SqlError { kind: .Storage }
+    if at >= b.len() { fail bad }
+    at += 1
+    match b[at - 1] {
+        'N' => .Null
+        'I' => {
+            let negative = at < b.len() && b[at] == '-'
+            if negative { at += 1 }
+            let .Some(n) = read_digits(b, mut at) else { fail bad }
+            // 2^63 is an INT only as the least one; negated in u64, which cannot overflow.
+            let most: u64 = 1 << 63
+            if n > most || n == most && !negative { fail bad }
+            let zero: u64 = 0
+            .Int(if negative { zero.wrapping_sub(n).cast_signed() } else { n.cast_signed() })
+        }
+        'T' => {
+            let .Some(n) = read_digits(b, mut at) else { fail bad }
+            if at >= b.len() || b[at] != ':' { fail bad }
+            at += 1
+            if n > b.len() - at { fail bad }
+            let text = std.text.from_utf8_slice(b[at..at + n]) catch { std.Malformed { .. } => fail bad }
+            at += n
+            .Text(text)
+        }
+        _ => fail bad
     }
 }
 

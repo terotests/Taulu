@@ -3,8 +3,13 @@ namespace taulu
 
 /// `spans` says where each token is in `script`; `first` is the first token of the latest statement.
 /// `depth` is how deep in the statement the parser is, `peak` the deepest it has been in the part
-/// that is being measured ([`expr`]).
-pub struct Parser { toks: Vec<Tok>, at: u64, script: str, spans: Vec<u64>, first: u64, depth: u64, peak: u64 }
+/// that is being measured ([`expr`]). `params` counts the `?` of the latest statement so far and
+/// `given` is how many values a statement is run with (none in a script). `overflow` is set when the
+/// statement has an integer literal too large for an INT, which is reported after the statement is read.
+pub struct Parser {
+    toks: Vec<Tok>, at: u64, script: str, spans: Vec<u64>, first: u64, depth: u64, peak: u64,
+    params: u64, given: u64, overflow: bool,
+}
 
 /// A statement nested deeper than this fails with `syntax` while it is parsed, before the stack
 /// grows further, so that binding and evaluating it cannot run out of stack either. Each pair of
@@ -14,7 +19,7 @@ pub const MAX_DEPTH: u64 = 450
 pub fn Parser.new(script: str) -> Parser {
     let spans: Vec<u64> = []
     let toks = scan(script, mut spans)
-    Parser { toks, at: 0, script: script.clone(), spans, first: 0, depth: 0, peak: 0 }
+    Parser { toks, at: 0, script: script.clone(), spans, first: 0, depth: 0, peak: 0, params: 0, given: 0, overflow: false }
 }
 
 /// The latest statement as written, from its first token to the last one before its `;`.
@@ -28,6 +33,34 @@ pub fn Parser.statement_text(p: Parser) -> str {
 pub fn Parser.whole_text(p: Parser) -> str {
     if !ends_in_semicolon(p) { return p.statement_text() }
     text_between(p, p.spans[2 * p.first], p.spans[2 * (p.at - 1)])
+}
+
+/// [`Parser.whole_text`] with each `?` replaced by the literal of its value in `values`.
+pub fn Parser.filled_text(p: Parser, values: [Value]) -> str {
+    let whole = p.whole_text()
+    if values.is_empty() { return whole }
+    let start = p.spans[2 * p.first]
+    let end = start + whole.len()
+    let b: [u8] = p.script
+    let out = std.bytes.Bytes.new()
+    let from = start
+    let k: u64 = 0
+    for i in p.first..p.at {
+        if !is_sym_at(p, i, "?") || p.spans[2 * i] >= end { continue }
+        out.push_bytes(b[from..p.spans[2 * i]])
+        if k < values.len() { out.push_str(sql_literal(values[k])) }
+        k += 1
+        from = p.spans[2 * i + 1]
+    }
+    out.push_bytes(b[from..end])
+    out.into_str_lossy()
+}
+
+/// Whether nothing but `;` follows what has been read.
+pub fn Parser.only_end_left(p: Parser) -> bool {
+    let i = p.at
+    while is_sym_at(p, i, ";") { i += 1 }
+    p.toks[i] is .End
 }
 
 priv fn ends_in_semicolon(p: Parser) -> bool { p.at > p.first && is_sym_at(p, p.at - 1, ";") }
@@ -91,9 +124,20 @@ priv fn need_name(mut p: Parser) -> str fails { SqlError } {
     n
 }
 
-/// An integer literal; one too large for an INT fails with `overflow`.
-priv fn opt_int(mut p: Parser) -> Option<i64> fails { SqlError } {
-    if p.toks[p.at] is .Big(_) { fail overflow() }
+/// Reads an integer literal too large for an INT, which is noted; the statement then fails with
+/// `overflow` unless a problem comes before it.
+priv fn too_big(mut p: Parser) -> bool {
+    let hit = p.toks[p.at] is .Big(_)
+    if hit {
+        p.overflow = true
+        p.at += 1
+    }
+    hit
+}
+
+/// An integer literal; one too large for an INT is noted, as 0.
+priv fn opt_int(mut p: Parser) -> Option<i64> {
+    if too_big(mut p) { return .Some(0) }
     let found: Option<i64> = if p.toks[p.at] is .Int(n) { .Some(n) } else { .None }
     if found.is_some() { p.at += 1 }
     found
@@ -107,7 +151,7 @@ priv fn opt_least(mut p: Parser) -> bool {
 }
 
 priv fn need_count(mut p: Parser) -> u64 fails { SqlError } {
-    let .Some(n) = opt_int(mut p)? else { fail syntax() }
+    let .Some(n) = opt_int(mut p) else { fail syntax() }
     n.to_u64()
 }
 
@@ -126,13 +170,17 @@ priv fn names_in_parens(mut p: Parser) -> Vec<str> fails { SqlError } {
 
 /// The next statement, or `None` at the end of the script. After a failure the
 /// parser stands after the next `;`. Read from left to right, the first problem decides the
-/// error: `overflow` for an integer literal too large for an INT, `syntax` for any other.
+/// error: `overflow` for an integer literal too large for an INT, `syntax` for any other. A statement
+/// in the grammar fails with `parameter` before `overflow` when it has a `?` where none may stand
+/// (in a kept statement) or a number of them other than `given`.
 pub fn next_statement(mut p: Parser) -> Option<Statement> fails { SqlError } {
     while eat_sym(mut p, ";") {}
     if p.toks[p.at] is .End { return .None }
     p.first = p.at
     p.depth = 0
     p.peak = 0
+    p.params = 0
+    p.overflow = false
     let s = try {
         let s = statement(mut p)?
         if !(p.toks[p.at] is .End) { need_sym(mut p, ";")? }
@@ -140,11 +188,13 @@ pub fn next_statement(mut p: Parser) -> Option<Statement> fails { SqlError } {
     } catch {
         SqlError { kind } => {
             // A literal too large where it cannot stand is still first of all too large.
-            let found = if kind == .Syntax && p.toks[p.at] is .Big(_) { Kind.Overflow } else { kind }
+            let found = if p.overflow || kind == .Syntax && p.toks[p.at] is .Big(_) { Kind.Overflow } else { kind }
             while !is_sym(p, ";") && !(p.toks[p.at] is .End) { p.at += 1 }
             fail SqlError { kind: found }
         }
     }
+    if p.params != p.given || p.params > 0 && is_kept(s) { fail SqlError { kind: .Parameter } }
+    if p.overflow { fail overflow() }
     .Some(move s)
 }
 
@@ -344,16 +394,16 @@ priv fn column_def(mut p: Parser, mut checks: Vec<Ex>, mut keys: Vec<ForeignKey>
 priv fn default_literal(mut p: Parser) -> Value fails { SqlError } {
     if eat_sym(mut p, "-") {
         if opt_least(mut p) { return .Int(std.i64.MIN) }
-        let .Some(n) = opt_int(mut p)? else { fail syntax() }
+        let .Some(n) = opt_int(mut p) else { fail syntax() }
         return .Int(-n)
     }
-    let .Some(v) = opt_literal(mut p)? else { fail syntax() }
+    let .Some(v) = opt_literal(mut p) else { fail syntax() }
     v
 }
 
-/// A literal; an integer too large for an INT fails with `overflow`.
-priv fn opt_literal(mut p: Parser) -> Option<Value> fails { SqlError } {
-    if p.toks[p.at] is .Big(_) { fail overflow() }
+/// A literal; an integer too large for an INT is noted, as 0.
+priv fn opt_literal(mut p: Parser) -> Option<Value> {
+    if too_big(mut p) { return .Some(.Int(0)) }
     let found: Option<Value> = match p.toks[p.at] {
         .Int(n) => .Some(Value.Int(n))
         .Text(t) => .Some(Value.Text(t.clone()))
@@ -667,7 +717,11 @@ priv fn negate_if(negated: bool, move e: Ex) -> Ex { if negated { .Not(move e) }
 
 /// Parentheses, a subquery, a function call and CASE are one level deeper than what holds them.
 priv fn primary(mut p: Parser) -> Ex fails { SqlError } {
-    if opt_literal(mut p)? is .Some(v) { return .Lit(v) }
+    if opt_literal(mut p) is .Some(v) { return .Lit(v) }
+    if eat_sym(mut p, "?") {
+        p.params += 1
+        return .Param(p.params - 1)
+    }
     if eat_sym(mut p, "(") {
         enter(mut p)?
         let e: Ex = if starts_query(p) { .Scalar(query(mut p)?) } else { expr(mut p, 0)? }
@@ -771,7 +825,7 @@ priv fn bound(mut p: Parser) -> i64 fails { SqlError } {
     }
     let n: i64 = FAR
     if !eat_word(mut p, "unbounded") {
-        let .Some(k) = opt_int(mut p)? else { fail syntax() }
+        let .Some(k) = opt_int(mut p) else { fail syntax() }
         n = k
     }
     if eat_word(mut p, "preceding") { return -n }

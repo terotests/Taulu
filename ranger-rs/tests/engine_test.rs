@@ -1,6 +1,7 @@
 use ranger::prelude::*;
 
 use crate::journal;
+use crate::value::Value;
 
 const TABLE: &str = "CREATE TABLE t (id INT PRIMARY KEY, a INT DEFAULT 7, s TEXT NOT NULL DEFAULT 'd');";
 
@@ -922,4 +923,87 @@ fn a_small_file_is_not_made_compact_by_itself() {
     let path = scratch("engine-vacuum-small");
     on_file("CREATE TABLE t (n INT); INSERT INTO t VALUES (1); UPDATE t SET n = 2; UPDATE t SET n = 3;", &path);
     assert!(contents(&path).starts_with("taulu 1\n"));
+}
+
+// ---- parameters and one statement at a time
+
+fn one(e: &mut crate::engine::Engine, sql: &str, values: Vec<crate::value::Value>) -> string {
+    crate::engine::show(&e.run(sql, &values))
+}
+
+fn memory() -> crate::engine::Engine {
+    crate::engine::session("", "").unwrap()
+}
+
+#[test]
+fn a_parameter_in_a_script_is_a_parameter_error() {
+    assert_eq!(run("SELECT ?; SELECT ? FROM; CREATE VIEW v AS SELECT ?;"), "error: parameter\nerror: syntax\nerror: parameter\n");
+}
+
+#[test]
+fn a_script_without_parameters_prints_what_it_printed_before() {
+    assert_eq!(run("CREATE TABLE k (a INT); INSERT INTO k VALUES (1), (2); UPDATE k SET a = 3 WHERE a = 1; DELETE FROM k WHERE a = 2; SELECT a FROM k; SELECT a FROM nope;"), "ok\ninserted 2\nupdated 1\ndeleted 1\na\n3\n(1 rows)\nerror: table\n");
+}
+
+#[test]
+fn run_gives_the_values_to_the_parameters_in_order() {
+    let mut e = memory();
+    assert_eq!(one(&mut e, "SELECT ? - ?, ? || 'x'", vec![Value::Int(10), Value::Int(3), Value::Null]), "?|?\n7|NULL\n(1 rows)\n");
+}
+
+#[test]
+fn run_finds_a_wrong_number_of_values_before_the_statement_runs() {
+    let mut e = memory();
+    let out = (one(&mut e, "CREATE TABLE k (a INT)", vec![]), one(&mut e, "INSERT INTO nope VALUES (?)", vec![]), one(&mut e, "INSERT INTO k VALUES (1)", vec![Value::Int(1)]), one(&mut e, "SELECT COUNT(*) FROM k", vec![]));
+    assert_eq!(out, ("ok\n".to_string(), "error: parameter\n".to_string(), "error: parameter\n".to_string(), "?\n0\n(1 rows)\n".to_string()));
+}
+
+#[test]
+fn run_refuses_a_parameter_in_a_statement_that_is_kept() {
+    let mut e = memory();
+    let out = (one(&mut e, "CREATE VIEW v AS SELECT ?", vec![Value::Int(1)]), one(&mut e, "CREATE TABLE k (a INT CHECK (a > ?))", vec![Value::Int(1)]), one(&mut e, "CREATE POLICY p ON k TO r USING (a = ?)", vec![Value::Int(1)]));
+    assert_eq!(out, ("error: parameter\n".to_string(), "error: parameter\n".to_string(), "error: parameter\n".to_string()));
+}
+
+#[test]
+fn a_syntax_error_comes_before_a_parameter_error() {
+    let mut e = memory();
+    assert_eq!(one(&mut e, "SELECT ? FROM", vec![]), "error: syntax\n");
+}
+
+#[test]
+fn run_keeps_the_transaction_and_the_user_between_statements() {
+    let mut e = memory();
+    one(&mut e, "CREATE TABLE k (a INT)", vec![]);
+    one(&mut e, "BEGIN", vec![]);
+    one(&mut e, "INSERT INTO k VALUES (?)", vec![Value::Int(1)]);
+    one(&mut e, "ROLLBACK", vec![]);
+    one(&mut e, "SET USER Bob", vec![]);
+    assert_eq!(one(&mut e, "SELECT CURRENT_USER, (SELECT COUNT(*) FROM k)", vec![]), "?|?\nbob|0\n(1 rows)\n");
+}
+
+#[test]
+fn a_session_in_memory_takes_its_user_in_lower_case() {
+    let mut e = crate::engine::session("", "Ann").unwrap();
+    assert_eq!(one(&mut e, "SELECT CURRENT_USER", vec![]), "?\nann\n(1 rows)\n");
+}
+
+#[test]
+fn a_pending_transaction_keeps_the_literals_of_its_values() {
+    let (_, copy) = with_copy("engine-pending-values");
+    let mut e = crate::engine::session(&copy, "").unwrap();
+    one(&mut e, "INSERT INTO p SELECT ?, ?, LENGTH(?) WHERE ? IS NULL", vec![Value::Int(-7), crate::value::text("ann"), crate::value::text("o'k"), Value::Null]);
+    e.close();
+    assert_eq!(on_file("SELECT sql FROM taulu_pending;", &copy), "sql\nINSERT INTO p SELECT -7, 'ann', LENGTH('o''k') WHERE NULL IS NULL\n(1 rows)\n");
+}
+
+#[test]
+fn close_rolls_back_an_open_transaction_and_lets_the_lock_go() {
+    let path = scratch("engine-close");
+    let mut e = crate::engine::session(&path, "").unwrap();
+    one(&mut e, "CREATE TABLE k (a INT)", vec![]);
+    one(&mut e, "BEGIN", vec![]);
+    one(&mut e, "INSERT INTO k VALUES (1)", vec![]);
+    e.close();
+    assert_eq!(on_file("SELECT COUNT(*) AS n FROM k;", &path), "n\n0\n(1 rows)\n");
 }

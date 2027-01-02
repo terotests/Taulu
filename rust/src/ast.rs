@@ -67,6 +67,18 @@ pub enum Statement {
 }
 
 impl Statement {
+    /// Whether the statement is kept to be run again (CREATE VIEW, TABLE, INDEX or
+    /// POLICY), where a `?` can have no value.
+    pub fn is_kept(&self) -> bool {
+        matches!(
+            self,
+            Statement::CreateTable { .. }
+                | Statement::CreateView { .. }
+                | Statement::CreateIndex { .. }
+                | Statement::CreatePolicy { .. }
+        )
+    }
+
     /// Whether it is a CREATE or a DROP, which the file keeps as written.
     pub fn is_definition(&self) -> bool {
         matches!(
@@ -315,6 +327,9 @@ pub struct Over {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
     Literal(Value),
+    /// A `?` with the value given for it: a value as its literal is, but never a
+    /// column position or a literal where the grammar asks for one.
+    Param(Value),
     /// The name of the session's user.
     CurrentUser,
     Column(Option<String>, String),
@@ -341,7 +356,7 @@ impl Expr {
     /// The expressions this one is made of, without those of subqueries.
     fn parts(&self) -> Vec<&Expr> {
         match self {
-            Expr::Literal(_) | Expr::CurrentUser | Expr::Column(..) => Vec::new(),
+            Expr::Literal(_) | Expr::Param(_) | Expr::CurrentUser | Expr::Column(..) => Vec::new(),
             Expr::Scalar(_) | Expr::Exists(_) => Vec::new(),
             Expr::Neg(a) | Expr::Not(a) | Expr::IsNull(a, _) | Expr::InQuery(a, _, _) => vec![a],
             Expr::And(a, b) | Expr::Or(a, b) | Expr::Binary(_, a, b) | Expr::Like(a, b, _) => {

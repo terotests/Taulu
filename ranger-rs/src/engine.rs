@@ -7,6 +7,7 @@ use crate::binder::Binder;
 use crate::catalog::{Catalog, Policy, Touch};
 use crate::evaluate::Ctx;
 use crate::exec;
+use crate::functions;
 use crate::journal;
 use crate::parser::Parser;
 use crate::plan::*;
@@ -45,8 +46,84 @@ pub fn open(path: &str, user: &str) -> Result<Engine, string> {
     Ok(engine)
 }
 
+/// A session on the database of the file at `path`, or on an empty database
+/// in memory when `path` is "", as `user` (the owner when it is "").
+pub fn session(path: &str, user: &str) -> Result<Engine, string> {
+    let name = value::show(&functions::lower(&value::text(user)));
+    if path == "" {
+        let mut engine = Engine::new();
+        engine.start(&name);
+        return Ok(engine);
+    }
+    open(path, &name)
+}
+
 fn storage() -> string {
     fail("storage")
+}
+
+/// What a statement gives: `ok`, a count with its word, what a SYNC pushed
+/// and rejected, the rows of a query, or the kind of its error.
+pub enum Outcome {
+    Done,
+    Count(Count),
+    Synced(Synced),
+    Rows(Listing),
+    Error(string),
+}
+
+/// `word` is `inserted`, `updated` or `deleted`.
+pub struct Count {
+    pub word: string,
+    pub n: int,
+}
+
+pub struct Synced {
+    pub pushed: int,
+    pub rejected: int,
+}
+
+/// The names of the columns of a query, in lower case, and its rows.
+pub struct Listing {
+    pub cols: Vec<string>,
+    pub rows: Vec<Row>,
+}
+
+fn count(word: &str, n: usize) -> Outcome {
+    Outcome::Count(Count { word: word.to_string(), n: n as int })
+}
+
+/// The statement's outcome, or its error as an outcome.
+pub fn outcome(result: Result<Outcome, string>) -> Outcome {
+    match result {
+        Ok(o) => o,
+        Err(kind) => Outcome::Error(kind),
+    }
+}
+
+/// What a script prints for an outcome.
+pub fn show(o: &Outcome) -> string {
+    match o {
+        Outcome::Done => "ok\n".to_string(),
+        Outcome::Count(c) => format!("{} {}\n", c.word, c.n),
+        Outcome::Synced(x) => format!("pushed {} rejected {}\n", x.pushed, x.rejected),
+        Outcome::Error(kind) => format!("error: {}\n", kind),
+        Outcome::Rows(l) => {
+            let mut out = l.cols.join("|");
+            out.push('\n');
+            for r in l.rows.iter() {
+                for i in 0..r.v.len() {
+                    if i > 0 {
+                        out.push('|');
+                    }
+                    out.push_str(&value::show(&r.v[i]));
+                }
+                out.push('\n');
+            }
+            out.push_str(&format!("({} rows)\n", l.rows.len()));
+            out
+        }
+    }
 }
 
 /// The session of `user`; `given` when the user was named, not assumed.
@@ -59,6 +136,7 @@ fn storage() -> string {
 /// made compact, `compacted`; its records start at `records_at`. `pending` has
 /// the ops of the open transaction and `written` the statements that made
 /// them; `locked` is true while the process holds the lock of the file.
+/// `values` are those of the parameters of the statement being run.
 pub struct Engine {
     cat: Catalog,
     user: string,
@@ -77,6 +155,7 @@ pub struct Engine {
     written: Vec<string>,
     locked: bool,
     loading: bool,
+    values: Vec<Value>,
 }
 
 /// The access of a user whom no policy limits.
@@ -84,9 +163,9 @@ fn open_access(user: &str) -> Rc<Access> {
     Rc::new(Access { user: user.to_string(), guards: vec![] })
 }
 
-fn done(ok: bool) -> Result<string, string> {
+fn done(ok: bool) -> Result<Outcome, string> {
     if ok {
-        Ok("ok\n".to_string())
+        Ok(Outcome::Done)
     } else {
         Err(fail("transaction"))
     }
@@ -116,7 +195,7 @@ fn context(b: &Binder) -> Ctx {
 
 impl Engine {
     fn new() -> Engine {
-        Engine { cat: sync::empty_catalog(), user: security::OWNER.to_string(), given: false, access: open_access(security::OWNER), access_at: -1, file: false, path: String::new(), disk: Disk { fd: -1 }, end: 0, generation: 0, compacted: 0, records_at: 0, ledger: Ledger::new(), pending: String::new(), written: vec![], locked: false, loading: false }
+        Engine { cat: sync::empty_catalog(), user: security::OWNER.to_string(), given: false, access: open_access(security::OWNER), access_at: -1, file: false, path: String::new(), disk: Disk { fd: -1 }, end: 0, generation: 0, compacted: 0, records_at: 0, ledger: Ledger::new(), pending: String::new(), written: vec![], locked: false, loading: false, values: vec![] }
     }
 
     /// Names the user of the session, unless it is "".
@@ -149,21 +228,14 @@ impl Engine {
         while !parser.at_end() {
             match parser.statement() {
                 Ok(s) => {
-                    let text = if is_schema(&s) {
-                        parser.text()
-                    } else if self.file {
-                        parser.written()
-                    } else {
-                        String::new()
-                    };
-                    match self.statement(&s, &text) {
-                        Ok(t) => out.push_str(&t),
-                        Err(kind) => out.push_str(&format!("error: {}\n", kind)),
-                    }
+                    // a script gives no values
+                    let none: Vec<Value> = vec![];
+                    let result = self.run_parsed(&parser, &s, &none, false);
+                    out.push_str(&show(&outcome(result)));
                 }
                 Err(kind) => {
                     parser.skip();
-                    out.push_str(&format!("error: {}\n", kind));
+                    out.push_str(&show(&Outcome::Error(kind)));
                 }
             }
         }
@@ -172,8 +244,63 @@ impl Engine {
         out
     }
 
+    /// Runs one statement, with or without a final `;`, whose parameters have
+    /// these values. The session keeps its user, its open transaction and its
+    /// lock for the next one.
+    pub fn run(&mut self, sql: &str, values: &Vec<Value>) -> Outcome {
+        let mut parser = Parser::new(sql);
+        let result = match parser.only_statement() {
+            Ok(s) => self.run_parsed(&parser, &s, values, true),
+            Err(kind) => Err(kind),
+        };
+        outcome(result)
+    }
+
+    /// Ends the session as the end of a script does: an open transaction is
+    /// rolled back and the lock let go. The file is closed.
+    pub fn close(&mut self) {
+        if self.cat.in_transaction() {
+            self.cat.rollback();
+        }
+        self.forget();
+        self.release();
+        if self.file {
+            vfs::close(&self.disk);
+            self.disk = Disk { fd: -1 };
+        }
+    }
+
+    /// Runs the statement the parser has just read, with the values of its
+    /// parameters; `given` when they come from a program, not a script.
+    /// `parameter` when the statement is kept, comes from a script or has
+    /// another number of them.
+    fn run_parsed(&mut self, parser: &Parser, s: &Statement, values: &Vec<Value>, given: bool) -> Result<Outcome, string> {
+        let params = parser.params();
+        let kept = match s {
+            Statement::CreateTable(_) | Statement::CreateView(_) | Statement::CreateIndex(_) | Statement::CreatePolicy(_) => true,
+            _ => false,
+        };
+        if (params > 0 && (kept || !given)) || params != values.len() as int {
+            return Err(fail("parameter"));
+        }
+        let text = if is_schema(s) {
+            parser.text()
+        } else if self.file {
+            parser.written_with(values)
+        } else {
+            String::new()
+        };
+        self.values = vec![];
+        for v in values.iter() {
+            self.values.push(v.clone());
+        }
+        let result = self.statement(s, &text);
+        self.values = vec![];
+        result
+    }
+
     /// Runs a statement; a failed one changes nothing.
-    fn step(&mut self, s: &Statement, text: &str) -> Result<string, string> {
+    fn step(&mut self, s: &Statement, text: &str) -> Result<Outcome, string> {
         self.cat.begin_statement();
         let result = self.perform(s, text);
         self.cat.end_statement(result.is_ok());
@@ -182,7 +309,7 @@ impl Engine {
 
     /// Runs a statement that the user may run. A CREATE leaves its text in the
     /// catalog.
-    fn perform(&mut self, s: &Statement, text: &str) -> Result<string, string> {
+    fn perform(&mut self, s: &Statement, text: &str) -> Result<Outcome, string> {
         if !self.loading {
             security::permit(s, &self.user, self.ledger.copy > 0)?;
         }
@@ -203,7 +330,7 @@ impl Engine {
     /// Runs a statement with the database file: under its lock, after the
     /// records of other processes, and with what it commits in the file
     /// before it returns.
-    fn statement(&mut self, s: &Statement, text: &str) -> Result<string, string> {
+    fn statement(&mut self, s: &Statement, text: &str) -> Result<Outcome, string> {
         match s {
             // (not named `path`: a binding with the name of a field is taken for the field in JavaScript)
             Statement::Sync(server) => return self.sync(server),
@@ -433,17 +560,17 @@ impl Engine {
     // ---- VACUUM
 
     /// `VACUUM`: makes the file one record of the database as it is now.
-    fn vacuum(&mut self) -> Result<string, string> {
+    fn vacuum(&mut self) -> Result<Outcome, string> {
         if self.cat.in_transaction() {
             return Err(fail("transaction"));
         }
         if !self.file {
-            return Ok("ok\n".to_string());
+            return Ok(Outcome::Done);
         }
-        let result: Result<string, string> = match self.take(true) {
+        let result: Result<Outcome, string> = match self.take(true) {
             Ok(_) => {
                 if self.compact() {
-                    Ok("ok\n".to_string())
+                    Ok(Outcome::Done)
                 } else {
                     Err(storage())
                 }
@@ -502,7 +629,7 @@ impl Engine {
 
     /// Brings this local copy, or a file that is to become one, up to date
     /// with the server in the file `path`.
-    fn sync(&mut self, path: &str) -> Result<string, string> {
+    fn sync(&mut self, path: &str) -> Result<Outcome, string> {
         if !self.file {
             return Err(storage());
         }
@@ -520,7 +647,7 @@ impl Engine {
         result
     }
 
-    fn sync_locked(&mut self, path: &str) -> Result<string, string> {
+    fn sync_locked(&mut self, path: &str) -> Result<Outcome, string> {
         if self.ledger.copy == 0 && self.end != self.records_at {
             return Err(storage());
         }
@@ -538,7 +665,7 @@ impl Engine {
     }
 
     /// SYNC with a server whose file is locked and read.
-    fn sync_with(&mut self, server: &mut Engine) -> Result<string, string> {
+    fn sync_with(&mut self, server: &mut Engine) -> Result<Outcome, string> {
         let pending = if self.ledger.copy > 0 { vfs::read(&self.disk, self.ledger.from) } else { String::new() };
         let access = server.access();
         let checks = Binder::new().all_checks(&server.cat);
@@ -549,11 +676,11 @@ impl Engine {
         let mut reader = journal::Reader::new(&x.snapshot, self.end);
         self.apply(&mut reader);
         self.keep_small();
-        Ok(format!("pushed {} rejected {}\n", x.accepted, x.rejected))
+        Ok(Outcome::Synced(Synced { pushed: x.accepted, rejected: x.rejected }))
     }
 
     /// What the statement prints, or the kind of its error.
-    fn execute(&mut self, s: &Statement) -> Result<string, string> {
+    fn execute(&mut self, s: &Statement) -> Result<Outcome, string> {
         match s {
             Statement::Select(q) => self.select(q),
             Statement::Insert(i) => self.insert(i),
@@ -679,38 +806,28 @@ impl Engine {
         }
     }
 
-    fn select(&mut self, q: &Query) -> Result<string, string> {
-        let mut binder = Binder::of(self.access());
+    fn select(&mut self, q: &Query) -> Result<Outcome, string> {
+        let mut binder = Binder::given(self.access(), &self.values);
         let plan = binder.query(&self.cat, q)?;
         let mut ctx = context(&binder);
         let rows = exec::run(&mut ctx, &self.cat, &plan, -1);
         if ctx.failed() {
             return Err(ctx.error.clone());
         }
-        let mut out = String::new();
-        for i in 0..plan.cols.len() {
-            if i > 0 {
-                out.push('|');
-            }
-            out.push_str(&plan.cols[i].name);
+        let mut cols: Vec<string> = Vec::with_capacity(plan.cols.len());
+        for c in plan.cols.iter() {
+            cols.push(c.name.clone());
         }
-        out.push('\n');
+        let mut list: Vec<Row> = Vec::with_capacity(rows.list.len());
         for r in rows.list.iter() {
-            for i in 0..r.v.len() {
-                if i > 0 {
-                    out.push('|');
-                }
-                out.push_str(&value::show(&r.v[i]));
-            }
-            out.push('\n');
+            list.push(Rc::clone(r));
         }
-        out.push_str(&format!("({} rows)\n", rows.list.len()));
-        Ok(out)
+        Ok(Outcome::Rows(Listing { cols: cols, rows: list }))
     }
 
     /// All rows are computed before the first one is stored.
-    fn insert(&mut self, s: &Insert) -> Result<string, string> {
-        let mut binder = Binder::of(self.access());
+    fn insert(&mut self, s: &Insert) -> Result<Outcome, string> {
+        let mut binder = Binder::given(self.access(), &self.values);
         let plan = binder.insert(&self.cat, s)?;
         let mut ctx = context(&binder);
         let mut given: Vec<Row> = Vec::new();
@@ -755,11 +872,11 @@ impl Engine {
             }
         }
         self.follow_keys()?;
-        Ok(format!("inserted {}\n", given.len()))
+        Ok(count("inserted", given.len()))
     }
 
-    fn update(&mut self, s: &Update) -> Result<string, string> {
-        let mut binder = Binder::of(self.access());
+    fn update(&mut self, s: &Update) -> Result<Outcome, string> {
+        let mut binder = Binder::given(self.access(), &self.values);
         let plan = binder.change(&self.cat, &s.table, &s.cond, &s.sets)?;
         let mut ctx = context(&binder);
         let slots = exec::matching_slots(&mut ctx, &self.cat, &plan.select);
@@ -786,11 +903,11 @@ impl Engine {
             return Err(fail("constraint"));
         }
         self.follow_keys()?;
-        Ok(format!("updated {}\n", slots.len()))
+        Ok(count("updated", slots.len()))
     }
 
-    fn delete(&mut self, s: &Delete) -> Result<string, string> {
-        let mut binder = Binder::of(self.access());
+    fn delete(&mut self, s: &Delete) -> Result<Outcome, string> {
+        let mut binder = Binder::given(self.access(), &self.values);
         let sets: Vec<Assign> = vec![];
         let plan = binder.change(&self.cat, &s.table, &s.cond, &sets)?;
         let mut ctx = context(&binder);
@@ -802,7 +919,7 @@ impl Engine {
             self.cat.delete(plan.table, *slot);
         }
         self.follow_keys()?;
-        Ok(format!("deleted {}\n", slots.len()))
+        Ok(count("deleted", slots.len()))
     }
 
     // ---- foreign keys

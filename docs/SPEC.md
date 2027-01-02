@@ -642,6 +642,21 @@ a build may do either. One level is a pair of parentheses, an operator with its 
 function call, `CASE`, `IN`, `BETWEEN`, `LIKE`, `IS NULL`, a subquery, or a set operation in a
 chain. The depth is measured while parsing, so the limit protects binding and evaluation too.
 
+## Parameters and the library interface
+
+`?` is a parameter: it may stand wherever an expression may in SELECT, INSERT, UPDATE, DELETE and
+WITH (in ORDER BY a value, never a column position); where a literal or a name is required it is a
+`syntax` error. Parameters are numbered from 1 left to right and each stands for its value as that
+value's literal would. A `?` in CREATE VIEW, TABLE, INDEX or POLICY, or in a script, and a number of
+values other than the number of `?`, are the error `parameter` (after `syntax`, before the others).
+`taulu_pending` keeps such a statement with each `?` written as its value's literal.
+
+The module `api` of every version: `open(path, user)`, `Db.run(sql, values)` (one statement; a
+result that is ok, a count, a SYNC's numbers, typed rows, or an error kind) and `Db.close()`.
+`taulu --api [file] [--user name]` reads requests (`<text sql> <value> ...` per line, values as in
+the file) and prints each result (`ok`, `inserted N`, …, `error: KIND`, or `rows C R` then the names
+and the rows as value lines). Details: [rounds/10-api.md](rounds/10-api.md).
+
 ## Errors
 
 A statement that fails prints `error: KIND` and changes nothing at all. The kinds
@@ -668,5 +683,6 @@ also when no row would reach the problem. A statement never has more than one ki
 - `permission`: a statement the session's user may not run, or a new row that no policy allows
   ([Users and roles](#users-and-roles)).
 - `storage`: see [Database file](#database-file) and [SYNC](#local-copies-and-sync).
+- `parameter`: see [Parameters](#parameters-and-the-library-interface).
 
 `tests/example.sql` is an input and `tests/example.txt` its output.

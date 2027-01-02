@@ -70,22 +70,11 @@ pub fn checksum(b: &[u8], from: usize, to: usize) -> int {
 
 // ---- writing
 
-fn put_value(out: &mut String, v: &Value) {
-    match v {
-        Value::Null => out.push('N'),
-        Value::Int(n) => out.push_str(&format!("I{}", n)),
-        Value::Text(s) => {
-            out.push_str(&format!("T{}:", s.as_bytes().len()));
-            out.push_str(s);
-        }
-    }
-}
-
 /// `Q <text>`: a CREATE or DROP statement as written.
 pub fn schema_op(text: &str) -> string {
     let mut out = String::new();
     out.push_str("Q ");
-    put_value(&mut out, &value::text(text));
+    value::put_form(&mut out, &value::text(text));
     out.push('\n');
     out
 }
@@ -96,7 +85,7 @@ pub fn value_op(kind: int, values: &Row) -> string {
     out.push(kind as u8 as char);
     for v in values.v.iter() {
         out.push(' ');
-        put_value(&mut out, v);
+        value::put_form(&mut out, v);
     }
     out.push('\n');
     out
@@ -110,7 +99,7 @@ pub fn row_op(kind: int, table: &str, row: &Row) -> string {
     out.push_str(table);
     for v in row.v.iter() {
         out.push(' ');
-        put_value(&mut out, v);
+        value::put_form(&mut out, v);
     }
     out.push('\n');
     out

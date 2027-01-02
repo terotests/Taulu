@@ -13,7 +13,7 @@ Checked against `main` on 2027-01-02 (after round 6). The findings marked *tried
 
 | Area | What is missing | Practical effect | Weight |
 | --- | --- | --- | --- |
-| Access | Library API, `?` parameters | Every use starts a process and parses a script; values go into SQL as text | Blocks embedding |
+| Access | Library API, `?` parameters | Done in each language (round 10); not yet for WebAssembly/JavaScript, no prepared statements | Limits browser use |
 | Access | Server and network | Row-level security protects nothing from someone who can open the file | Blocks multi-user use |
 | Access | Authentication | `--user` and `SET USER` take any name | Blocks multi-user use |
 | Storage | ~~Compaction~~ (done) | `VACUUM`, and by itself when the file is twice the data | — |
@@ -50,6 +50,16 @@ In practice:
   Taulu parses every statement every time.
 
 [STORAGE.md](STORAGE.md#several-processes) lists `open`, `prepare`, `step`, `?` and typed rows as step 4.
+
+*Fixed in round 10* ([the rules](rounds/10-api.md)), except where said: every version has a module
+`api`: `open(path, user)`, `run(sql, values)` with one statement and its `?` values, typed results
+(rows of NULL, 64-bit INT or TEXT, counts, SYNC's numbers, or an error kind), and `close`. A session
+keeps its transaction, lock and user between statements, so a program reads the file once. A value
+is never SQL text, so `O'Brien` needs no quoting and cannot change the statement. `taulu --api` runs
+the same interface from outside (requests and results in the file's length-prefixed value form, so
+`NULL`, `'NULL'` and `|` stay apart). Still missing: the WebAssembly modules and the playground
+still take a whole script per call, and a statement is parsed again on every run (no prepared
+statements).
 
 ### Server and network connection
 
@@ -242,7 +252,7 @@ What that comparison leaves out, from the sections above:
 
 ## What would make it usable, in order
 
-1. A library API with `?` parameters and typed rows, in native code and WebAssembly.
+1. ~~A library API with `?` parameters and typed rows~~ (done in each language; WebAssembly still to do).
 2. ~~Compaction~~, so the file and the opening time follow the size of the data (done: `VACUUM`).
 3. Errors with a position, and an interrupt. (One integer rule and a nesting limit are done.)
 4. A server process with authentication, so that row-level security and SYNC work across a network.
