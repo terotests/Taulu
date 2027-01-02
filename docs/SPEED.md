@@ -4,7 +4,7 @@
 (3.45.1, `:memory:`) and checks that the results are the same. Tables: 20,000 customers and
 50,000 orders. A query's time is that of a script that loads the tables and repeats the
 query, minus a script that only loads them, divided by the repeats. The two rows with
-40,000 statements are the time of all of them, parsing included. Measured 2027-01-01 on a shared
+40,000 statements are the time of all of them, parsing included. Measured 2027-01-02 in one run on a shared
 2.1 GHz Xeon cloud machine, so differences under about 20 % mean nothing, and the load row and the two
 rows of 40,000 statements vary more than the others.
 
@@ -12,67 +12,66 @@ The handwritten versions and SQLite, milliseconds, best of three:
 
 | Workload, ms | SQLite | Blood | Rust |
 | --- | --- | --- | --- |
-| load 70,000 rows | 103 | 80 | 111 |
-| filter and sum | 3.3 | 3.0 | 4.3 |
-| LIKE scan | 1.0 | 0.8 | 0.7 |
-| group by, 20,000 groups | 14 | 11 | 9.9 |
-| join on a key | 34 | 14 | 16 |
-| left join without a key | 26 | 15 | 9.6 |
-| correlated lookup | 29 | 15 | 16 |
-| IN (query) | 11 | 7.5 | 5.1 |
-| sort 50,000 rows | 31 | 39 | 24 |
-| window running sum | 40 | 41 | 31 |
-| recursive, 50,000 steps | 3.6 | 7.3 | 11 |
-| 40,000 lookups by key | 295 | 79 | 104 |
-| update every row | 5.3 | 11 | 9.9 |
-| 40,000 single inserts | 77 | 62 | 96 |
+| load 70,000 rows | 108 | 91 | 119 |
+| filter and sum | 3.6 | 4.1 | 5.1 |
+| LIKE scan | 1.5 | 0.9 | 0.9 |
+| group by, 20,000 groups | 18 | 10 | 9.7 |
+| join on a key | 39 | 14 | 15 |
+| left join without a key | 37 | 14 | 11 |
+| correlated lookup | 32 | 18 | 21 |
+| IN (query) | 14 | 7.2 | 6.7 |
+| sort 50,000 rows | 36 | 30 | 24 |
+| window running sum | 45 | 38 | 31 |
+| recursive, 50,000 steps | 8.8 | 11 | 13 |
+| 40,000 lookups by key | 333 | 93 | 123 |
+| update every row | 8.6 | 11 | 10 |
+| 40,000 single inserts | 97 | 78 | 115 |
 
 The two Ranger sources side by side on each target. The Rust column of the `.rs` source is that
 source compiled by cargo directly, as strict `.rs` is also plain Rust:
 
 | Workload, ms | Rust: `.rgr` | `.rs` | C++: `.rgr` | `.rs` | Go: `.rgr` | `.rs` | JS: `.rgr` | `.rs` | Java: `.rgr` | `.rs` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| load 70,000 rows | 241 | 95 | 160 | 227 | 258 | 581 | 353 | 371 | 388 | 652 |
-| filter and sum | 10 | 3.0 | 7.8 | 10 | 13 | 8.0 | 7.1 | 11 | 15 | 16 |
-| LIKE scan | 2.4 | 1.0 | 4.7 | 2.6 | 3.0 | 1.6 | 2.9 | 86 | 4.8 | 5.6 |
-| group by, 20,000 groups | 37 | 12 | 32 | 16 | 39 | 20 | 66 | 40 | 55 | 61 |
-| join on a key | 63 | 28 | 57 | 52 | 68 | 84 | 65 | 92 | 74 | 75 |
-| left join without a key | 57 | 35 | 56 | 44 | 65 | 83 | 82 | 75 | 74 | 81 |
-| correlated lookup | 50 | 17 | 41 | 27 | 76 | 64 | 86 | 67 | 80 | 74 |
-| IN (query) | 24 | 7.4 | 19 | 6.5 | 25 | 12 | 30 | 21 | 35 | 39 |
-| sort 50,000 rows | 57 | 45 | 42 | 75 | 66 | 78 | 121 | 167 | 123 | 184 |
-| window running sum | 125 | 46 | 111 | 70 | 108 | 108 | 136 | 179 | 114 | 199 |
-| recursive, 50,000 steps | 31 | 13 | 21 | 18 | 31 | 17 | 28 | 31 | 51 | 43 |
-| 40,000 lookups by key | 209 | 122 | 144 | 266 | 273 | 609 | 253 | 366 | 441 | 4,494 |
-| update every row | 54 | 7.4 | 31 | 13 | 33 | 22 | 41 | 23 | 33 | 30 |
-| 40,000 single inserts | 250 | 89 | 146 | 157 | 216 | 424 | 269 | 291 | 239 | 1,973 |
+| load 70,000 rows | 283 | 122 | 154 | 194 | 255 | 487 | 342 | 482 | 451 | 738 |
+| filter and sum | 8.4 | 3.4 | 7.0 | 8.8 | 12 | 8.6 | 7.3 | 11 | 14 | 17 |
+| LIKE scan | 3.7 | 1.0 | 4.3 | 2.7 | 8.3 | 1.8 | 4.3 | 71 | 10 | 6.5 |
+| group by, 20,000 groups | 28 | 9.8 | 22 | 11 | 40 | 19 | 65 | 38 | 62 | 54 |
+| join on a key | 54 | 31 | 39 | 37 | 61 | 87 | 69 | 92 | 71 | 99 |
+| left join without a key | 52 | 30 | 43 | 30 | 55 | 73 | 77 | 71 | 70 | 95 |
+| correlated lookup | 40 | 23 | 32 | 32 | 69 | 64 | 91 | 69 | 72 | 89 |
+| IN (query) | 18 | 7.1 | 14 | 9.2 | 22 | 11 | 29 | 24 | 39 | 39 |
+| sort 50,000 rows | 56 | 41 | 33 | 52 | 61 | 68 | 100 | 155 | 121 | 158 |
+| window running sum | 119 | 42 | 70 | 51 | 107 | 93 | 123 | 158 | 121 | 200 |
+| recursive, 50,000 steps | 27 | 13 | 22 | 18 | 39 | 18 | 32 | 30 | 58 | 67 |
+| 40,000 lookups by key | 257 | 130 | 169 | 257 | 281 | 537 | 386 | 318 | 527 | 3,891 |
+| update every row | 38 | 9.1 | 21 | 11 | 32 | 24 | 46 | 28 | 30 | 39 |
+| 40,000 single inserts | 240 | 106 | 145 | 191 | 239 | 405 | 281 | 237 | 309 | 1,727 |
 
 Python and PHP are not in the table; they are several times slower.
 
-The two C++ columns, also in the table of indexes below, were measured again with ranger-compiler 4.3.2 after round 6.
-It makes a counted pointer one word and creates no object for an unset `Result` value (load: 234 and 349 ms with 4.3.0,
-187 and 306 ms with 4.3.1, 160 and 227 ms now). The other
-Ranger columns are from 4.3.0. The C++ and Rust builds were made with `-native-fast-alloc` (freed blocks go to lists for reuse and not back to the system)
+All Ranger columns are from ranger-compiler 4.3.3. In a side-by-side run on the same machine 4.3.3 loads the tables in
+149 and 195 ms in C++ (`.rgr` and `.rs`), 4.3.2 in 172 and 259 ms. 4.3.3 keeps `Result` values and small unchanging
+objects in place where 4.3.2 made heap objects, and moves a value at its last use. The C++ and Rust builds were made with `-native-fast-alloc` (freed blocks go to lists for reuse and not back to the system)
 and C++ with `-cpp-single-thread` (reference counts without atomics). The first round used
 ranger-compiler 4.2.0 without these flags: loading took 391 ms in C++ and 415 ms in Rust, sorting
 130 and 98 ms.
 
 ## Indexes
 
-Round 5, measured 2027-01-01 the same way, best of three (`bench/speed.py -w index -w correlated -w 'same with'`).
+Round 5, measured 2027-01-02 in the same run, best of three (`bench/speed.py -w index -w correlated -w 'same with'`).
 "Correlated lookup, no index" is `SELECT COUNT(*) FROM cust c WHERE (SELECT COUNT(*) FROM ord o
 WHERE o.cust = c.id AND o.qty > 5) > 1`, where `ord.cust` has no index: every version builds a
 temporary hash of `ord` once per statement. SQLite has no automatic index for a correlated subquery
-and reads `ord` for each customer: 39 s for one run. The next row is the same after
+and reads `ord` for each customer: 39 s for one run (measured 2027-01-01). The next row is the same after
 `CREATE INDEX oc ON ord (cust)`.
 
 | Workload, ms | SQLite | Blood | Rust | `.rs` cargo | `.rgr` JS | `.rgr` C++ | `.rgr` Rust | `.rgr` Go | `.rs` JS | `.rs` C++ | `.rs` Go |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| correlated lookup by key | 34 | 17 | 23 | 23 | 101 | 41 | 53 | 68 | 66 | 27 | 74 |
-| correlated lookup, no index | 38,800 | 17 | 17 | 19 | 82 | 28 | 41 | 48 | 54 | 12 | 54 |
-| same with CREATE INDEX | 25 | 17 | 22 | 21 | 77 | 39 | 50 | 57 | 64 | 24 | 67 |
-| 20,000 lookups by indexed text | 201 | 54 | 72 | 77 | 239 | 100 | 166 | 135 | 263 | 155 | 333 |
-| 2,000 updates by indexed column | 228 | 85 | 98 | 79 | 549 | 520 | 487 | 382 | 349 | 179 | 268 |
+| correlated lookup by key | 32 | 18 | 21 | 23 | 91 | 32 | 40 | 69 | 69 | 32 | 64 |
+| correlated lookup, no index | 38,800 | 17 | 16 | 17 | 72 | 25 | 30 | 51 | 48 | 24 | 48 |
+| same with CREATE INDEX | 26 | 16 | 23 | 20 | 94 | 33 | 47 | 64 | 62 | 31 | 61 |
+| 20,000 lookups by indexed text | 214 | 47 | 74 | 66 | 245 | 94 | 141 | 202 | 306 | 130 | 299 |
+| 2,000 updates by indexed column | 232 | 72 | 92 | 71 | 591 | 795 | 369 | 392 | 380 | 121 | 208 |
 
 The last row changes about 100 rows per statement. It is slow in C++ from `.rgr` for the reason below:
 each row is a heap object, and an UPDATE makes new ones.
@@ -85,12 +84,13 @@ each row is a heap object, and an UPDATE makes new ones.
   the C++ time was `malloc` and `free`.
 - JavaScript makes the same objects, but V8 takes them from a moving pointer and frees them in bulk, which is
   cheaper than `malloc`. That is why C++ was no faster than JavaScript in the first round. It
-  now is on most rows; the filter and the window row are still slower.
+  now is faster on every row but the filter and `LIKE`, which are equal, and the 2,000 updates by an indexed column.
 - The compiler added work of its own: objects passed by value (a count up and down per call),
   a `std::string` made for each `switch` case, and on Rust a clone of every returned value.
   PR #1365 removes these: 2-16 % on C++ and 2-7 % on Rust.
-- C++ from the `.rs` source still is two to four times slower than the same source in cargo. The likely reason, not
-  profiled yet, is that struct values are copied or counted where Rust moves or borrows them.
+- C++ from the `.rs` source takes 1 to 1.8 times the time of the same source in cargo on most rows, and 2 to 2.7
+  times on the filter, `LIKE` and the 40,000 lookups. Structs that change are still counted heap objects in C++
+  where Rust keeps them inside their owner.
 
 ## What to read from it
 
@@ -104,6 +104,6 @@ each row is a heap object, and an UPDATE makes new ones.
   when the column has no index.
 - The plan is fixed: sources are joined in the order they are written. SQLite chooses the
   order, and wins where the order written is a bad one. That is not measured here.
-- `LIKE` is slow in the JavaScript build of the `.rs` source (86 ms, 2.9 ms from `.rgr`).
+- `LIKE` is slow in the JavaScript build of the `.rs` source (71 ms, 4.3 ms from `.rgr`).
 
 What each missing feature means in practice: [SQLiteComparison.md](SQLiteComparison.md).

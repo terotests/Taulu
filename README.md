@@ -61,20 +61,20 @@ Ranger targets and what the numbers do not say: [docs/SPEED.md](docs/SPEED.md).
 
 | Workload, ms | SQLite | Blood | Rust | Ranger `.rs`, cargo | Ranger `.rgr`, Rust | Ranger `.rgr`, C++ | Ranger `.rs`, C++ | Ranger `.rgr`, JS | Ranger `.rs`, JS |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| load 70,000 rows | 103 | 80 | 111 | 95 | 241 | 160 | 227 | 353 | 371 |
-| filter and sum | 3.3 | 3.0 | 4.3 | 3.0 | 10 | 7.8 | 10 | 7.1 | 11 |
-| LIKE scan | 1.0 | 0.8 | 0.7 | 1.0 | 2.4 | 4.7 | 2.6 | 2.9 | 86 |
-| group by, 20,000 groups | 14 | 11 | 9.9 | 12 | 37 | 32 | 16 | 66 | 40 |
-| join on a key | 34 | 14 | 16 | 28 | 63 | 57 | 52 | 65 | 92 |
-| left join without a key | 26 | 15 | 9.6 | 35 | 57 | 56 | 44 | 82 | 75 |
-| correlated lookup | 29 | 15 | 16 | 17 | 50 | 41 | 27 | 86 | 67 |
-| IN (query) | 11 | 7.5 | 5.1 | 7.4 | 24 | 19 | 6.5 | 30 | 21 |
-| sort 50,000 rows | 31 | 39 | 24 | 45 | 57 | 42 | 75 | 121 | 167 |
-| window running sum | 40 | 41 | 31 | 46 | 125 | 111 | 70 | 136 | 179 |
-| recursive, 50,000 steps | 3.6 | 7.3 | 11 | 13 | 31 | 21 | 18 | 28 | 31 |
-| 40,000 lookups by key | 295 | 79 | 104 | 122 | 209 | 144 | 266 | 253 | 366 |
-| update every row | 5.3 | 11 | 9.9 | 7.4 | 54 | 31 | 13 | 41 | 23 |
-| 40,000 single inserts | 77 | 62 | 96 | 89 | 250 | 146 | 157 | 269 | 291 |
+| load 70,000 rows | 108 | 91 | 119 | 122 | 283 | 154 | 194 | 342 | 482 |
+| filter and sum | 3.6 | 4.1 | 5.1 | 3.4 | 8.4 | 7.0 | 8.8 | 7.3 | 11 |
+| LIKE scan | 1.5 | 0.9 | 0.9 | 1.0 | 3.7 | 4.3 | 2.7 | 4.3 | 71 |
+| group by, 20,000 groups | 18 | 10 | 9.7 | 9.8 | 28 | 22 | 11 | 65 | 38 |
+| join on a key | 39 | 14 | 15 | 31 | 54 | 39 | 37 | 69 | 92 |
+| left join without a key | 37 | 14 | 11 | 30 | 52 | 43 | 30 | 77 | 71 |
+| correlated lookup | 32 | 18 | 21 | 23 | 40 | 32 | 32 | 91 | 69 |
+| IN (query) | 14 | 7.2 | 6.7 | 7.1 | 18 | 14 | 9.2 | 29 | 24 |
+| sort 50,000 rows | 36 | 30 | 24 | 41 | 56 | 33 | 52 | 100 | 155 |
+| window running sum | 45 | 38 | 31 | 42 | 119 | 70 | 51 | 123 | 158 |
+| recursive, 50,000 steps | 8.8 | 11 | 13 | 13 | 27 | 22 | 18 | 32 | 30 |
+| 40,000 lookups by key | 333 | 93 | 123 | 130 | 257 | 169 | 257 | 386 | 318 |
+| update every row | 8.6 | 11 | 10 | 9.1 | 38 | 21 | 11 | 46 | 28 |
+| 40,000 single inserts | 97 | 78 | 115 | 106 | 240 | 145 | 191 | 281 | 237 |
 
 The handwritten versions and the `.rs` source in cargo are mostly as fast as SQLite or faster on these
 queries. Rust and C++ written by Ranger mostly take one to four times SQLite's time, JavaScript mostly
@@ -85,10 +85,10 @@ With indexes (round 5; all numbers and the other targets in [docs/SPEED.md](docs
 
 | Workload, ms | SQLite | Blood | Rust | Ranger `.rs`, cargo | Ranger `.rgr`, Rust | Ranger `.rgr`, C++ | Ranger `.rs`, C++ | Ranger `.rgr`, JS | Ranger `.rs`, JS |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| correlated lookup, no index | 38,800 | 17 | 17 | 19 | 41 | 28 | 12 | 82 | 54 |
-| same with CREATE INDEX | 25 | 17 | 22 | 21 | 50 | 39 | 24 | 77 | 64 |
-| 20,000 lookups by indexed text | 201 | 54 | 72 | 77 | 166 | 100 | 155 | 239 | 263 |
-| 2,000 updates by indexed column | 228 | 85 | 98 | 79 | 487 | 520 | 179 | 549 | 349 |
+| correlated lookup, no index | 38,800 | 17 | 16 | 17 | 30 | 25 | 24 | 72 | 48 |
+| same with CREATE INDEX | 26 | 16 | 23 | 20 | 47 | 33 | 31 | 94 | 62 |
+| 20,000 lookups by indexed text | 214 | 47 | 74 | 66 | 141 | 94 | 130 | 245 | 306 |
+| 2,000 updates by indexed column | 232 | 72 | 92 | 71 | 369 | 795 | 121 | 591 | 380 |
 
 The first row is a correlated subquery on a column without an index: this engine hashes the table once
 per statement, SQLite reads it again for every outer row.
