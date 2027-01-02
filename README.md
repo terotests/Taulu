@@ -52,7 +52,7 @@ SELECT city, s, RANK() OVER (ORDER BY s DESC) AS place FROM totals ORDER BY plac
 
 **Not there:** decimals and dates, ordered indexes (ranges and ORDER BY do not use an index), `ALTER TABLE`, foreign keys, `CHECK`,
 `RIGHT` and `FULL JOIN`, `GROUP BY` an expression, parameters, and a library interface: one process runs one script. The file is read whole into memory
-when a process starts, and it grows with every change (no compaction yet); see [docs/STORAGE.md](docs/STORAGE.md).
+when a process starts, and it grows with every change (no compaction yet); see [docs/STORAGE.md](docs/STORAGE.md). What each gap means in practice, next to SQLite: [docs/SQLiteComparison.md](docs/SQLiteComparison.md).
 
 ## Speed against SQLite
 
