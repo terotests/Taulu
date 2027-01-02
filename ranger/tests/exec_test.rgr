@@ -9,6 +9,7 @@ class ExecTest {
   }
 
   sfn all:void (t:Check) {
+    ExecTest.ints(t)
     ExecTest.limits(t)
     ExecTest.basics(t)
     ExecTest.joins(t)
@@ -18,6 +19,30 @@ class ExecTest {
     ExecTest.stages(t)
     ExecTest.guards(t)
     ExecTest.indexes(t)
+  }
+
+  ; 64-bit values, and the overflow of SUM and AVG.
+  sfn ints:void (t:Check) {
+    def two:string "(SELECT 9223372036854775807 AS x UNION ALL SELECT 1) s"
+    ExecTest.is(t "SUM past the largest INT overflows" ("SELECT SUM(x) FROM " + two) "overflow")
+    ExecTest.is(t "AVG of a sum past the largest INT overflows" ("SELECT AVG(x) FROM " + two) "overflow")
+    ExecTest.is(t "SUM of a group past the range overflows" "SELECT g, SUM(x) FROM (SELECT 1 AS g, 9223372036854775807 AS x UNION ALL SELECT 1, 1 UNION ALL SELECT 2, 1) s GROUP BY g" "overflow")
+    ExecTest.is(t "COUNT, MIN and MAX of large values do not overflow" ("SELECT COUNT(x), MIN(x), MAX(x) FROM " + two) "2,1,9223372036854775807")
+    def back:string "(SELECT 9223372036854775807 AS x UNION ALL SELECT 9223372036854775807 UNION ALL SELECT -9223372036854775808 UNION ALL SELECT -9223372036854775808) s"
+    ExecTest.is(t "SUM that ends in the range is exact" ("SELECT SUM(x), AVG(x) FROM " + back) "-2,0")
+    ExecTest.is(t "SUM and AVG are exact past 2^53" "SELECT SUM(x), AVG(x) FROM (SELECT 9007199254740993 AS x UNION ALL SELECT 2147483648 UNION ALL SELECT -4294967296) s" "9007197107257345,3002399035752448")
+    ExecTest.is(t "an overflow in WHERE fails the query" "SELECT id FROM t WHERE id * 9223372036854775807 > 0" "overflow")
+    ExecTest.is(t "WHERE is asked only about the rows it sees" "SELECT id FROM t WHERE id = 1 AND 1 = 1" "1")
+    ExecTest.is(t "an overflow in an item fails the query" "SELECT id * 4611686018427387904 FROM t" "overflow")
+    ExecTest.is(t "an item is computed only for rows that pass WHERE" "SELECT id * 4611686018427387904 FROM t WHERE id = 1" "4611686018427387904")
+    ExecTest.is(t "an overflow in HAVING fails the query" "SELECT g FROM t GROUP BY g HAVING SUM(id) * 9223372036854775807 > 0" "overflow")
+    ExecTest.is(t "an overflow in ORDER BY fails the query" "SELECT id FROM t ORDER BY id * 9223372036854775807" "overflow")
+    ExecTest.is(t "an overflow in ON fails the query" "SELECT 1 FROM t JOIN u ON t.id * 9223372036854775807 = u.k" "overflow")
+    ExecTest.is(t "large values group and sort exactly" "SELECT x, COUNT(*) FROM (SELECT 9007199254740993 AS x UNION ALL SELECT 9007199254740992 UNION ALL SELECT 9007199254740993) s GROUP BY x ORDER BY x" "9007199254740992,1;9007199254740993,2")
+    ExecTest.is(t "DISTINCT tells large values apart" "SELECT COUNT(DISTINCT x) FROM (SELECT 9007199254740993 AS x UNION ALL SELECT 9007199254740992) s" "2")
+    ExecTest.is(t "a huge LIMIT gives every row" "SELECT id FROM t ORDER BY id LIMIT 9223372036854775807 OFFSET 2" "3;4")
+    ExecTest.is(t "a huge OFFSET gives no rows" "SELECT id FROM t ORDER BY id LIMIT 2 OFFSET 9223372036854775807" "")
+    ExecTest.is(t "a huge LIMIT with a huge OFFSET gives no rows" "SELECT id FROM t LIMIT 9223372036854775807 OFFSET 9223372036854775807" "")
   }
 
   sfn basics:void (t:Check) {

@@ -282,11 +282,26 @@ pub fn negate(e: Expr, no: bool) -> Expr {
     }
 }
 
-/// The value of an integer literal; -1 for anything else.
+/// Larger than any number of rows or characters: a count or position given
+/// as an INT is cut to it, and computing with it cannot overflow.
+pub const MOST: int = 1000000000;
+
+/// `n` cut to `-1..=MOST`.
+pub fn position(n: long) -> int {
+    if n > MOST {
+        MOST
+    } else if n < 0 {
+        -1
+    } else {
+        n as int
+    }
+}
+
+/// The value of an integer literal, cut to `MOST`; -1 for anything else.
 pub fn int_literal(e: &Expr) -> int {
     match e {
         Expr::Lit(l) => match &l.v {
-            Value::Int(n) => *n,
+            Value::Int(n) => position(*n),
             _ => -1,
         },
         _ => -1,

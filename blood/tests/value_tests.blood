@@ -92,3 +92,8 @@ test "value: a row set keeps one of equal rows" {
     assert show_rows(s.rows) == "1|NULL;2|NULL"
 }
 test "value: the permission error has its word" { assert Kind.Permission.word() == "permission" }
+test "value: overflow prints as its word" { assert Kind.Overflow.word() == "overflow" }
+test "value: INTs past 53 bits compare exactly" { assert order_word("9007199254740993", "9007199254740992") == "greater" }
+test "value: the least and the largest INT" { assert order_word("-9223372036854775808", "9223372036854775807") == "less" }
+test "value: INTs past 53 bits hash apart" { assert hash_value(7, val("9007199254740993")) != hash_value(7, val("9007199254740992")) }
+test "value: the least INT prints exactly" { assert show_value(val("-9223372036854775808")) == "-9223372036854775808" }

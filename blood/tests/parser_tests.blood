@@ -304,3 +304,92 @@ test "parser: the whole text goes up to the semicolon, the statement text to the
     let _ = next_statement(mut p)?
     assert p.whole_text() == "SELECT 2"
 }
+
+/// `pre` `n` times, then `mid`, then `post` `n` times.
+priv fn nested(n: u64, pre: str, mid: str, post: str) -> str {
+    let s = ""
+    for _ in 0..n { s.push(pre) }
+    s.push(mid)
+    for _ in 0..n { s.push(post) }
+    s
+}
+
+/// `first`, then `n` times `more`.
+priv fn chain(n: u64, first: str, more: str) -> str {
+    let s = first.clone()
+    for _ in 0..n { s.push(more) }
+    s
+}
+
+test "parser: the largest INT is a literal" { assert ex_text("9223372036854775807") == "9223372036854775807" }
+test "parser: a literal too large overflows" { assert ex_text("1 + 9223372036854775808") == "overflow" }
+test "parser: a minus makes 9223372036854775808 the least INT" { assert ex_text("-9223372036854775808") == "-9223372036854775808" }
+test "parser: the least INT binds as a literal" { assert ex_text("-9223372036854775808 * 2") == "(-9223372036854775808 * 2)" }
+test "parser: a binary minus does not make 9223372036854775808 an INT" { assert ex_text("1 -9223372036854775808") == "overflow" }
+test "parser: 9223372036854775808 in parentheses after a minus overflows" { assert ex_text("-(9223372036854775808)") == "overflow" }
+test "parser: past 9223372036854775808 a minus does not help" { assert ex_text("-9223372036854775809") == "overflow" }
+test "parser: a literal too large overflows in a statement" { assert parse_word("SELECT 99999999999999999999 FROM t") == "overflow" }
+test "parser: a literal too large comes before a later syntax error" { assert parse_word("SELECT 9223372036854775808 FROM") == "overflow" }
+test "parser: a syntax error comes before a later literal too large" { assert parse_word("SELECT 1 FROM WHERE 9223372036854775808") == "syntax" }
+test "parser: a literal too large where none may stand overflows" { assert parse_word("SELECT 'a' 9223372036854775808") == "overflow" }
+test "parser: DEFAULT the least INT" {
+    let s = parse_one("CREATE TABLE t (a INT DEFAULT -9223372036854775808)")?
+    assert s is .CreateTable { cols, .. } && cols[0].default == Value.Int(-9223372036854775807 - 1)
+}
+test "parser: DEFAULT too large overflows" { assert parse_word("CREATE TABLE t (a INT DEFAULT 9223372036854775808)") == "overflow" }
+test "parser: LIMIT too large overflows" { assert parse_word("SELECT 1 LIMIT 9223372036854775808") == "overflow" }
+test "parser: LIMIT and OFFSET of the largest INT" {
+    let q = parse_query("SELECT 1 LIMIT 9223372036854775807 OFFSET 9223372036854775807")?
+    assert q.limit == .Some(9223372036854775807) && q.offset == 9223372036854775807
+}
+test "parser: a frame bound too large overflows" { assert ex_text("SUM(a) OVER (ROWS BETWEEN 9223372036854775808 PRECEDING AND CURRENT ROW)") == "overflow" }
+test "parser: the offset of LAG is not the least INT" { assert ex_text("LAG(a, -9223372036854775808) OVER ()") == "syntax" }
+test "parser: a statement after one that overflows is read" {
+    let p = Parser.new("SELECT 9223372036854775808 + 1; SELECT 2")
+    assert (try next_statement(mut p)).is_err()
+    assert next_statement(mut p)?.is_some()
+}
+
+test "parser: 400 nested parentheses" { assert ex_text(nested(400, "(", "a", ")")) == "a" }
+test "parser: 501 nested parentheses are a syntax error" { assert ex_text(nested(501, "(", "a", ")")) == "syntax" }
+test "parser: 100000 nested parentheses are a syntax error" { assert ex_text(nested(100000, "(", "a", ")")) == "syntax" }
+test "parser: a chain of 400 operators" { assert ex_text(chain(400, "a", " + 1")) != "syntax" }
+test "parser: a chain of 501 operators is a syntax error" { assert ex_text(chain(501, "a", " * 1")) == "syntax" }
+test "parser: a chain of 501 ANDs is a syntax error" { assert ex_text(chain(501, "a = 1", " AND a = 1")) == "syntax" }
+test "parser: a chain counts the parentheses in its first operand" {
+    assert ex_text(chain(300, nested(300, "(", "a", ")"), " + 1")) == "syntax"
+}
+test "parser: a chain counts the parentheses in the operands it holds" {
+    assert ex_text(chain(300, "a + ${nested(300, "(", "a", ")")}", " + 1")) == "syntax"
+}
+test "parser: the last operand of a chain is not deeper than the chain" {
+    assert ex_text("${chain(300, "a", " + 1")} + ${nested(100, "(", "a", ")")}") != "syntax"
+}
+test "parser: operands side by side do not add up" {
+    assert ex_text("${nested(300, "(", "a", ")")} + ${nested(300, "(", "a", ")")}") != "syntax"
+}
+test "parser: 400 NOTs" { assert ex_text(nested(400, "NOT ", "a", "")) != "syntax" }
+test "parser: 501 NOTs are a syntax error" { assert ex_text(nested(501, "NOT ", "a", "")) == "syntax" }
+test "parser: 400 unary minuses" { assert ex_text(nested(400, "- ", "1", "")) != "syntax" }
+test "parser: 100000 unary minuses are a syntax error" { assert ex_text(nested(100000, "- ", "1", "")) == "syntax" }
+test "parser: 400 nested function calls" { assert ex_text(nested(400, "ABS(", "a", ")")) != "syntax" }
+test "parser: 501 nested function calls are a syntax error" { assert ex_text(nested(501, "COALESCE(a, ", "a", ")")) == "syntax" }
+test "parser: 400 nested CASEs" { assert ex_text(nested(400, "CASE WHEN 1 THEN ", "a", " END")) != "syntax" }
+test "parser: 501 nested CASEs are a syntax error" { assert ex_text(nested(501, "CASE WHEN 1 THEN ", "a", " END")) == "syntax" }
+test "parser: 400 nested INs" { assert ex_text(nested(400, "a IN (", "1", ")")) != "syntax" }
+test "parser: 501 nested INs are a syntax error" { assert ex_text(nested(501, "a IN (", "1", ")")) == "syntax" }
+test "parser: 501 nested LIKEs are a syntax error" { assert ex_text(nested(501, "a LIKE (", "'x'", ")")) == "syntax" }
+test "parser: 400 nested subqueries" { assert ex_text(nested(400, "(SELECT ", "1", ")")) == "(query)" }
+test "parser: 501 nested subqueries are a syntax error" { assert ex_text(nested(501, "(SELECT ", "1", ")")) == "syntax" }
+test "parser: 501 nested EXISTS are a syntax error" { assert ex_text(nested(501, "EXISTS (SELECT ", "1", ")")) == "syntax" }
+test "parser: 501 nested derived tables are a syntax error" {
+    assert parse_word("SELECT * FROM ${nested(501, "(SELECT * FROM ", "t", ") s")}") == "syntax"
+}
+test "parser: a chain of 400 set operations" { assert parse_word(chain(400, "SELECT 1", " UNION SELECT 1")) == "ok" }
+test "parser: a chain of 501 set operations is a syntax error" { assert parse_word(chain(501, "SELECT 1", " UNION ALL SELECT 1")) == "syntax" }
+test "parser: the depth of one statement does not carry to the next" {
+    let p = Parser.new("${nested(400, "SELECT (", "1", ")")}; ${nested(400, "SELECT (", "1", ")")}")
+    let _ = next_statement(mut p)?
+    assert next_statement(mut p)?.is_some()
+}
+test "parser: 501 levels in UPDATE are a syntax error" { assert parse_word("UPDATE t SET a = ${nested(501, "(", "1", ")")}") == "syntax" }

@@ -4,7 +4,7 @@ use crate::ast::{self, Agg, BinOp, Func, SetOp, Type, WinFunc};
 use crate::catalog::{Catalog, Column, Relation, View};
 use crate::plan::*;
 use crate::security;
-use crate::value::{Error, Value};
+use crate::value::{position, Error, Value};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -253,8 +253,8 @@ impl<'a> Binder<'a> {
                 order.push((place, key.desc));
             }
         }
-        let limit = query.limit.map(|n| n as usize);
-        Ok(Query { first, rest, order, limit, offset: query.offset as usize, names, types })
+        let limit = query.limit.map(position);
+        Ok(Query { first, rest, order, limit, offset: position(query.offset), names, types })
     }
 
     /// Runs `bind` where no enclosing query can be seen.
@@ -292,8 +292,8 @@ impl<'a> Binder<'a> {
             step,
             all: *op == SetOp::UnionAll,
             working,
-            limit: with.query.limit.map(|n| n as usize),
-            offset: with.query.offset as usize,
+            limit: with.query.limit.map(position),
+            offset: position(with.query.offset),
         });
         Ok(Common { names, types, body, cache: RefCell::new(None) })
     }
@@ -764,9 +764,11 @@ impl<'a> Binder<'a> {
 /// The output column an ORDER BY key means, if it is an integer or a name of one.
 fn output_place(key: &ast::Expr, names: &[String]) -> Bound<Option<usize>> {
     match key {
+        // A negative literal (the smallest INT) is a value, as `-1` is.
+        ast::Expr::Literal(Value::Int(n)) if *n < 0 => Ok(None),
         ast::Expr::Literal(Value::Int(n)) => {
-            if *n >= 1 && *n as usize <= names.len() {
-                Ok(Some(*n as usize - 1))
+            if *n >= 1 && position(*n) <= names.len() {
+                Ok(Some(position(*n) - 1))
             } else {
                 Err(Error::Arity)
             }

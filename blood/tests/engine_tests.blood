@@ -39,17 +39,54 @@ test "engine: a view may use a view" { assert after_setup("CREATE VIEW v AS SELE
 test "engine: a view is checked when it is created" { assert after_setup("CREATE VIEW v AS SELECT nope FROM t; SELECT * FROM v;") == "error: column/error: table" }
 test "engine: a dropped view comes back with ROLLBACK" { assert after_setup("CREATE VIEW v AS SELECT 1 x; BEGIN; DROP VIEW v; SELECT * FROM v; ROLLBACK; SELECT * FROM v;") == "ok/ok/ok/error: table/ok/x/1/(1 rows)" }
 test "engine: names are case-insensitive" { assert printed("CREATE TABLE Tab (Col INT); insert into TAB values (1); Select cOL From tAB Where TAB.COL = 1;") == "ok/inserted 1/col/1/(1 rows)" }
-test "engine: a chain of 1000 operators" {
+test "engine: a chain of 400 operators" {
+    let s = "SELECT 1"
+    for _ in 0..399 { s.push(" + 1") }
+    assert printed(s) == "?/400/(1 rows)"
+}
+test "engine: a chain of 1000 operators is a syntax error, and the next statement runs" {
     let s = "SELECT 1"
     for _ in 0..1000 { s.push(" + 1") }
-    assert printed(s) == "?/1001/(1 rows)"
+    s.push("; SELECT 2")
+    assert printed(s) == "error: syntax/?/2/(1 rows)"
 }
-test "engine: expressions nested 300 deep" {
+test "engine: expressions nested 400 deep" {
     let s = "SELECT "
-    for _ in 0..300 { s.push("(1 + ") }
+    for _ in 0..200 { s.push("(1 + ") }
     s.push("0")
-    for _ in 0..300 { s.push(")") }
-    assert printed(s) == "?/300/(1 rows)"
+    for _ in 0..200 { s.push(")") }
+    assert printed(s) == "?/200/(1 rows)"
+}
+test "engine: subqueries nested 400 deep are evaluated" {
+    let s = "SELECT "
+    for _ in 0..400 { s.push("(SELECT ") }
+    s.push("id FROM t WHERE id = 2")
+    for _ in 0..400 { s.push(")") }
+    assert after_setup(s) == "?/2/(1 rows)"
+}
+test "engine: 20000 nested parentheses are a syntax error, not a crash" {
+    let s = "SELECT "
+    for _ in 0..20000 { s.push("(") }
+    s.push("1")
+    for _ in 0..20000 { s.push(")") }
+    s.push("; SELECT 2")
+    assert printed(s) == "error: syntax/?/2/(1 rows)"
+}
+test "engine: an overflow prints its error" { assert printed("SELECT 9223372036854775807 + 1; SELECT 9223372036854775808;") == "error: overflow/error: overflow" }
+test "engine: an overflow in UPDATE changes no row" {
+    assert after_setup("UPDATE t SET a = 9223372036854775807 - id WHERE id = 1; UPDATE t SET a = a + id * 2, b = 'z' WHERE id > 0; SELECT a, b FROM t ORDER BY id;") == "updated 1/error: overflow/a|b/9223372036854775806|x/NULL|NULL/(2 rows)"
+}
+test "engine: an overflow in INSERT adds no row" {
+    assert after_setup("INSERT INTO t (id) VALUES (3), (-9223372036854775807 - 2); SELECT COUNT(*) FROM t;") == "error: overflow/?/2/(1 rows)"
+}
+test "engine: an overflow in the WHERE of DELETE removes no row" {
+    assert after_setup("UPDATE t SET a = 9223372036854775807 WHERE id = 2; DELETE FROM t WHERE a * 2 > 0; SELECT COUNT(*) FROM t;") == "updated 1/error: overflow/?/2/(1 rows)"
+}
+test "engine: an overflow does not end the transaction" {
+    assert after_setup("BEGIN; DELETE FROM t WHERE id = 2; SELECT ABS(-9223372036854775807 - 1); ROLLBACK; SELECT COUNT(*) FROM t;") == "ok/deleted 1/error: overflow/ok/?/2/(1 rows)"
+}
+test "engine: INTs past 32 and 53 bits are kept exactly" {
+    assert after_setup("UPDATE t SET a = 9007199254740993 WHERE id = 1; SELECT a, a + 1, a || '' FROM t WHERE a > 2147483647;") == "updated 1/a|?|?/9007199254740993|9007199254740994|9007199254740993/(1 rows)"
 }
 test "engine: a join and a correlated lookup over 20000 rows are not quadratic" {
     let s = "CREATE TABLE b (id INT PRIMARY KEY, x INT); INSERT INTO b WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 20000) SELECT n, 20001 - n FROM r;"

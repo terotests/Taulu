@@ -51,7 +51,7 @@ pub enum Op {
 #[derive(Clone, Debug)]
 pub enum Value {
     Null,
-    Int(int),
+    Int(long),
     Text(Rc<String>),
 }
 
@@ -76,6 +76,20 @@ pub fn no_rows() -> Rc<Rows> {
 
 pub fn text(s: &str) -> Value {
     Value::Text(Rc::new(s.to_string()))
+}
+
+/// The largest INT, 2^63 - 1. It is computed, because a target may read a
+/// literal past 2^53 as a double.
+pub fn largest() -> long {
+    let a: long = 2147483647;
+    let b: long = 4294967298;
+    a * b + 1
+}
+
+/// The smallest INT, -2^63.
+pub fn smallest() -> long {
+    let m: long = largest();
+    0 - m - 1
 }
 
 pub fn show(v: &Value) -> string {
@@ -201,7 +215,7 @@ pub fn hash(v: &Value) -> int {
     match v {
         Value::Null => 7,
         Value::Int(n) => {
-            let r = *n % PRIME;
+            let r: int = (*n % PRIME) as int;
             if r < 0 {
                 r + PRIME
             } else {

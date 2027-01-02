@@ -12,8 +12,93 @@ class FunctionsTest {
     return (v.i == 1)
   }
 
+  sfn big:string (op:Op a:i64 b:i64) {
+    def v:Value (Funcs.arith(op Val.int(a) Val.int(b)))
+    if (v.kind == 3) { return "overflow" }
+    return Val.show(v)
+  }
+  sfn shown:string (v:Value) {
+    if (v.kind == 3) { return "overflow" }
+    return Val.show(v)
+  }
+  ; The sum of values, "overflow" when it is no INT, and its average.
+  sfn total:string (vals:[i64] avg:boolean) {
+    def s:Total (new Total)
+    for vals v:i64 i {
+      s.add(v)
+    }
+    return FunctionsTest.shown(s.result(avg (array_length vals)))
+  }
+
+  sfn ints:void (t:Check) {
+    t.equal("+ is exact past 2^53" FunctionsTest.big(Op.Add 9007199254740992 1) "9007199254740993")
+    t.equal("+ reaches the largest INT" FunctionsTest.big(Op.Add 9223372036854775806 1) "9223372036854775807")
+    t.equal("+ past the largest INT overflows" FunctionsTest.big(Op.Add 9223372036854775807 1) "overflow")
+    t.equal("- past the smallest INT overflows" FunctionsTest.big(Op.Sub -9223372036854775807 2) "overflow")
+    t.equal("- reaches the smallest INT" FunctionsTest.big(Op.Sub -9223372036854775807 1) "-9223372036854775808")
+    t.equal("* is exact past 2^53" FunctionsTest.big(Op.Mul 9007199254740993 3) "27021597764222979")
+    t.equal("* reaches the smallest INT" FunctionsTest.big(Op.Mul 4611686018427387904 -2) "-9223372036854775808")
+    t.equal("* past the largest INT overflows" FunctionsTest.big(Op.Mul 3037000500 3037000500) "overflow")
+    t.equal("* of two negatives past the largest INT overflows" FunctionsTest.big(Op.Mul -4611686018427387904 -2) "overflow")
+    t.equal("/ of the smallest INT by -1 overflows" FunctionsTest.big(Op.Div -9223372036854775808 -1) "overflow")
+    t.equal("% of the smallest INT by -1 is 0" FunctionsTest.big(Op.Mod -9223372036854775808 -1) "0")
+    t.equal("/ by -1 negates" FunctionsTest.big(Op.Div 9223372036854775807 -1) "-9223372036854775807")
+    t.equal("/ is exact past 2^53" FunctionsTest.big(Op.Div 9007199254740993 7) "1286742750677284")
+    t.equal("% is exact past 2^53" FunctionsTest.big(Op.Mod 9007199254740993 10) "3")
+    t.equal("% of a large negative keeps its sign" FunctionsTest.big(Op.Mod -9223372036854775808 10) "-8")
+    t.equal("|| writes the smallest INT" FunctionsTest.big(Op.Concat -9223372036854775808 1) "-92233720368547758081")
+    t.equal("NULL beside an overflow is NULL" FunctionsTest.shown(Funcs.arith(Op.Mul (Val.nul()) Val.int(9223372036854775807))) "NULL")
+    t.equal("- of the smallest INT overflows" FunctionsTest.shown(Funcs.negate(Val.int(-9223372036854775808))) "overflow")
+    t.equal("- of the largest INT is exact" FunctionsTest.shown(Funcs.negate(Val.int(9223372036854775807))) "-9223372036854775807")
+    t.equal("ABS of the smallest INT overflows" FunctionsTest.shown(Funcs.unary(Op.Abs Val.int(-9223372036854775808))) "overflow")
+    t.equal("SUBSTR with a huge length goes to the end" FunctionsTest.shown(Funcs.substr(Val.text("abc") Val.int(2) Val.int(9223372036854775807))) "bc")
+    t.equal("SUBSTR from a huge start is empty" FunctionsTest.shown(Funcs.substr(Val.text("abc") Val.int(9223372036854775807) Val.int(1))) "")
+    def a:[i64]
+    push a 9223372036854775807
+    push a 1
+    t.equal("a sum past the largest INT overflows" FunctionsTest.total(a false) "overflow")
+    t.equal("an average of a sum past the largest INT overflows" FunctionsTest.total(a true) "overflow")
+    def b:[i64]
+    push b 9223372036854775807
+    push b 9223372036854775807
+    push b -9223372036854775808
+    push b -9223372036854775808
+    t.equal("a sum that comes back into range is exact" FunctionsTest.total(b false) "-2")
+    t.equal("an average truncates toward zero" FunctionsTest.total(b true) "0")
+    def c:[i64]
+    push c -9223372036854775808
+    push c 0
+    t.equal("a sum may be the smallest INT" FunctionsTest.total(c false) "-9223372036854775808")
+    push c -1
+    t.equal("a sum below the smallest INT overflows" FunctionsTest.total(c false) "overflow")
+    def d:[i64]
+    push d 9007199254740993
+    push d 2147483648
+    push d -4294967296
+    t.equal("a sum is exact past 2^53" FunctionsTest.total(d false) "9007197107257345")
+    t.equal("an average is exact past 2^53" FunctionsTest.total(d true) "3002399035752448")
+    def e:Total (new Total)
+    e.add(9223372036854775807)
+    def f:Total (e.copy())
+    f.add(9223372036854775807)
+    f.add(-5)
+    def g:Total (f.minus(e))
+    t.equal("the difference of two running totals past the range is exact" FunctionsTest.shown(g.result(false 2)) "9223372036854775802")
+    def k:Total (e.minus(f))
+    t.equal("a negative difference of totals past the range is exact" FunctionsTest.shown(k.result(false 2)) "-9223372036854775802")
+    def h:Total (new Total)
+    h.add(9223372036854775807)
+    h.add(9223372036854775807)
+    h.add(-9223372036854775807)
+    h.add(-5)
+    def none:Total (new Total)
+    def back:Total (h.minus(none))
+    t.equal("a difference back in range fits" FunctionsTest.shown(back.result(false 1)) "9223372036854775802")
+  }
+
   sfn all:void (t:Check) {
     FunctionsTest.texts(t)
+    FunctionsTest.ints(t)
     def n:Value (Val.nul())
     def one:Value (Val.int(1))
     def a:Value (Val.text("a"))

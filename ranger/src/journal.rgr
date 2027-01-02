@@ -162,7 +162,7 @@ class Journal {
   ; ---- encoding ----
 
   sfn value:string (v:Value) {
-    if (v.kind == 1) { return ("I" + (to_string v.i)) }
+    if (v.kind == 1) { return ("I" + v.i) }
     if (v.kind == 2) { return ("T" + (to_string Journal.bytes(v.s)) + ":" + v.s) }
     return "N"
   }
@@ -345,25 +345,24 @@ class Journal {
     if (c == 78) { return Val.nul() }
     if (c == 73) {
       def back:int pos.at
-      def sign:int 1
+      def negative:boolean false
       if (Journal.code(s pos.at) == 45) {
-        sign = -1
+        negative = true
         pos.at = (pos.at + 1)
       }
-      def v:int 0
-      def digits:int 0
+      def start:int pos.at
       def d:int (Journal.code(s pos.at))
       while ((d >= 48) && ((d <= 57) && (pos.at < b))) {
-        v = ((v * 10) + (d - 48))
-        digits = (digits + 1)
         pos.at = (pos.at + 1)
         d = (Journal.code(s pos.at))
       }
-      if (digits == 0) {
+      def st:IntsParse (new IntsParse)
+      def v:i64 (Ints.parse((substring s start pos.at) negative st))
+      if (false == st.ok) {
         pos.at = back
         pos.bad = true
       }
-      return Val.int((sign * v))
+      return Val.int(v)
     }
     if (c == 84) {
       def len:int (Journal.number(s pos 58))

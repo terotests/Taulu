@@ -225,8 +225,8 @@ fn having_alone_makes_one_group() {
 #[test]
 fn an_average_truncates_toward_zero() {
     let mut acc = new_acc();
-    accumulate(&mut acc, Fun::Avg, &Value::Int(-4));
-    accumulate(&mut acc, Fun::Avg, &Value::Int(-3));
+    let _ = accumulate(&mut acc, Fun::Avg, &Value::Int(-4));
+    let _ = accumulate(&mut acc, Fun::Avg, &Value::Int(-3));
     assert_eq!(show(&finish(&acc, Fun::Avg)), "-3");
 }
 
@@ -715,4 +715,76 @@ fn a_subquery_does_not_see_a_hidden_row() {
 #[test]
 fn no_condition_of_the_query_is_judged_for_a_hidden_row() {
     assert_eq!(guarded("SELECT id FROM p WHERE CASE WHEN id > 2 THEN (SELECT k FROM q) ELSE 1 END;"), "1 2");
+}
+
+// ---- 64-bit sums and overflow
+
+#[test]
+fn a_sum_is_exact_past_53_bits() {
+    assert_eq!(rows("SELECT SUM(v) FROM (SELECT 9007199254740993 AS v UNION ALL SELECT 9007199254740993) s;"), "18014398509481986");
+}
+
+#[test]
+fn a_sum_past_the_range_overflows() {
+    assert_eq!((rows("SELECT SUM(v) FROM (SELECT 9223372036854775807 AS v UNION ALL SELECT 1) s;"), rows("SELECT SUM(v) FROM (SELECT -9223372036854775808 AS v UNION ALL SELECT -1) s;")), ("overflow".to_string(), "overflow".to_string()));
+}
+
+#[test]
+fn an_average_whose_sum_overflows_overflows() {
+    assert_eq!(rows("SELECT AVG(v) FROM (SELECT 9223372036854775807 AS v UNION ALL SELECT 9223372036854775807) s;"), "overflow");
+}
+
+#[test]
+fn an_average_of_large_values_divides_the_exact_sum() {
+    assert_eq!(rows("SELECT AVG(v) FROM (SELECT 4611686018427387904 AS v UNION ALL SELECT 4611686018427387903) s;"), "4611686018427387903");
+}
+
+#[test]
+fn an_overflow_in_one_group_fails_the_query() {
+    let both = "SELECT g, SUM(v) FROM (SELECT 1 AS g, 9223372036854775807 AS v UNION ALL SELECT 1, 1 UNION ALL SELECT 2, 5) s GROUP BY g";
+    assert_eq!((rows(&format!("{};", both)), rows(&format!("{} HAVING g = 2;", both))), ("overflow".to_string(), "overflow".to_string()));
+}
+
+#[test]
+fn count_min_and_max_do_not_overflow() {
+    assert_eq!(rows("SELECT COUNT(v), MIN(v), MAX(v) FROM (SELECT 9223372036854775807 AS v UNION ALL SELECT -9223372036854775808) s;"), "2|-9223372036854775808|9223372036854775807");
+}
+
+#[test]
+fn accumulating_past_the_range_is_an_overflow() {
+    let mut acc = new_acc();
+    let first = accumulate(&mut acc, Fun::Sum, &Value::Int(crate::value::largest()));
+    let second = accumulate(&mut acc, Fun::Sum, &Value::Int(1));
+    assert_eq!((first, second), (Ok(true), Err("overflow".to_string())));
+}
+
+#[test]
+fn an_overflow_in_where_fails_the_query() {
+    assert_eq!(rows("SELECT id FROM p WHERE id * 4611686018427387904 > 0;"), "overflow");
+}
+
+#[test]
+fn an_overflow_in_an_order_key_fails_the_query() {
+    assert_eq!(rows("SELECT id FROM p ORDER BY id * 4611686018427387904;"), "overflow");
+}
+
+#[test]
+fn an_overflow_in_having_fails_the_query() {
+    assert_eq!(rows("SELECT g FROM p GROUP BY g HAVING COUNT(*) * 9223372036854775807 > 0;"), "overflow");
+}
+
+#[test]
+fn rows_left_out_by_where_are_not_evaluated() {
+    assert_eq!(rows("SELECT id * 4611686018427387904 FROM p WHERE id = 1;"), "4611686018427387904");
+}
+
+#[test]
+fn any_limit_and_offset_work() {
+    let got = (rows("SELECT id FROM p ORDER BY id LIMIT 9223372036854775807 OFFSET 2;"), rows("SELECT id FROM p LIMIT 9223372036854775807 OFFSET 9223372036854775807;"));
+    assert_eq!(got, ("3 4".to_string(), "".to_string()));
+}
+
+#[test]
+fn a_recursive_query_that_overflows_stops() {
+    assert_eq!(rows("WITH RECURSIVE r(k) AS (SELECT 1 UNION ALL SELECT k * 2 FROM r) SELECT COUNT(*) FROM r;"), "overflow");
 }

@@ -600,7 +600,8 @@ pub fn matching(name: &str, plan: &Update, catalog: &Catalog) -> Result<Vec<(u32
 #[derive(Clone, Default)]
 struct State {
     count: i64,
-    sum: i64,
+    /// Exact: only the total must fit in an INT.
+    sum: i128,
     best: Option<Value>,
     distinct: Option<HashSet<Value, FastBuild>>,
 }
@@ -622,7 +623,7 @@ impl State {
             Agg::Count => {}
             Agg::Sum | Agg::Avg => {
                 if let Value::Int(i) = value {
-                    self.sum = self.sum.wrapping_add(i);
+                    self.sum += i as i128;
                 }
             }
             Agg::Min | Agg::Max => {
@@ -634,15 +635,22 @@ impl State {
         }
     }
 
-    fn finish(self, func: Agg) -> Value {
-        match func {
+    /// The value of the aggregate; `overflow` when a SUM or AVG adds up to more
+    /// than an INT holds.
+    fn finish(self, func: Agg) -> Result<Value, Error> {
+        Ok(match func {
             Agg::Count => Value::Int(self.count),
             Agg::Min | Agg::Max => self.best.unwrap_or(Value::Null),
             _ if self.count == 0 => Value::Null,
-            Agg::Sum => Value::Int(self.sum),
-            Agg::Avg => Value::Int(self.sum / self.count),
-        }
+            Agg::Sum => Value::Int(total(self.sum)?),
+            Agg::Avg => Value::Int(total(self.sum)? / self.count),
+        })
     }
+}
+
+/// An exact sum as an INT.
+pub fn total(sum: i128) -> Result<i64, Error> {
+    i64::try_from(sum).map_err(|_| Error::Overflow)
 }
 
 /// The rows of the groups that pass HAVING: the keys, then the aggregates.
@@ -683,7 +691,7 @@ fn groups(
     for id in 0..keys.len() {
         let mut row = keys.key(id).to_vec();
         for aggregate in &grouping.aggregates {
-            row.push(states.next().unwrap_or_default().finish(aggregate.func));
+            row.push(states.next().unwrap_or_default().finish(aggregate.func)?);
         }
         let row = [Row::from(row)];
         let env = Env { rows: &row, outer, catalog };

@@ -4,10 +4,10 @@ use ranger::prelude::*;
 use crate::ast::Fun;
 use crate::catalog::Catalog;
 use crate::evaluate::Ctx;
-use crate::exec::{accumulate, better, finish, new_acc};
+use crate::exec::{accumulate, better, finish, new_acc, total};
 use crate::plan::PWindow;
 use crate::value;
-use crate::value::{KeyTable, Row, Value};
+use crate::value::{KeyTable, Op, Row, Value};
 
 /// The rows with the values of the window functions behind them, the first
 /// function last.
@@ -199,6 +199,26 @@ fn framed(ctx: &mut Ctx, cat: &Catalog, w: &PWindow, rows: &Vec<Row>, own: &Vec<
             });
             continue;
         }
+        // what leaves the frame goes first, so the sum is always of a part of it
+        while lo < start && lo < hi {
+            if !value::is_null(&values[lo as usize]) {
+                acc.count -= 1;
+                if !extreme {
+                    match total(Op::Sub, acc.sum, &values[lo as usize]) {
+                        Ok(t) => acc.sum = t,
+                        Err(kind) => ctx.fail(&kind),
+                    }
+                }
+            }
+            lo += 1;
+        }
+        // rows before the start that were never added
+        if lo < start {
+            lo = start;
+        }
+        if hi < lo {
+            hi = lo;
+        }
         while hi < end {
             let v = &values[hi as usize];
             if !value::is_null(v) {
@@ -208,20 +228,11 @@ fn framed(ctx: &mut Ctx, cat: &Catalog, w: &PWindow, rows: &Vec<Row>, own: &Vec<
                         best.pop();
                     }
                     best.push(hi);
-                } else {
-                    accumulate(&mut acc, w.fun, v);
+                } else if let Err(kind) = accumulate(&mut acc, w.fun, v) {
+                    ctx.fail(&kind);
                 }
             }
             hi += 1;
-        }
-        while lo < start && lo < hi {
-            if let Value::Int(x) = &values[lo as usize] {
-                acc.sum -= *x;
-            }
-            if !value::is_null(&values[lo as usize]) {
-                acc.count -= 1;
-            }
-            lo += 1;
         }
         while head < best.len() && best[head] < lo {
             head += 1;

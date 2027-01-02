@@ -114,3 +114,15 @@ fn add_windows_puts_one_more_source_behind_the_others() {
     let added: Vec<_> = rows.iter().map(|r| r[1].to_vec()).collect();
     assert_eq!(added, [[Value::Int(1), Value::Int(2)], [Value::Int(2), Value::Int(2)]]);
 }
+
+// 64-bit sums and frames
+const BIG: &str = "CREATE TABLE b (i INT, v INT);
+    INSERT INTO b VALUES (1, 9223372036854775807), (2, 1), (3, -9223372036854775807);";
+case!(the_largest_frame_bounds_are_fine, frame("9223372036854775807 PRECEDING AND 9223372036854775807 FOLLOWING"), "15 15 15 15 15");
+case!(a_frame_the_largest_distance_ahead_is_empty, frame("9223372036854775807 FOLLOWING AND UNBOUNDED FOLLOWING"), "NULL NULL NULL NULL NULL");
+case!(a_window_sum_is_exact, list_in(&catalog(BIG), "SELECT SUM(v) OVER () FROM b"), "1 1 1");
+case!(a_window_sum_of_a_frame_past_the_largest_int_overflows, list_in(&catalog(BIG), "SELECT SUM(v) OVER (ORDER BY i) FROM b"), "overflow");
+case!(a_window_avg_past_the_largest_int_overflows, list_in(&catalog(BIG), "SELECT AVG(v) OVER (ORDER BY i ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING) FROM b"), "overflow");
+case!(a_window_count_does_not_overflow, list_in(&catalog(BIG), "SELECT COUNT(v) OVER (ORDER BY i) FROM b ORDER BY i"), "1 2 3");
+case!(lag_the_largest_distance_gives_the_default, list_in(&catalog(BIG), "SELECT LAG(i, 9223372036854775807, 0) OVER (ORDER BY i), LEAD(i, 9223372036854775807) OVER (ORDER BY i) FROM b ORDER BY i"), "0|NULL 0|NULL 0|NULL");
+case!(ntile_of_the_largest_int, list_in(&catalog(BIG), "SELECT NTILE(9223372036854775807) OVER (ORDER BY i) FROM b ORDER BY i"), "1 2 3");

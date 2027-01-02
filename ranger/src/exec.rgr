@@ -20,7 +20,7 @@ class SortRows {
 
 class AggState {
   def count:int 0
-  def sum:int 0
+  def sum:Total (new Total)
   def best@(optional):Value
   def seen:[string:boolean]
 }
@@ -609,7 +609,7 @@ class Exec {
         push r.v v
       }
       for s.aggs a2:AggPlan j4 {
-        push r.v (Exec.result(a2.op (itemAt g2.states j4)))
+        push r.v (Evaluator.checked(run Exec.result(a2.op (itemAt g2.states j4))))
       }
       if (null? s.having) {
         push out r
@@ -648,8 +648,10 @@ class Exec {
   ; One more value that is not NULL.
   sfn accumulate:void (st:AggState op:Op v:Value) {
     st.count = (st.count + 1)
-    st.sum = (st.sum + v.i)
-    if ((op != Op.Min) && (op != Op.Max)) { return }
+    if ((op != Op.Min) && (op != Op.Max)) {
+      if (v.kind == 1) { st.sum.add(v.i) }
+      return
+    }
     if (null? st.best) {
       st.best = v
       return
@@ -662,8 +664,8 @@ class Exec {
   sfn result:Value (op:Op st:AggState) {
     if ((op == Op.CountStar) || (op == Op.Count)) { return Val.int(st.count) }
     if (st.count == 0) { return Val.nul() }
-    if (op == Op.Sum) { return Val.int(st.sum) }
-    if (op == Op.Avg) { return Val.int((idiv st.sum st.count)) }
+    if (op == Op.Sum) { return st.sum.result(false st.count) }
+    if (op == Op.Avg) { return st.sum.result(true st.count) }
     return (unwrap st.best)
   }
 }

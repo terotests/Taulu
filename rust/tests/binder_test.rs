@@ -267,3 +267,8 @@ passes!(current_user_needs_no_group, "SELECT a, CURRENT_USER, COUNT(*) FROM t GR
 fails!(the_engines_tables_are_read_only, Table, "INSERT INTO taulu_pending VALUES (1, 'a')", "UPDATE taulu_rejected SET n = 1", "DELETE FROM taulu_pending");
 case!(the_engines_tables_can_be_read, (names("SELECT * FROM taulu_pending"), names("SELECT * FROM taulu_rejected")), ("n,sql".to_string(), "n,reason,sql".to_string()));
 case!(no_index_on_the_engines_tables, bind_index(&catalog(), "i", "taulu_pending", &["n".to_string()]), Err(Error::Table));
+
+// 64-bit integers
+fails!(an_order_by_position_of_the_largest_int_is_out_of_range, Arity, "SELECT a FROM t ORDER BY 9223372036854775807");
+case!(the_smallest_int_in_order_by_is_a_value, names("SELECT a FROM t ORDER BY -9223372036854775808"), "a");
+case!(the_smallest_int_is_an_int, types("SELECT -9223372036854775808"), Ok(vec![Type::Int]));

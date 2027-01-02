@@ -68,7 +68,7 @@ pub fn eval(expr: &Expr, env: &Env) -> Result<Value, Error> {
         Expr::Const(v) => v.clone(),
         Expr::CurrentUser => env.catalog.user().clone(),
         Expr::Column(c) => env.column(c).clone(),
-        Expr::Neg(a) => functions::negate(&eval(a, env)?),
+        Expr::Neg(a) => functions::negate(&eval(a, env)?)?,
         Expr::Binary(op, a, b) => {
             let (mut a_slot, mut b_slot) = (NULL, NULL);
             let a = borrow(a, env, &mut a_slot)?;
@@ -76,7 +76,7 @@ pub fn eval(expr: &Expr, env: &Env) -> Result<Value, Error> {
             match op {
                 BinOp::Concat => functions::concat(a, b),
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
-                    functions::arithmetic(*op, a, b)
+                    functions::arithmetic(*op, a, b)?
                 }
                 _ => Value::from_truth(compare(a, b).map(|o| holds(*op, o))),
             }
@@ -209,7 +209,7 @@ fn call(func: Func, args: &[Expr], env: &Env) -> Result<Value, Error> {
         Func::Length => functions::length(&first),
         Func::Upper => functions::upper(&first),
         Func::Lower => functions::lower(&first),
-        Func::Abs => functions::abs(&first),
+        Func::Abs => functions::abs(&first)?,
         Func::Substr => functions::substr(&first, &eval(&args[1], env)?, &eval(&args[2], env)?),
         Func::Nullif if compare(&first, &eval(&args[1], env)?) == Some(Ordering::Equal) => NULL,
         _ => first,

@@ -415,3 +415,17 @@ fn a_row_taken_and_given_back_is_found_again() {
     a.give(&c, 1, first, &r);
     assert_eq!((first, second, a.take(&c, 1, &r)), (0, -1, 0));
 }
+
+// ---- 64-bit integers
+
+#[test]
+fn a_row_op_writes_64_bit_integers_exactly() {
+    let r = row(vec![Value::Int(crate::value::largest()), Value::Int(crate::value::smallest()), Value::Int(9007199254740993)]);
+    assert_eq!(row_op(ADD, "t", &r), "+ t I9223372036854775807 I-9223372036854775808 I9007199254740993\n");
+}
+
+#[test]
+fn integers_of_64_bits_read_back_exactly() {
+    let f = file(vec!["+ t I9223372036854775807 I-9223372036854775808 I9007199254740993 I-2147483649\n"]);
+    assert_eq!(read_all(&f), "+ t 9223372036854775807 -9223372036854775808 9007199254740993 -2147483649");
+}

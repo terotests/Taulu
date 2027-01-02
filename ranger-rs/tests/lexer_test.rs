@@ -121,3 +121,41 @@ fn a_token_knows_its_byte_offsets() {
 fn the_words_of_users_policies_and_sync_are_keywords() {
     assert_eq!(show("ROLE User policy FOR to USING sync CURRENT_USER"), "Keyword:role Keyword:user Keyword:policy Keyword:for Keyword:to Keyword:using Keyword:sync Keyword:current_user");
 }
+
+// ---- integers of 64 bits
+
+/// Each integer token as `value:mark`.
+fn integers(src: &str) -> string {
+    let mut out: Vec<string> = Vec::new();
+    for t in tokenize(src).iter() {
+        if t.kind == Tok::Int {
+            out.push(format!("{}:{}", t.num, t.text));
+        }
+    }
+    out.join(" ")
+}
+
+#[test]
+fn an_integer_keeps_64_bits() {
+    assert_eq!(integers("2147483648 9007199254740993 9223372036854775807"), "2147483648: 9007199254740993: 9223372036854775807:");
+}
+
+#[test]
+fn leading_zeros_are_allowed() {
+    assert_eq!(integers("007 0000000000000000000000001"), "7: 1:");
+}
+
+#[test]
+fn two_to_the_63_is_marked_min_with_the_smallest_value() {
+    assert_eq!(integers("9223372036854775808 0009223372036854775808"), "-9223372036854775808:min -9223372036854775808:min");
+}
+
+#[test]
+fn a_larger_integer_is_marked_big() {
+    assert_eq!(integers("9223372036854775809 123456789012345678901234567890"), "0:big 0:big");
+}
+
+#[test]
+fn a_big_integer_is_one_token() {
+    assert_eq!(show("99999999999999999999999+1"), "Int:0 Symbol:+ Int:1");
+}

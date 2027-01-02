@@ -145,6 +145,9 @@ pub fn check_new(ctx: &mut Ctx, cat: &Catalog, check: &Vec<PExpr>, rows: &Vec<Ro
     if check.len() > 0 {
         for r in rows.iter() {
             if !ctx.passes(cat, check, r) {
+                if ctx.failed() {
+                    return Err(ctx.error.clone());
+                }
                 return Err(fail("permission"));
             }
         }

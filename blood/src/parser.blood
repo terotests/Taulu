@@ -2,12 +2,19 @@
 namespace taulu
 
 /// `spans` says where each token is in `script`; `first` is the first token of the latest statement.
-pub struct Parser { toks: Vec<Tok>, at: u64, script: str, spans: Vec<u64>, first: u64 }
+/// `depth` is how deep in the statement the parser is, `peak` the deepest it has been in the part
+/// that is being measured ([`expr`]).
+pub struct Parser { toks: Vec<Tok>, at: u64, script: str, spans: Vec<u64>, first: u64, depth: u64, peak: u64 }
+
+/// A statement nested deeper than this fails with `syntax` while it is parsed, before the stack
+/// grows further, so that binding and evaluating it cannot run out of stack either. Each pair of
+/// parentheses, operator, function call, CASE, subquery and set operation is a level.
+pub const MAX_DEPTH: u64 = 450
 
 pub fn Parser.new(script: str) -> Parser {
     let spans: Vec<u64> = []
     let toks = scan(script, mut spans)
-    Parser { toks, at: 0, script: script.clone(), spans, first: 0 }
+    Parser { toks, at: 0, script: script.clone(), spans, first: 0, depth: 0, peak: 0 }
 }
 
 /// The latest statement as written, from its first token to the last one before its `;`.
@@ -33,6 +40,23 @@ priv fn text_between(p: Parser, from: u64, to: u64) -> str {
 priv fn is_sym_at(p: Parser, i: u64, s: str) -> bool { p.toks[i] is .Sym(x) && x == s }
 
 priv fn syntax() -> SqlError { SqlError { kind: .Syntax } }
+
+/// One level deeper; fails past [`MAX_DEPTH`].
+priv fn enter(mut p: Parser) fails { SqlError } {
+    p.depth += 1
+    if p.depth > MAX_DEPTH { fail syntax() }
+    if p.depth > p.peak { p.peak = p.depth }
+}
+
+priv fn leave(mut p: Parser) { p.depth -= 1 }
+
+/// A query in parentheses, one level deeper.
+priv fn subquery(mut p: Parser) -> Query fails { SqlError } {
+    enter(mut p)?
+    let q = query(mut p)?
+    leave(mut p)
+    q
+}
 
 priv fn word_at(p: Parser, i: u64, w: str) -> bool { i < p.toks.len() && p.toks[i] is .Word(x) && x == w }
 
@@ -67,14 +91,23 @@ priv fn need_name(mut p: Parser) -> str fails { SqlError } {
     n
 }
 
-priv fn opt_int(mut p: Parser) -> Option<i64> {
+/// An integer literal; one too large for an INT fails with `overflow`.
+priv fn opt_int(mut p: Parser) -> Option<i64> fails { SqlError } {
+    if p.toks[p.at] is .Big(_) { fail overflow() }
     let found: Option<i64> = if p.toks[p.at] is .Int(n) { .Some(n) } else { .None }
     if found.is_some() { p.at += 1 }
     found
 }
 
+/// After a unary minus: the least INT when 9223372036854775808 follows, which is then read.
+priv fn opt_least(mut p: Parser) -> bool {
+    let hit = p.toks[p.at] is .Big(least) && least
+    if hit { p.at += 1 }
+    hit
+}
+
 priv fn need_count(mut p: Parser) -> u64 fails { SqlError } {
-    let .Some(n) = opt_int(mut p) else { fail syntax() }
+    let .Some(n) = opt_int(mut p)? else { fail syntax() }
     n.to_u64()
 }
 
@@ -92,19 +125,24 @@ priv fn names_in_parens(mut p: Parser) -> Vec<str> fails { SqlError } {
 }
 
 /// The next statement, or `None` at the end of the script. After a failure the
-/// parser stands after the next `;`.
+/// parser stands after the next `;`. Read from left to right, the first problem decides the
+/// error: `overflow` for an integer literal too large for an INT, `syntax` for any other.
 pub fn next_statement(mut p: Parser) -> Option<Statement> fails { SqlError } {
     while eat_sym(mut p, ";") {}
     if p.toks[p.at] is .End { return .None }
     p.first = p.at
+    p.depth = 0
+    p.peak = 0
     let s = try {
         let s = statement(mut p)?
         if !(p.toks[p.at] is .End) { need_sym(mut p, ";")? }
         s
     } catch {
         SqlError { kind } => {
+            // A literal too large where it cannot stand is still first of all too large.
+            let found = if kind == .Syntax && p.toks[p.at] is .Big(_) { Kind.Overflow } else { kind }
             while !is_sym(p, ";") && !(p.toks[p.at] is .End) { p.at += 1 }
-            fail SqlError { kind }
+            fail SqlError { kind: found }
         }
     }
     .Some(move s)
@@ -244,14 +282,17 @@ priv fn column_def(mut p: Parser) -> ColumnDef fails { SqlError } {
 
 priv fn default_literal(mut p: Parser) -> Value fails { SqlError } {
     if eat_sym(mut p, "-") {
-        let .Some(n) = opt_int(mut p) else { fail syntax() }
+        if opt_least(mut p) { return .Int(std.i64.MIN) }
+        let .Some(n) = opt_int(mut p)? else { fail syntax() }
         return .Int(-n)
     }
-    let .Some(v) = opt_literal(mut p) else { fail syntax() }
+    let .Some(v) = opt_literal(mut p)? else { fail syntax() }
     v
 }
 
-priv fn opt_literal(mut p: Parser) -> Option<Value> {
+/// A literal; an integer too large for an INT fails with `overflow`.
+priv fn opt_literal(mut p: Parser) -> Option<Value> fails { SqlError } {
+    if p.toks[p.at] is .Big(_) { fail overflow() }
     let found: Option<Value> = match p.toks[p.at] {
         .Int(n) => .Some(Value.Int(n))
         .Text(t) => .Some(Value.Text(t.clone()))
@@ -295,13 +336,17 @@ pub fn query(mut p: Parser) -> Query fails { SqlError } {
             let cols: Vec<str> = if is_sym(p, "(") { names_in_parens(mut p)? } else { [] }
             need_word(mut p, "as")?
             need_sym(mut p, "(")?
-            let q = query(mut p)?
+            let q = subquery(mut p)?
             need_sym(mut p, ")")?
             with.push(Cte { name, cols, q })
             if !eat_sym(mut p, ",") { break }
         }
     }
+    // Each set operation holds what comes before it one level deeper, as a binary operator does.
+    let saved = p.peak
+    p.peak = p.depth
     let first = select(mut p)?
+    let top = p.peak
     let rest: Vec<SetPart> = []
     loop {
         let op: SetOp = .Union
@@ -314,8 +359,13 @@ pub fn query(mut p: Parser) -> Query fails { SqlError } {
         } else {
             break
         }
-        rest.push(SetPart { op, select: select(mut p)? })
+        top = deeper(mut p, top)?
+        let part = select(mut p)?
+        top = std.num.max(top, p.peak)
+        leave(mut p)
+        rest.push(SetPart { op, select: part })
     }
+    p.peak = std.num.max(saved, top)
     let order = order_by(mut p)?
     let limit: Option<u64> = .None
     let offset: u64 = 0
@@ -410,7 +460,7 @@ priv fn from_item(mut p: Parser, join: JoinKind) -> FromItem fails { SqlError } 
     let source: Source = .Table("")
     let name = ""
     if eat_sym(mut p, "(") {
-        source = .Derived(query(mut p)?)
+        source = .Derived(subquery(mut p)?)
         need_sym(mut p, ")")?
         name = alias(mut p)?
         if name.is_empty() { fail syntax() }
@@ -464,21 +514,44 @@ priv fn binary_op(p: Parser) -> (Op, u64) {
     }
 }
 
-/// An expression whose operators bind at least as tightly as `min`.
+/// An operator takes what has been parsed so far, whose deepest part is at `top`, one level
+/// down; its other operands are parsed one level deeper than it. Returns the new `top`, and
+/// measures from the depth of those operands; [`leave`] after them.
+priv fn deeper(mut p: Parser, top: u64) -> u64 fails { SqlError } {
+    if top + 1 > MAX_DEPTH { fail syntax() }
+    enter(mut p)?
+    p.peak = p.depth
+    top + 1
+}
+
+/// The operand of NOT or of a unary minus, one level deeper.
+priv fn operand(mut p: Parser, min: u64) -> Ex fails { SqlError } {
+    enter(mut p)?
+    let e = expr(mut p, min)?
+    leave(mut p)
+    e
+}
+
+/// An expression whose operators bind at least as tightly as `min`. Afterwards `p.peak` counts
+/// its deepest part too.
 pub fn expr(mut p: Parser, min: u64) -> Ex fails { SqlError } {
+    let saved = p.peak
+    p.peak = p.depth
     // A predicate and NOT are never an operand of a tighter operator without parentheses.
     let max: u64 = 7
     let left: Ex = if min < PREDICATE && eat_word(mut p, "not") {
         max = 2
-        .Not(expr(mut p, 3)?)
+        .Not(operand(mut p, 3)?)
     } else if eat_sym(mut p, "-") {
-        .Neg(expr(mut p, 8)?)
+        if opt_least(mut p) { .Lit(.Int(std.i64.MIN)) } else { .Neg(operand(mut p, 8)?) }
     } else {
         primary(mut p)?
     }
+    let top = p.peak
     loop {
         let (op, level) = binary_op(p)
         if level == 0 || level < min || level > max { break }
+        top = deeper(mut p, top)?
         if level == PREDICATE {
             left = predicate(mut p, move left, op)?
             max = 3
@@ -487,7 +560,10 @@ pub fn expr(mut p: Parser, min: u64) -> Ex fails { SqlError } {
             let right = expr(mut p, level + 1)?
             left = .Bin { op, a: move left, b: move right }
         }
+        top = std.num.max(top, p.peak)
+        leave(mut p)
     }
+    p.peak = std.num.max(saved, top)
     left
 }
 
@@ -518,7 +594,7 @@ priv fn predicate(mut p: Parser, move left: Ex, op: Op) -> Ex fails { SqlError }
     need_word(mut p, "in")?
     need_sym(mut p, "(")?
     let out: Ex = if starts_query(p) {
-        .InQuery { e: move left, q: query(mut p)? }
+        .InQuery { e: move left, q: subquery(mut p)? }
     } else {
         .InList { e: move left, list: expr_list(mut p)? }
     }
@@ -528,10 +604,13 @@ priv fn predicate(mut p: Parser, move left: Ex, op: Op) -> Ex fails { SqlError }
 
 priv fn negate_if(negated: bool, move e: Ex) -> Ex { if negated { .Not(move e) } else { move e } }
 
+/// Parentheses, a subquery, a function call and CASE are one level deeper than what holds them.
 priv fn primary(mut p: Parser) -> Ex fails { SqlError } {
-    if opt_literal(mut p) is .Some(v) { return .Lit(v) }
+    if opt_literal(mut p)? is .Some(v) { return .Lit(v) }
     if eat_sym(mut p, "(") {
+        enter(mut p)?
         let e: Ex = if starts_query(p) { .Scalar(query(mut p)?) } else { expr(mut p, 0)? }
+        leave(mut p)
         need_sym(mut p, ")")?
         return e
     }
@@ -543,7 +622,7 @@ priv fn primary(mut p: Parser) -> Ex fails { SqlError } {
     if eat_word(mut p, "case") { return case_expr(mut p)? }
     if eat_word(mut p, "exists") {
         need_sym(mut p, "(")?
-        let q = query(mut p)?
+        let q = subquery(mut p)?
         need_sym(mut p, ")")?
         return .Exists(move q)
     }
@@ -551,7 +630,9 @@ priv fn primary(mut p: Parser) -> Ex fails { SqlError } {
     if scalar_func(word) is .Some(func) {
         p.at += 1
         need_sym(mut p, "(")?
+        enter(mut p)?
         let args: Vec<Ex> = if is_sym(p, ")") { [] } else { expr_list(mut p)? }
+        leave(mut p)
         need_sym(mut p, ")")?
         return .Call { func, args }
     }
@@ -560,39 +641,8 @@ priv fn primary(mut p: Parser) -> Ex fails { SqlError } {
     aggregate(mut p, func)?
 }
 
-priv fn scalar_func(w: str) -> Option<Func> {
-    match w {
-        "length" => .Some(.Length)
-        "upper" => .Some(.Upper)
-        "lower" => .Some(.Lower)
-        "substr" => .Some(.Substr)
-        "abs" => .Some(.Abs)
-        "coalesce" => .Some(.Coalesce)
-        "nullif" => .Some(.Nullif)
-        _ => .None
-    }
-}
-
-priv fn agg_func(w: str) -> Option<Agg> {
-    match w {
-        "count" => .Some(.Count)
-        "sum" => .Some(.Sum)
-        "avg" => .Some(.Avg)
-        "min" => .Some(.Min)
-        "max" => .Some(.Max)
-        "row_number" => .Some(.RowNumber)
-        "rank" => .Some(.Rank)
-        "dense_rank" => .Some(.DenseRank)
-        "ntile" => .Some(.Ntile)
-        "lag" => .Some(.Lag)
-        "lead" => .Some(.Lead)
-        "first_value" => .Some(.FirstValue)
-        "last_value" => .Some(.LastValue)
-        _ => .None
-    }
-}
-
 priv fn case_expr(mut p: Parser) -> Ex fails { SqlError } {
+    enter(mut p)?
     let subject: Vec<Ex> = if is_word(p, "when") { [] } else { [expr(mut p, 0)?] }
     let whens: Vec<When> = []
     while eat_word(mut p, "when") {
@@ -603,6 +653,7 @@ priv fn case_expr(mut p: Parser) -> Ex fails { SqlError } {
     if whens.is_empty() { fail syntax() }
     let other = clause(mut p, "else")?
     need_word(mut p, "end")?
+    leave(mut p)
     .Case { subject, whens, other }
 }
 
@@ -614,19 +665,22 @@ priv fn window_only(f: Agg) -> bool {
     }
 }
 
-priv fn is_int_literal(e: Ex) -> bool { e is .Lit(v) && v is .Int(_) }
+/// An integer literal >= 0; the least INT is a literal too, but negative.
+priv fn is_count_literal(e: Ex) -> bool { e is .Lit(v) && v is .Int(n) && n >= 0 }
 
 priv fn aggregate(mut p: Parser, func: Agg) -> Ex fails { SqlError } {
     need_sym(mut p, "(")?
+    enter(mut p)?
     let star = func == .Count && eat_sym(mut p, "*")
     let distinct = func == .Count && !star && eat_word(mut p, "distinct")
     let args: Vec<Ex> = if star || !distinct && is_sym(p, ")") { [] } else { expr_list(mut p)? }
     need_sym(mut p, ")")?
     if func == .Ntile && args.len() == 1 && !(args[0] is .Lit(v) && v is .Int(k) && k > 0) { fail syntax() }
-    if (func == .Lag || func == .Lead) && args.len() > 1 && !is_int_literal(args[1]) { fail syntax() }
+    if (func == .Lag || func == .Lead) && args.len() > 1 && !is_count_literal(args[1]) { fail syntax() }
     let call = AggCall { func, star, distinct, args }
     if !eat_word(mut p, "over") {
         if window_only(func) { fail syntax() }
+        leave(mut p)
         return .Aggregate(move call)
     }
     if distinct { fail syntax() }
@@ -645,6 +699,7 @@ priv fn aggregate(mut p: Parser, func: Agg) -> Ex fails { SqlError } {
         frame = .Some(Frame { from, to: bound(mut p)? })
     }
     need_sym(mut p, ")")?
+    leave(mut p)
     .Window { call, over: Over { partition, order, frame } }
 }
 
@@ -655,58 +710,10 @@ priv fn bound(mut p: Parser) -> i64 fails { SqlError } {
     }
     let n: i64 = FAR
     if !eat_word(mut p, "unbounded") {
-        let .Some(k) = opt_int(mut p) else { fail syntax() }
+        let .Some(k) = opt_int(mut p)? else { fail syntax() }
         n = k
     }
     if eat_word(mut p, "preceding") { return -n }
     need_word(mut p, "following")?
     n
-}
-
-priv fn count_in(list: Vec<Ex>, windows: bool) -> u64 {
-    let n: u64 = 0
-    for e in list { n += count_aggregates(e, windows) }
-    n
-}
-
-/// How many aggregates `e` has outside its subqueries; `windows` counts the window functions too.
-pub fn count_aggregates(e: Ex, windows: bool) -> u64 {
-    match e {
-        .Lit(_) | .CurrentUser | .Col { .. } | .Scalar(_) | .Exists(_) => 0
-        .Neg(a) | .Not(a) | .IsNull(a) => count_aggregates(a, windows)
-        .Bin { a, b, .. } => count_aggregates(a, windows) + count_aggregates(b, windows)
-        .InList { e: a, list } => count_aggregates(a, windows) + count_in(list, windows)
-        .InQuery { e: a, .. } => count_aggregates(a, windows)
-        .Between { e: a, lo, hi } => count_aggregates(a, windows) + count_aggregates(lo, windows) + count_aggregates(hi, windows)
-        .Case { subject, whens, other } => {
-            let n = count_in(subject, windows) + count_in(other, windows)
-            for w in whens { n += count_aggregates(w.cond, windows) + count_aggregates(w.result, windows) }
-            n
-        }
-        .Call { args, .. } => count_in(args, windows)
-        .Aggregate(call) => 1 + count_in(call.args, windows)
-        .Window { call, over } => {
-            let n = count_in(call.args, windows) + count_in(over.partition, windows)
-            for k in over.order { n += count_aggregates(k.e, windows) }
-            if windows { n + 1 } else { n }
-        }
-    }
-}
-
-priv fn any_subquery(list: Vec<Ex>) -> bool { list.any { e => has_subquery(e) } }
-
-/// Whether a query stands anywhere in `e`.
-pub fn has_subquery(e: Ex) -> bool {
-    match e {
-        .Lit(_) | .CurrentUser | .Col { .. } => false
-        .Scalar(_) | .Exists(_) | .InQuery { .. } => true
-        .Neg(a) | .Not(a) | .IsNull(a) => has_subquery(a)
-        .Bin { a, b, .. } => has_subquery(a) || has_subquery(b)
-        .InList { e: a, list } => has_subquery(a) || any_subquery(list)
-        .Between { e: a, lo, hi } => has_subquery(a) || has_subquery(lo) || has_subquery(hi)
-        .Case { subject, whens, other } => any_subquery(subject) || any_subquery(other) || whens.any({ w => has_subquery(w.cond) || has_subquery(w.result) })
-        .Call { args, .. } => any_subquery(args)
-        .Aggregate(call) => any_subquery(call.args)
-        .Window { call, over } => any_subquery(call.args) || any_subquery(over.partition) || over.order.any({ k => has_subquery(k.e) })
-    }
 }

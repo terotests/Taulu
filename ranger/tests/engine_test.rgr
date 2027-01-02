@@ -41,6 +41,7 @@ class EngineTest {
   }
 
   sfn all:void (t:Check) {
+    EngineTest.round7(t)
     EngineTest.round4(t)
     EngineTest.round5(t)
     EngineTest.round6(t)
@@ -79,6 +80,22 @@ class EngineTest {
     EngineTest.after(t "a view of a dropped table is an error until it is back" "CREATE VIEW v AS SELECT id FROM t; BEGIN; DROP TABLE t; SELECT * FROM v; ROLLBACK; SELECT * FROM v WHERE id = 1;" "ok/ok/ok/error: table/ok/id/1/(1 rows)")
     EngineTest.after(t "a dropped view is unknown" "CREATE VIEW v AS SELECT 1; DROP VIEW v; SELECT * FROM v;" "ok/ok/error: table")
     EngineTest.after(t "a failed CREATE VIEW creates nothing" "CREATE VIEW v AS SELECT nope FROM t; DROP VIEW v;" "error: column/error: table")
+  }
+
+  sfn round7:void (t:Check) {
+    EngineTest.is(t "a literal too large prints overflow" "SELECT 9223372036854775808; SELECT -9223372036854775808 a;" "error: overflow/a/-9223372036854775808/(1 rows)")
+    EngineTest.is(t "an overflow in a query prints overflow" "SELECT 9223372036854775807 + 1;" "error: overflow")
+    EngineTest.is(t "a statement too deep is a syntax error and the script goes on" ("SELECT " + ParserTest.nested("(" "1" ")" 20000) + "; SELECT 1 a;") "error: syntax/a/1/(1 rows)")
+    EngineTest.is(t "a statement 390 levels deep runs" ("SELECT " + ParserTest.nested("ABS(" "-4" ")" 390) + " a;") "a/4/(1 rows)")
+    EngineTest.after(t "an INSERT that overflows inserts nothing" "INSERT INTO t VALUES (3, 1, 'x'), (4, 9223372036854775807 * 2, 'y'); SELECT COUNT(*) FROM t;" "error: overflow/?/2/(1 rows)")
+    EngineTest.after(t "an UPDATE that overflows changes nothing" "UPDATE t SET n = n + 1, id = id * 9223372036854775807 WHERE id > 0; SELECT id, n FROM t ORDER BY id;" "error: overflow/id|n/1|10/2|20/(2 rows)")
+    EngineTest.after(t "an overflow in the WHERE of UPDATE changes nothing" "UPDATE t SET n = 0 WHERE n * 922337203685477580 > 0; SELECT n FROM t ORDER BY id;" "error: overflow/n/10/20/(2 rows)")
+    EngineTest.after(t "a DELETE that overflows deletes nothing" "DELETE FROM t WHERE n * 922337203685477580 > 0; SELECT COUNT(*) FROM t;" "error: overflow/?/2/(1 rows)")
+    EngineTest.after(t "an overflow does not end the transaction" "BEGIN; DELETE FROM t WHERE id = 1; UPDATE t SET n = n * 9223372036854775807; ROLLBACK; SELECT COUNT(*) FROM t;" "ok/deleted 1/error: overflow/ok/?/2/(1 rows)")
+    EngineTest.after(t "the default may be the smallest INT" "CREATE TABLE d (k INT, a INT DEFAULT -9223372036854775808); INSERT INTO d (k) VALUES (1); SELECT a FROM d; SELECT a - 1 FROM d;" "ok/inserted 1/a/-9223372036854775808/(1 rows)/error: overflow")
+    def path:string (EngineTest.emptied("engine-ints.taulu"))
+    def made:string (EngineTest.stored(path "CREATE TABLE f (a INT); INSERT INTO f VALUES (9223372036854775807), (-9223372036854775808), (9007199254740993); UPDATE f SET a = a - 1 WHERE a > 0;"))
+    t.equal("the database file keeps 64-bit values" EngineTest.stored(path "SELECT a FROM f ORDER BY a;") "a/-9223372036854775808/9007199254740992/9223372036854775806/(3 rows)")
   }
 
   sfn round4:void (t:Check) {

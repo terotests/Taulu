@@ -3,18 +3,34 @@ Import "value.rgr"
 Import "ast.rgr"
 
 class Funcs {
-  ; + - * / % ||
+  ; + - * / % ||. A result outside the 64 bits of an INT is an overflow.
   sfn arith:Value (op:Op a:Value b:Value) {
     if ((a.kind == 0) || (b.kind == 0)) { return Val.nul() }
+    def x:i64 a.i
+    def y:i64 b.i
     switch op {
-      case Op.Add { return Val.int((a.i + b.i)) }
-      case Op.Sub { return Val.int((a.i - b.i)) }
-      case Op.Mul { return Val.int((a.i * b.i)) }
+      case Op.Add {
+        if (false == Ints.addFits(x y)) { return Val.overflow() }
+        return Val.int((x + y))
+      }
+      case Op.Sub {
+        if (false == Ints.subFits(x y)) { return Val.overflow() }
+        return Val.int((x - y))
+      }
+      case Op.Mul {
+        if (false == Ints.mulFits(x y)) { return Val.overflow() }
+        return Val.int((x * y))
+      }
       case Op.Concat { return Val.text((Val.show(a) + Val.show(b))) }
     }
-    if (b.i == 0) { return Val.nul() }
-    if (op == Op.Div) { return Val.int((idiv a.i b.i)) }
-    return Val.int((a.i % b.i))
+    if (y == 0) { return Val.nul() }
+    ; the smallest INT over -1 is the one quotient too large; its remainder is 0
+    if (y == -1) {
+      if (op == Op.Mod) { return Val.int(0) }
+      return Funcs.negate(a)
+    }
+    if (op == Op.Div) { return Val.int((idiv x y)) }
+    return Val.int((x % y))
   }
 
   ; The comparison operators: NULL when either side is.
@@ -33,6 +49,7 @@ class Funcs {
 
   sfn negate:Value (a:Value) {
     if (a.kind == 0) { return Val.nul() }
+    if (a.i == Ints.min()) { return Val.overflow() }
     return Val.int((0 - a.i))
   }
 
@@ -44,14 +61,15 @@ class Funcs {
       case Op.Upper { return Val.text(Text.upper(a.s)) }
       case Op.Lower { return Val.text(Text.lower(a.s)) }
     }
-    if (a.i < 0) { return Val.int((0 - a.i)) }
+    if (a.i < 0) { return Funcs.negate(a) }
     return a
   }
 
   ; Counts characters (code points).
   sfn substr:Value (t:Value start:Value count:Value) {
     if ((t.kind == 0) || ((start.kind == 0) || (count.kind == 0))) { return Val.nul() }
-    return Val.text(Text.slice(t.s (start.i - 1) count.i))
+    def from:int ((Ints.small(start.i)) - 1)
+    return Val.text(Text.slice(t.s from (Ints.small(count.i))))
   }
 
   ; Characters are code points; only ASCII letters match in either case.
@@ -107,5 +125,73 @@ class Funcs {
       j = (j + 1)
     }
     return true
+  }
+}
+
+; An exact sum of INTs, also when it passes the ends on the way: high * 2^62 +
+; low, with low from 0 up to 2^62. SUM and AVG, and the differences of running
+; totals that window frames take.
+class Total {
+  def high:i64 0
+  def low:i64 0
+
+  sfn unit:i64 () {
+    return 4611686018427387904
+  }
+
+  fn add:void (v:i64) {
+    ; v = h * 2^62 + l with l from 0 up to 2^62
+    def h:i64 (idiv v (Total.unit()))
+    def l:i64 (v % (Total.unit()))
+    if (l < 0) {
+      l = (l + (Total.unit()))
+      h = (h - 1)
+    }
+    high = (high + h)
+    low = (low + l)
+    if (low >= (Total.unit())) {
+      low = (low - (Total.unit()))
+      high = (high + 1)
+    }
+  }
+
+  ; this minus `other`
+  fn minus:Total (other:Total) {
+    def r:Total (new Total)
+    r.high = (high - other.high)
+    r.low = (low - other.low)
+    if (r.low < 0) {
+      r.low = (r.low + (Total.unit()))
+      r.high = (r.high - 1)
+    }
+    return r
+  }
+
+  ; Is it an INT?
+  fn fits:boolean () {
+    return ((high >= -2) && (high <= 1))
+  }
+
+  ; The INT, when it fits.
+  fn value:i64 () {
+    if (high == -2) { return (Ints.min() + low) }
+    if (high == -1) { return (low - (Total.unit())) }
+    if (high == 1) { return ((Total.unit()) + low) }
+    return low
+  }
+
+  ; The INT, the total divided by `count` truncated, or an overflow.
+  fn result:Value (avg:boolean count:int) {
+    if (false == (this.fits())) { return Val.overflow() }
+    def v:i64 (this.value())
+    if avg { return Val.int((idiv v count)) }
+    return Val.int(v)
+  }
+
+  fn copy:Total () {
+    def r:Total (new Total)
+    r.high = high
+    r.low = low
+    return r
   }
 }

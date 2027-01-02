@@ -157,7 +157,7 @@ fn nothing() -> Value {
 }
 
 // (a value made inside a method of `Reader` comes out broken in JavaScript)
-fn integer(n: int) -> Value {
+fn integer(n: long) -> Value {
     Value::Int(n)
 }
 
@@ -318,13 +318,21 @@ impl Reader {
             if negative {
                 self.pos += 1;
             }
-            let mut n: int = 0;
-            while self.pos < to && self.b[self.pos] >= 48 && self.b[self.pos] <= 57 {
-                n = n * 10 + (self.b[self.pos] as int - 48);
+            // counted down, so that the smallest INT fits; at most 19 digits,
+            // and below 10^15 in size a digit more cannot leave the range
+            let mut n: long = 0;
+            let mut digits: int = 0;
+            while self.pos < to && self.b[self.pos] >= 48 && self.b[self.pos] <= 57 && digits < 19 {
+                let d: long = (self.b[self.pos] as int - 48) as long;
+                if n < -1000000000000000 && n < (value::smallest() + d) / 10 {
+                    break;
+                }
+                n = n * 10 - d;
+                digits += 1;
                 self.pos += 1;
             }
-            if negative {
-                n = -n;
+            if !negative && !(n < -1000000000000000 && n == value::smallest()) {
+                n = 0 - n;
             }
             return integer(n);
         }

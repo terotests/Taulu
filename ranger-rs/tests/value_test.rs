@@ -178,3 +178,38 @@ fn compare_text_orders_like_the_utf8_bytes() {
 fn equal_texts_hash_alike() {
     assert_eq!(hash(&text("äö€😀")), hash(&text(&format!("{}{}", "äö", "€😀"))));
 }
+
+// ---- 64-bit integers
+
+#[test]
+fn the_range_is_that_of_64_bits() {
+    assert_eq!((show(&Value::Int(largest())), show(&Value::Int(smallest()))), ("9223372036854775807".to_string(), "-9223372036854775808".to_string()));
+}
+
+#[test]
+fn integers_past_53_bits_compare_exactly() {
+    let a: long = 9007199254740993;
+    let b: long = 9007199254740992;
+    assert_eq!((compare(&Value::Int(a), &Value::Int(b)), compare(&Value::Int(smallest()), &Value::Int(largest()))), (1, -1));
+}
+
+#[test]
+fn integers_past_53_bits_are_different_keys() {
+    let mut t = KeyTable::new();
+    let a: long = 9007199254740993;
+    let b: long = 9007199254740992;
+    t.add(&row(vec![Value::Int(a)]));
+    t.add(&row(vec![Value::Int(b)]));
+    t.add(&row(vec![Value::Int(a)]));
+    assert_eq!(t.len(), 2);
+}
+
+#[test]
+fn the_hash_of_any_integer_is_a_small_number() {
+    let h = vec![hash(&Value::Int(largest())), hash(&Value::Int(smallest())), hash(&Value::Int(-1))];
+    let mut ok = true;
+    for x in h.iter() {
+        ok = ok && *x >= 0 && *x < PRIME;
+    }
+    assert!(ok);
+}

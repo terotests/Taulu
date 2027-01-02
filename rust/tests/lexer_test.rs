@@ -38,3 +38,11 @@ case!(a_character_beyond_ascii_outside_a_text_is_bad, tokenize("ä").iter().all(
 case!(tokens_know_where_they_are, located("ab 'ä' <=").1, vec![(0, 2), (3, 7), (8, 10)]);
 case!(index_is_a_keyword, tokenize("index Index"), vec![Key("INDEX"); 2]);
 case!(the_words_of_security_and_sync_are_keywords, tokenize("role user policy for to using sync current_user"), ["ROLE", "USER", "POLICY", "FOR", "TO", "USING", "SYNC", "CURRENT_USER"].map(Key).to_vec());
+
+// 64-bit integers
+case!(integers_past_32_and_53_bits_are_exact, tokenize("2147483648 9007199254740993"), vec![Int(2147483648), Int(9007199254740993)]);
+case!(the_largest_int_is_an_integer, tokenize("9223372036854775807"), vec![Int(i64::MAX)]);
+case!(leading_zeros_are_allowed, tokenize("007 000"), vec![Int(7), Int(0)]);
+case!(one_past_the_largest_int_is_big_and_may_be_the_smallest, tokenize("9223372036854775808 0009223372036854775808"), vec![Token::Big(true), Token::Big(true)]);
+case!(larger_integers_are_big, tokenize("9223372036854775809 18446744073709551616 99999999999999999999999"), vec![Token::Big(false); 3]);
+case!(a_long_run_of_digits_with_a_letter_is_bad, tokenize("99999999999999999999a"), vec![Bad]);

@@ -414,3 +414,16 @@ case!(a_correlated_subquery_sees_the_readable_rows, guarded("SELECT v, (SELECT C
 case!(a_hidden_row_is_hidden_before_the_where_runs, guarded("SELECT id FROM t WHERE id = 2 OR (SELECT a.id FROM t a WHERE a.own = t.own AND a.id < 3) = 1"), "1 3");
 case!(a_user_without_a_role_sees_nothing, { let mut c = catalog(GUARDED); c.set_user("bo"); list_in(&c, "SELECT COUNT(*) FROM t") }, "0");
 case!(each_row_is_read_once_under_a_policy, { let c = catalog(GUARDED); list_in(&c, "SELECT id FROM t"); c.table("t").unwrap().rows_read() }, 5);
+
+// 64-bit sums and limits
+const BIG: &str = "CREATE TABLE b (g INT, v INT);
+    INSERT INTO b VALUES (1, 9223372036854775807), (1, 1), (2, 9223372036854775807), (2, -9223372036854775807), (3, -9223372036854775808), (3, -1);";
+case!(sum_past_32_bits_is_exact, list_in(&catalog(BIG), "SELECT SUM(v) FROM b WHERE g = 2 OR v = 1"), "1");
+case!(sum_past_the_largest_int_overflows, list_in(&catalog(BIG), "SELECT SUM(v) FROM b WHERE g = 1"), "overflow");
+case!(avg_past_the_largest_int_overflows, list_in(&catalog(BIG), "SELECT AVG(v) FROM b WHERE g = 3"), "overflow");
+case!(sum_overflows_in_any_group, list_in(&catalog(BIG), "SELECT g, SUM(v) FROM b GROUP BY g HAVING g = 2"), "overflow");
+case!(avg_divides_an_exact_total, list_in(&catalog(BIG), "SELECT AVG(v) FROM b WHERE v <> 1"), "0");
+case!(count_min_max_of_big_ints, list_in(&catalog(BIG), "SELECT COUNT(v), MIN(v), MAX(v) FROM b"), "6|-9223372036854775808|9223372036854775807");
+case!(the_largest_limit_and_offset_are_fine, list("SELECT 1 LIMIT 9223372036854775807 OFFSET 9223372036854775807"), "");
+case!(the_largest_limit_keeps_all_rows, list("SELECT 1 UNION ALL SELECT 2 ORDER BY 1 LIMIT 9223372036854775807"), "1 2");
+case!(an_order_key_that_overflows_fails, list_in(&catalog(BIG), "SELECT g FROM b ORDER BY v + 1"), "overflow");

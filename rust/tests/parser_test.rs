@@ -117,8 +117,8 @@ case!(a_call_may_have_any_number_of_arguments, expr("nullif()"), "Nullif()");
 case!(unknown_functions_are_errors, accepted(&["SELECT foo(1)", "SELECT SUM(*)", "SELECT SUM(DISTINCT a)", "SELECT COUNT(DISTINCT)"]), none());
 case!(aggregates, expr("count(*) + count(a) + count(DISTINCT a) + sum(a) + avg(a) + min(a) + max(a)"),
     "((((((Count(*) Add Count(a)) Add Count(distinct a)) Add Sum(a)) Add Avg(a)) Add Min(a)) Add Max(a))");
-case!(deep_parentheses_work, expr(&format!("{}1{}", "(".repeat(300), ")".repeat(300))), "1");
-case!(a_chain_of_1000_operators_works, expr(&format!("1{}", " + 1".repeat(1000))).len(), 1 + 1000 * 8);
+case!(deep_parentheses_work, expr(&format!("{}1{}", "(".repeat(400), ")".repeat(400))), "1");
+case!(a_chain_of_400_operators_works, expr(&format!("1{}", " + 1".repeat(399))).len(), 1 + 399 * 8);
 
 // Window functions
 case!(over_may_be_empty, expr("row_number() OVER ()"), "RowNumber() over(; ; None)");
@@ -337,3 +337,36 @@ fn the_source_of_a_statement_ends_at_its_semicolon() {
     }
     assert_eq!(found, ["INSERT INTO t\n VALUES (';') -- d\n ", "DELETE FROM t"]);
 }
+
+// 64-bit literals
+case!(a_literal_may_be_the_largest_int, expr("9223372036854775807"), "9223372036854775807");
+case!(a_literal_past_the_largest_int_overflows, (parse("SELECT 9223372036854775808"), parse("SELECT 1 + 99999999999999999999")), (Err(Error::Overflow), Err(Error::Overflow)));
+case!(minus_before_one_past_the_largest_is_the_smallest_int, expr("-9223372036854775808"), "-9223372036854775808");
+case!(minus_before_a_larger_literal_overflows, parse("SELECT -9223372036854775809"), Err(Error::Overflow));
+case!(the_smallest_int_needs_the_minus_directly_before, (parse("SELECT -(9223372036854775808)"), parse("SELECT 1 - 9223372036854775808")), (Err(Error::Overflow), Err(Error::Overflow)));
+case!(minus_minus_before_the_smallest_is_a_negation, expr("- -9223372036854775808"), "(--9223372036854775808)");
+case!(a_default_may_be_the_smallest_int, match parse("CREATE TABLE t (a INT DEFAULT -9223372036854775808)") { Ok(Statement::CreateTable { columns, .. }) => columns[0].default.clone(), _ => None }, Some((Value::Int(i64::MIN), false)));
+case!(a_default_past_the_largest_int_overflows, parse("CREATE TABLE t (a INT DEFAULT 9223372036854775808)"), Err(Error::Overflow));
+case!(limit_offset_and_frames_past_the_largest_int_overflow, ["SELECT 1 LIMIT 9223372036854775808", "SELECT 1 LIMIT 1 OFFSET 99999999999999999999", "SELECT sum(1) OVER (ROWS BETWEEN 9223372036854775808 PRECEDING AND CURRENT ROW)", "SELECT ntile(9223372036854775808) OVER ()"].map(|s| parse(s).err()), [Some(Error::Overflow); 4]);
+case!(the_first_problem_from_the_left_is_the_error, (parse("SELECT 99999999999999999999 FROM"), parse("SELECT FROM 99999999999999999999")), (Err(Error::Overflow), Err(Error::Syntax)));
+case!(leading_zeros_in_literals, expr("007"), "7");
+
+// Nesting depth
+fn depth_error(sql: &str) -> bool {
+    parse(sql) == Err(Error::Syntax)
+}
+case!(a_chain_of_600_operators_is_too_deep, depth_error(&format!("SELECT 1{}", " + 1".repeat(599))), true);
+case!(nots_count_each_are_too_deep, (expr(&format!("{}1", "NOT ".repeat(400))).len() > 1, depth_error(&format!("SELECT {}1", "NOT ".repeat(600)))), (true, true));
+case!(minus_signs_count_each, (expr(&format!("{}1", "- ".repeat(400))).len() > 1, depth_error(&format!("SELECT {}1", "- ".repeat(600)))), (true, true));
+case!(six_hundred_parentheses_are_too_deep, depth_error(&format!("SELECT {}1{}", "(".repeat(600), ")".repeat(600))), true);
+case!(left_nested_parentheses_with_operators_count_both, (expr(&format!("{}1{}", "(".repeat(200), " + 1)".repeat(200))).len() > 1, depth_error(&format!("SELECT {}1{}", "(".repeat(300), " + 1)".repeat(300)))), (true, true));
+case!(nested_calls_count_each, (expr(&format!("{}1{}", "abs(".repeat(400), ")".repeat(400))).len() > 1, depth_error(&format!("SELECT {}1{}", "abs(".repeat(600), ")".repeat(600)))), (true, true));
+case!(nested_case_counts_each, (expr(&format!("{}1{}", "CASE WHEN 1 THEN ".repeat(400), " END".repeat(400))).len() > 1, depth_error(&format!("SELECT {}1{}", "CASE WHEN 1 THEN ".repeat(600), " END".repeat(600)))), (true, true));
+case!(nested_subqueries_count_each, (parse(&format!("SELECT {}1{}", "(SELECT ".repeat(400), ")".repeat(400))).is_ok(), depth_error(&format!("SELECT {}1{}", "(SELECT ".repeat(600), ")".repeat(600)))), (true, true));
+case!(nested_in_lists_count_each, (parse(&format!("SELECT {}1{}", "1 IN (".repeat(400), ")".repeat(400))).is_ok(), depth_error(&format!("SELECT {}1{}", "1 IN (".repeat(600), ")".repeat(600)))), (true, true));
+case!(a_chain_of_set_operations_counts_each, (parse(&format!("SELECT 1{}", " UNION SELECT 1".repeat(400))).is_ok(), depth_error(&format!("SELECT 1{}", " UNION ALL SELECT 1".repeat(600)))), (true, true));
+case!(nested_from_subqueries_count_each, (parse(&format!("SELECT * FROM {}t{}", "(SELECT * FROM ".repeat(400), ") x".repeat(400))).is_ok(), depth_error(&format!("SELECT * FROM {}t{}", "(SELECT * FROM ".repeat(600), ") x".repeat(600)))), (true, true));
+case!(a_deep_where_in_update_is_too_deep, depth_error(&format!("UPDATE t SET a = 1 WHERE {}1{}", "(".repeat(600), ")".repeat(600))), true);
+case!(too_deep_before_a_big_literal_is_syntax, parse(&format!("SELECT 1{} + 99999999999999999999", " + 1".repeat(600))), Err(Error::Syntax));
+case!(the_depth_starts_again_with_each_statement, { let mut p = Parser::new(&format!("SELECT {}1{}; SELECT 1;", "(".repeat(600), ")".repeat(600))); (p.next_statement().map(|r| r.is_err()), p.next_statement().map(|r| r.is_ok())) }, (Some(true), Some(true)));
+case!(a_very_deep_statement_does_not_crash_the_parser, depth_error(&format!("SELECT {}1{}", "(".repeat(100000), ")".repeat(100000))), true);

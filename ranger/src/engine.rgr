@@ -374,7 +374,7 @@ class Engine {
     b.rules = (sec.accessOf(user))
     switch st.kind {
       case SK.Bad {
-        error = "syntax"
+        error = st.problem
         return ""
       }
       case SK.Select { return this.select(st b) }

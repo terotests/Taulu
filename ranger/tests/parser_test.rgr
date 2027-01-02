@@ -116,6 +116,7 @@ class ParserTest {
   }
 
   sfn all:void (t:Check) {
+    ParserTest.round7(t)
     ParserTest.round4(t)
     ParserTest.round5(t)
     ParserTest.round6(t)
@@ -125,6 +126,75 @@ class ParserTest {
     ParserTest.queries(t)
     ParserTest.windows(t)
     ParserTest.errors(t)
+  }
+
+  ; The error of a statement: "" when it is read.
+  sfn problem:string (sql:string) {
+    def st:Stmt (ParserTest.parse(sql))
+    if (st.kind != SK.Bad) { return "" }
+    return st.problem
+  }
+  sfn repeated:string (s:string n:int) {
+    def out:string ""
+    def i:int 0
+    while (i < n) {
+      out = (out + s)
+      i = (i + 1)
+    }
+    return out
+  }
+  sfn nested:string (pre:string mid:string post:string n:int) {
+    return (ParserTest.repeated(pre n) + mid + ParserTest.repeated(post n))
+  }
+
+  sfn round7:void (t:Check) {
+    t.equal("the smallest INT is a literal after a minus" ParserTest.expr("-9223372036854775808") "-9223372036854775808")
+    t.equal("the smallest INT after a minus with space" ParserTest.expr("- 9223372036854775808") "-9223372036854775808")
+    t.equal("a minus before the smallest INT is an operator" ParserTest.expr("- -9223372036854775808") "(--9223372036854775808)")
+    t.equal("a large literal keeps its digits" ParserTest.expr("9007199254740993") "9007199254740993")
+    t.equal("a subtraction of a large literal" ParserTest.expr("1 - 9223372036854775807") "(1-9223372036854775807)")
+    t.equal("a literal past the largest INT is an overflow" ParserTest.problem("SELECT 9223372036854775808;") "overflow")
+    t.equal("a huge literal is an overflow" ParserTest.problem("SELECT 1 FROM t WHERE a = 123456789012345678901234567890;") "overflow")
+    t.equal("one below the smallest INT is an overflow" ParserTest.problem("SELECT -9223372036854775809;") "overflow")
+    t.equal("the smallest INT in parentheses is an overflow" ParserTest.problem("SELECT -(9223372036854775808);") "overflow")
+    t.equal("2^63 after a binary minus is an overflow" ParserTest.problem("SELECT 1 -9223372036854775808;") "overflow")
+    t.equal("an overflow before a syntax error is the error" ParserTest.problem("SELECT 9223372036854775808 FROM;") "overflow")
+    t.equal("a syntax error before an overflow is the error" ParserTest.problem("SELECT 1 FROM WHERE 9223372036854775808;") "syntax")
+    t.equal("a LIMIT past the largest INT is an overflow" ParserTest.problem("SELECT 1 LIMIT 9223372036854775808;") "overflow")
+    t.equal("a frame bound past the largest INT is an overflow" ParserTest.problem("SELECT SUM(a) OVER (ROWS BETWEEN 9223372036854775808 PRECEDING AND CURRENT ROW) FROM t;") "overflow")
+    t.equal("a default past the largest INT is an overflow" ParserTest.problem("CREATE TABLE t (a INT DEFAULT 9223372036854775808);") "overflow")
+    t.equal("a large LIMIT and OFFSET are read" ParserTest.problem("SELECT 1 LIMIT 9223372036854775807 OFFSET 9223372036854775807;") "")
+    def q:Query (ParserTest.query("SELECT 1 LIMIT 9223372036854775807 OFFSET 9007199254740993"))
+    t.equal("LIMIT keeps all 64 bits" ("" + q.limit + " " + q.offset) "9223372036854775807 9007199254740993")
+    def st:Stmt (ParserTest.parse("CREATE TABLE t (a INT DEFAULT -9223372036854775808, b INT DEFAULT - 5)"))
+    def d:ColDef (itemAt st.defs 0)
+    def d2:ColDef (itemAt st.defs 1)
+    t.equal("a default may be the smallest INT" (Val.show((unwrap d.dflt)) + " " + Val.show((unwrap d2.dflt))) "-9223372036854775808 -5")
+    t.equal("a statement after an overflow is read" ParserTest.kinds("SELECT 99999999999999999999; SELECT 1;") "bad select")
+
+    t.equal("390 parentheses are read" ParserTest.problem(("SELECT " + ParserTest.nested("(" "7" ")" 390) + ";")) "")
+    t.equal("600 parentheses are too deep" ParserTest.problem(("SELECT " + ParserTest.nested("(" "7" ")" 600) + ";")) "syntax")
+    t.equal("20000 parentheses are too deep" ParserTest.problem(("SELECT " + ParserTest.nested("(" "7" ")" 20000) + ";")) "syntax")
+    t.equal("a chain of 390 operators is read" ParserTest.problem(("SELECT 1" + ParserTest.repeated(" + 1" 389) + ";")) "")
+    t.equal("a chain of 600 operators is too deep" ParserTest.problem(("SELECT 1" + ParserTest.repeated(" + 1" 599) + ";")) "syntax")
+    t.equal("a chain of 20000 ANDs is too deep" ParserTest.problem(("SELECT 1" + ParserTest.repeated(" AND 1" 20000) + ";")) "syntax")
+    t.equal("390 NOTs are read" ParserTest.problem(("SELECT " + ParserTest.repeated("NOT " 390) + "0;")) "")
+    t.equal("20000 NOTs are too deep" ParserTest.problem(("SELECT " + ParserTest.repeated("NOT " 20000) + "0;")) "syntax")
+    t.equal("390 minus signs are read" ParserTest.problem(("SELECT " + ParserTest.repeated("- " 390) + "5;")) "")
+    t.equal("20000 minus signs are too deep" ParserTest.problem(("SELECT " + ParserTest.repeated("- " 20000) + "5;")) "syntax")
+    t.equal("390 calls are read" ParserTest.problem(("SELECT " + ParserTest.nested("ABS(" "-4" ")" 390) + ";")) "")
+    t.equal("20000 calls are too deep" ParserTest.problem(("SELECT " + ParserTest.nested("ABS(" "-4" ")" 20000) + ";")) "syntax")
+    t.equal("20000 CASEs are too deep" ParserTest.problem(("SELECT " + ParserTest.nested("CASE WHEN 1 THEN " "1" " END" 20000) + ";")) "syntax")
+    t.equal("390 INs are read" ParserTest.problem(("SELECT " + ParserTest.nested("1 IN (" "1" ")" 390) + ";")) "")
+    t.equal("120 subqueries are read" ParserTest.problem(("SELECT " + ParserTest.nested("(SELECT " "3" ")" 120) + ";")) "")
+    t.equal("5000 subqueries are too deep" ParserTest.problem(("SELECT " + ParserTest.nested("(SELECT " "3" ")" 5000) + ";")) "syntax")
+    t.equal("a union of 390 selects is read" ParserTest.problem(("SELECT 1" + ParserTest.repeated(" UNION ALL SELECT 1" 389) + ";")) "")
+    t.equal("a union of 20000 selects is too deep" ParserTest.problem(("SELECT 1" + ParserTest.repeated(" UNION ALL SELECT 1" 19999) + ";")) "syntax")
+    t.equal("parentheses around a chain add up" ParserTest.problem(("SELECT " + ParserTest.nested("(" ("1" + ParserTest.repeated(" + 1" 300)) ")" 300) + ";")) "syntax")
+    t.equal("a chain after parentheses adds up" ParserTest.problem(("SELECT " + ParserTest.nested("(" "1" ")" 300) + ParserTest.repeated(" + 1" 300) + ";")) "syntax")
+    t.equal("a chain after a deep subquery adds up" ParserTest.problem(("SELECT " + ParserTest.nested("(SELECT " "3" ")" 150) + ParserTest.repeated(" + 1" 300) + ";")) "syntax")
+    t.equal("an UPDATE too deep is a syntax error" ParserTest.problem(("UPDATE t SET a = " + ParserTest.nested("(" "1" ")" 20000) + ";")) "syntax")
+    t.equal("a statement after one too deep is read" ParserTest.kinds(("SELECT " + ParserTest.nested("(" "7" ")" 20000) + "; SELECT 1;")) "bad select")
   }
 
   sfn round6:void (t:Check) {
@@ -200,13 +270,7 @@ class ParserTest {
     t.yes("an aggregate is noticed inside an expression" g.hasAgg)
     def h:Expr (ParserTest.item("(SELECT SUM(a) FROM t)"))
     t.no("an aggregate of a subquery is not one of the query" h.hasAgg)
-    def deep:string "1"
-    def i:int 0
-    while (i < 300) {
-      deep = ("(" + deep + ")")
-      i = (i + 1)
-    }
-    t.equal("300 nested parentheses work" ParserTest.expr(deep) "1")
+    t.equal("300 nested parentheses work" ParserTest.expr(ParserTest.nested("(" "1" ")" 300)) "1")
   }
 
   sfn statements:void (t:Check) {

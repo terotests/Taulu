@@ -274,9 +274,9 @@ class Binder {
     s.allowWin = true
     if o.hasFrame {
       w.loKind = o.loKind
-      w.loN = o.loN
+      w.loN = (Ints.small(o.loN))
       w.hiKind = o.hiKind
-      w.hiN = o.hiN
+      w.hiN = (Ints.small(o.hiN))
     } {
       w.toPeers = ((array_length w.order) > 0)
     }
@@ -449,8 +449,8 @@ class Binder {
 
   fn query:QueryPlan (q:Query parent@(optional):Scope outerCtes@(optional):CteDef) {
     def plan:QueryPlan (new QueryPlan)
-    plan.limit = q.limit
-    plan.offset = q.offset
+    plan.limit = (Ints.small(q.limit))
+    plan.offset = (Ints.small(q.offset))
     plan.ops = q.ops
     def ctes@(optional):CteDef outerCtes
     def seen:[string:boolean]
@@ -485,7 +485,7 @@ class Binder {
         this.fail("arity")
         return 0
       }
-      return (v.i - 1)
+      return ((Ints.small(v.i)) - 1)
     }
     if ((e.kind != EK.Col) || (e.qual != "")) { return -1 }
     def at:int -1
@@ -518,8 +518,8 @@ class Binder {
     d.cols = (this.columnNames(w.cols fp))
     def op:SetOpRef (itemAt q.ops 0)
     cp.all = (op.op == SetOp.UnionAll)
-    cp.limit = q.limit
-    cp.offset = q.offset
+    cp.limit = (Ints.small(q.limit))
+    cp.offset = (Ints.small(q.offset))
     if (error != "") { return d }
     def step:Query (new Query)
     push step.selects (itemAt q.selects 1)

@@ -16,11 +16,13 @@ pub enum Tok {
 }
 
 /// Words and names are in lower case; `num` is the value of an integer.
+/// An integer past the INT range has the text `BIG`, except 2^63, which is
+/// `MIN` with the smallest INT as its value (it fits only after a `-`).
 /// `at` and `end` are the byte offsets of the token in the script.
 pub struct Token {
     pub kind: Tok,
     pub text: string,
-    pub num: int,
+    pub num: long,
     pub at: int,
     pub end: int,
 }
@@ -41,6 +43,13 @@ fn word_table() -> HashMap<String, int> {
     words
 }
 
+/// -2^63, computed: a target may read a literal past 2^53 as a double.
+fn smallest_int() -> long {
+    let a: long = 2147483647;
+    let b: long = 4294967298;
+    0 - a * b - 2
+}
+
 fn is_digit(c: int) -> bool {
     c >= 48 && c <= 57
 }
@@ -49,7 +58,10 @@ fn is_letter(c: int) -> bool {
     (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95
 }
 
-fn token(kind: Tok, text: string, num: int, at: usize, end: usize) -> Token {
+pub const BIG: &str = "big";
+pub const MIN: &str = "min";
+
+fn token(kind: Tok, text: string, num: long, at: usize, end: usize) -> Token {
     Token { kind: kind, text: text, num: num, at: at as int, end: end as int }
 }
 
@@ -99,15 +111,30 @@ pub fn tokenize(src: &str) -> Vec<Token> {
             };
             out.push(token(kind, s, 0, start, i));
         } else if is_digit(c) {
-            let mut num: int = 0;
+            // counted down from 0, so that 2^63 still fits as the smallest INT;
+            // below 10^15 in size a digit more cannot leave the range
+            let mut down: long = 0;
+            let mut big = false;
             while i < n && is_digit(b[i] as int) {
-                // longer literals are outside the 32 bits the engine has
-                if num < 1000000000 {
-                    num = num * 10 + (b[i] as int - 48);
+                let d: long = (b[i] as int - 48) as long;
+                if big || (down < -1000000000000000 && down < (smallest_int() + d) / 10) {
+                    big = true;
+                } else {
+                    down = down * 10 - d;
                 }
                 i += 1;
             }
-            out.push(token(Tok::Int, String::new(), num, start, i));
+            let mut mark = String::new();
+            let mut num: long = 0;
+            if big {
+                mark = BIG.to_string();
+            } else if down < -1000000000000000 && down == smallest_int() {
+                mark = MIN.to_string();
+                num = down;
+            } else {
+                num = 0 - down;
+            }
+            out.push(token(Tok::Int, mark, num, start, i));
         } else if c == 39 {
             // the text is cut at quotes, which are never inside a character
             let mut s = String::new();

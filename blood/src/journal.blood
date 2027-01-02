@@ -143,7 +143,11 @@ priv fn Reader.value(mut r: Reader, b: [u8]) -> Value fails { SqlError } {
             let negative = r.at < b.len() && b[r.at] == '-'
             if negative { r.at += 1 }
             let .Some(n) = r.number(b) else { fail storage_error() }
-            .Int(if negative { -n.to_i64() } else { n.to_i64() })
+            // 2^63 is an INT only as the least one; negated in u64, which cannot overflow.
+            let most: u64 = 1 << 63
+            if n > most || n == most && !negative { fail storage_error() }
+            let zero: u64 = 0
+            .Int(if negative { zero.wrapping_sub(n).cast_signed() } else { n.cast_signed() })
         }
         'T' => {
             let .Some(n) = r.number(b) else { fail storage_error() }

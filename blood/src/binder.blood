@@ -421,9 +421,10 @@ priv fn unify_cols(mut cols: Vec<ColInfo>, more: Vec<ColInfo>) fails { SqlError 
     for i in 0..cols.len() { cols[i].ty = unify(cols[i].ty, more[i].ty)? }
 }
 
-/// The output column that an ORDER BY key names by its place or its name.
+/// The output column that an ORDER BY key names by its place or its name. A negative literal
+/// (only the least INT is one) is a constant, as `-1` is.
 priv fn output_col(cols: Vec<ColInfo>, e: Ex) -> Option<u32> fails { SqlError } {
-    if e is .Lit(v) && v is .Int(n) {
+    if e is .Lit(v) && v is .Int(n) && n >= 0 {
         if n < 1 || n > cols.len().to_i64() { fail bad(.Arity) }
         return .Some((n - 1).to_u32())
     }

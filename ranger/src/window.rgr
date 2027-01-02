@@ -200,7 +200,7 @@ class Window {
     if (i >= (array_length w.args)) { return 1 }
     def e:PExpr (itemAt w.args i)
     def v:Value (unwrap e.value)
-    return v.i
+    return Ints.small(v.i)
   }
 
   sfn ranks:[Value] (w:WinPlan p:Partition) {
@@ -276,16 +276,16 @@ class Window {
     return out
   }
 
-  ; COUNT, SUM and AVG: differences of running totals.
+  ; COUNT, SUM and AVG: differences of running totals, which are exact.
   sfn sums:[Value] (run:Run w:WinPlan p:Partition) {
     def out:[Value]
     def vals:[Value] (Window.inputs(run w p))
     def counts:[int]
-    def totals:[int]
+    def totals:[Total]
     def count:int 0
-    def total:int 0
+    def total:Total (new Total)
     push counts 0
-    push totals 0
+    push totals (total.copy())
     for p.rows r:WinRow i {
       if (w.op == Op.CountStar) {
         count = (count + 1)
@@ -293,19 +293,20 @@ class Window {
         def v:Value (itemAt vals i)
         if (v.kind != 0) {
           count = (count + 1)
-          total = (total + v.i)
+          if (v.kind == 1) { total.add(v.i) }
         }
       }
       push counts count
-      push totals total
+      push totals (total.copy())
     }
     for p.rows r2:WinRow i2 {
       def st:AggState (new AggState)
       if (r2.lo <= r2.hi) {
         st.count = ((itemAt counts (r2.hi + 1)) - (itemAt counts r2.lo))
-        st.sum = ((itemAt totals (r2.hi + 1)) - (itemAt totals r2.lo))
+        def upTo:Total (itemAt totals (r2.hi + 1))
+        st.sum = (upTo.minus((itemAt totals r2.lo)))
       }
-      push out (Exec.result(w.op st))
+      push out (Evaluator.checked(run Exec.result(w.op st)))
     }
     return out
   }

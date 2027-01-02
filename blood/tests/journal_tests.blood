@@ -197,3 +197,12 @@ test "journal: applying rows stops at an op of a local copy" {
     let changes: Vec<Change> = [.Add { table: "t", row: vals("4|4|a") }, .Work { copy: 1, seq: 1 }]
     assert apply_rows(mut db, changes, 0)? == 1
 }
+test "journal: the largest and the least INT read back" {
+    let rows: Vec<Change> = [.Add { table: "t", row: [.Int(9223372036854775807), .Int(-9223372036854775807 - 1), .Int(9007199254740993)] }]
+    assert read_text(record_text(rows))? == "+ t 9223372036854775807|-9223372036854775808|9007199254740993 @${record_text(rows).len()}"
+}
+test "journal: the least INT is written exactly" { assert record_text([.Add { table: "t", row: [.Int(-9223372036854775807 - 1)] }]) == record_of("+ t I-9223372036854775808\n") }
+test "journal: 2^63 without a minus is a storage error" {
+    let r = try read_text(record_of("+ t I9223372036854775808\n"))
+    assert r is .Err(e) && e.kind == .Storage
+}

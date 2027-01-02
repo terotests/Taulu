@@ -61,3 +61,11 @@ fn key_table_of_width_zero_has_one_key() {
 case!(texts_compare_by_code_point, compare(&Value::text("😀"), &Value::text("！")), Some(Ordering::Greater));
 case!(equal_texts_are_equal_bytes, Value::text("ä") == Value::text("ä") && Value::text("ä") != Value::text("a\u{308}"), true);
 case!(permission_prints_its_name, Error::Permission.to_string(), "permission");
+
+// 64-bit integers
+case!(ints_past_32_bits_compare_by_number, compare(&int(i64::MIN), &int(-2147483649)).zip(compare(&int(9007199254740993), &int(9007199254740992))), Some((Ordering::Less, Ordering::Greater)));
+case!(ints_print_exactly, (int(i64::MIN).to_string(), int(i64::MAX).to_string()), ("-9223372036854775808".to_string(), "9223372036854775807".to_string()));
+case!(ints_past_2_to_53_are_different_keys, { let mut k = KeyTable::new(1); k.insert(&[int(9007199254740992)]); k.insert(&[int(9007199254740993)]).1 }, true);
+case!(a_position_below_zero_is_zero, position(i64::MIN), 0);
+case!(a_position_is_never_cut_to_fewer_bits, (position(i64::MAX), position(4294967298)), (usize::try_from(i64::MAX).unwrap_or(usize::MAX), usize::try_from(4294967298u64).unwrap_or(usize::MAX)));
+case!(overflow_is_an_error_kind, Error::Overflow.to_string(), "overflow");

@@ -8,6 +8,7 @@ priv fn show_toks(s: str) -> str {
             .Word(w) => "W:$w"
             .Name(n) => "N:$n"
             .Int(i) => "I:$i"
+            .Big(least) => if least { "B:least" } else { "B" }
             .Text(x) => "T:$x"
             .Sym(x) => x.clone()
             .Bad => "bad"
@@ -45,3 +46,8 @@ test "lexer: INDEX is a keyword" { assert show_toks("Index") == "W:index end" }
 test "lexer: the words of users, policies and SYNC are reserved" {
     for w in ["role", "user", "policy", "for", "to", "using", "sync", "current_user"] { assert is_reserved(w) }
 }
+test "lexer: numbers past 32 and 53 bits are exact" { assert show_toks("2147483648 9007199254740993") == "I:2147483648 I:9007199254740993 end" }
+test "lexer: the largest INT" { assert show_toks("9223372036854775807") == "I:9223372036854775807 end" }
+test "lexer: leading zeros are allowed" { assert show_toks("007 0009223372036854775807") == "I:7 I:9223372036854775807 end" }
+test "lexer: 2^63 is too big, but may follow a minus" { assert show_toks("9223372036854775808 09223372036854775808") == "B:least B:least end" }
+test "lexer: past 2^63 is too big" { assert show_toks("9223372036854775809 99999999999999999999 123456789012345678901234567890") == "B B B end" }

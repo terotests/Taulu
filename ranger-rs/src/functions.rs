@@ -4,34 +4,86 @@ use ranger::prelude::*;
 use crate::value;
 use crate::value::{Op, Value};
 
-/// `+ - * / %`. Division truncates toward zero and is NULL for a zero divisor.
-pub fn arithmetic(op: Op, a: &Value, b: &Value) -> Value {
+/// The error of a result outside the INT range.
+pub fn overflow() -> string {
+    "overflow".to_string()
+}
+
+/// `+ - * / %`. Division truncates toward zero and is NULL for a zero divisor;
+/// a result outside the INT range is `overflow`.
+pub fn arithmetic(op: Op, a: &Value, b: &Value) -> Result<Value, string> {
     match a {
         Value::Int(x) => match b {
             Value::Int(y) => integers(op, *x, *y),
-            _ => Value::Null,
+            _ => Ok(Value::Null),
         },
-        _ => Value::Null,
+        _ => Ok(Value::Null),
     }
 }
 
-fn integers(op: Op, x: int, y: int) -> Value {
+/// Below 2^31 in size, where `+ - *` cannot leave the range.
+fn small(x: long) -> bool {
+    x < 2147483648 && x > -2147483648
+}
+
+/// Is `x * y` outside the range? Checked before multiplying, with divisions
+/// that cannot overflow themselves.
+fn product_overflows(x: long, y: long) -> bool {
+    if x == 0 || y == 0 || (small(x) && small(y)) {
+        return false;
+    }
+    let max = value::largest();
+    let min = value::smallest();
+    if x > 0 {
+        if y > 0 {
+            x > max / y
+        } else {
+            y < min / x
+        }
+    } else if y > 0 {
+        x < min / y
+    } else {
+        y < max / x
+    }
+}
+
+fn integers(op: Op, x: long, y: long) -> Result<Value, string> {
+    let quick = small(x) && small(y);
     match op {
-        Op::Add => Value::Int(x + y),
-        Op::Sub => Value::Int(x - y),
-        Op::Mul => Value::Int(x * y),
+        Op::Add => {
+            if !quick && ((y > 0 && x > value::largest() - y) || (y < 0 && x < value::smallest() - y)) {
+                return Err(overflow());
+            }
+            Ok(Value::Int(x + y))
+        }
+        Op::Sub => {
+            if !quick && ((y < 0 && x > value::largest() + y) || (y > 0 && x < value::smallest() + y)) {
+                return Err(overflow());
+            }
+            Ok(Value::Int(x - y))
+        }
+        Op::Mul => {
+            if product_overflows(x, y) {
+                return Err(overflow());
+            }
+            Ok(Value::Int(x * y))
+        }
         Op::Div => {
             if y == 0 {
-                Value::Null
+                Ok(Value::Null)
+            } else if y == -1 {
+                negate(&Value::Int(x))
             } else {
-                Value::Int(x / y)
+                Ok(Value::Int(x / y))
             }
         }
         _ => {
             if y == 0 {
-                Value::Null
+                Ok(Value::Null)
+            } else if y == -1 || y == 1 {
+                Ok(Value::Int(0))
             } else {
-                Value::Int(x % y)
+                Ok(Value::Int(x % y))
             }
         }
     }
@@ -53,17 +105,30 @@ pub fn comparison(op: Op, a: &Value, b: &Value) -> Value {
     })
 }
 
-pub fn negate(v: &Value) -> Value {
+/// `-x`; only the smallest INT has no negation in the range.
+pub fn negate(v: &Value) -> Result<Value, string> {
     match v {
-        Value::Int(n) => Value::Int(-*n),
-        _ => Value::Null,
+        Value::Int(n) => {
+            if *n == value::smallest() {
+                return Err(overflow());
+            }
+            let m: long = 0 - *n;
+            Ok(Value::Int(m))
+        }
+        _ => Ok(Value::Null),
     }
 }
 
-pub fn abs(v: &Value) -> Value {
+pub fn abs(v: &Value) -> Result<Value, string> {
     match v {
-        Value::Int(n) => Value::Int(if *n < 0 { -*n } else { *n }),
-        _ => Value::Null,
+        Value::Int(n) => {
+            if *n < 0 {
+                negate(v)
+            } else {
+                Ok(v.clone())
+            }
+        }
+        _ => Ok(Value::Null),
     }
 }
 
@@ -132,7 +197,19 @@ fn char_at(b: &[u8], n: int) -> usize {
     b.len()
 }
 
-/// `len` characters from `start`, which counts from 1.
+/// `x` within `0..=most`, as a small number.
+fn within(x: long, most: int) -> int {
+    if x < 0 {
+        0
+    } else if x > most {
+        most
+    } else {
+        x as int
+    }
+}
+
+/// `len` characters from `start`, which counts from 1. Positions past the
+/// text are cut to it first, so any INT works.
 pub fn substr(v: &Value, start: &Value, len: &Value) -> Value {
     match v {
         Value::Text(s) => match start {
@@ -141,11 +218,12 @@ pub fn substr(v: &Value, start: &Value, len: &Value) -> Value {
                     if *count <= 0 {
                         return value::text("");
                     }
-                    let lo = if *from < 1 { 0 } else { *from - 1 };
                     let b = s.as_bytes();
+                    let size = b.len() as int;
+                    let lo = if *from < 1 { 0 } else { within(*from - 1, size) };
                     let first = char_at(b, lo);
                     let mut end = first;
-                    let mut left = *count;
+                    let mut left: int = within(*count, size);
                     while end < b.len() && left > 0 {
                         end += 1;
                         while end < b.len() && continues(b[end]) {
@@ -226,14 +304,14 @@ fn matches(text: &str, pattern: &str) -> bool {
 }
 
 /// An operator or function of one operand.
-pub fn unary(op: Op, a: &Value) -> Value {
+pub fn unary(op: Op, a: &Value) -> Result<Value, string> {
     match op {
         Op::Neg => negate(a),
-        Op::Not => value::not(a),
-        Op::IsNull => value::truth(value::is_null(a)),
-        Op::Length => length(a),
-        Op::Upper => upper(a),
-        Op::Lower => lower(a),
+        Op::Not => Ok(value::not(a)),
+        Op::IsNull => Ok(value::truth(value::is_null(a))),
+        Op::Length => Ok(length(a)),
+        Op::Upper => Ok(upper(a)),
+        Op::Lower => Ok(lower(a)),
         _ => abs(a),
     }
 }

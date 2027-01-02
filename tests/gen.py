@@ -1,13 +1,24 @@
 """Random scripts with their expected output. SQLite computes the values of queries; constraints,
 transactions and errors are modelled here. Only the tests use SQLite, never the engine."""
-import re, random, sqlite3, sys, copy
+import re, random, sqlite3, sys, copy, time
 import collections
 MSG=collections.Counter()
 I,T='INT','TEXT'; T_=T
 TXT=['','a','b','ab','Ab','B','abc','x y',"it's",'a;b','a--b','10','9','zz','ABC','_','a%','ä','Ä','äö€','😀','！','é x','a_ö','%ß','ÿ','Ω']
+class Db:
+  """SQLite with a time limit per statement: a generated query that would run for long (a join
+  of big recursive results) fails as interrupted, and the generator tries another one."""
+  def __init__(s):
+    s.db=sqlite3.connect(':memory:',isolation_level=None); s.t=0
+    s.db.set_progress_handler(lambda: time.monotonic()-s.t>2, 100000)
+  def execute(s,*a):
+    s.t=time.monotonic(); return s.db.execute(*a)
+  def executemany(s,*a):
+    s.t=time.monotonic(); return s.db.executemany(*a)
+  def __getattr__(s,k): return getattr(s.db,k)
 class G:
   def __init__(s,seed):
-    s.r=random.Random(seed); s.tabs={}; s.out=[]; s.db=sqlite3.connect(':memory:',isolation_level=None); s.snap=None; s.n=0; s.tags=set(); s.views={}; s.ctes=[]; s.idx={}
+    s.r=random.Random(seed); s.tabs={}; s.out=[]; s.db=Db(); s.snap=None; s.n=0; s.tags=set(); s.views={}; s.ctes=[]; s.idx={}
   # ---- schema/state
   def rel(s):
     """what FROM can name now: {name: [(column, type)]}"""

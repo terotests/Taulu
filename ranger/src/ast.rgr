@@ -30,9 +30,12 @@ class Expr {
   ; an aggregate or a window function of this very query is inside
   def hasAgg:boolean false
   def hasWin:boolean false
+  ; the levels of operators, calls and the like from here down, this one included
+  def height:int 1
 
   fn add:void (e:Expr) {
     push args e
+    if (e.height >= height) { height = (e.height + 1) }
     if e.hasAgg { hasAgg = true }
     if e.hasWin { hasWin = true }
   }
@@ -45,9 +48,9 @@ class Over {
   def order:[OrderItem]
   def hasFrame:boolean false
   def loKind:int 0
-  def loN:int 0
+  def loN:i64 0
   def hiKind:int 2
-  def hiN:int 0
+  def hiN:i64 0
 }
 
 class OrderItem {
@@ -93,8 +96,8 @@ class Query {
   def selects:[Select]
   def ops:[SetOpRef]
   def order:[OrderItem]
-  def limit:int -1
-  def offset:int 0
+  def limit:i64 -1
+  def offset:i64 0
 
   ; Is it `first UNION [ALL] step` with the name in the FROM of step?
   fn readsItself:boolean (name:string) {
@@ -154,6 +157,8 @@ Enum SK ( Bad End CreateTable DropTable CreateView DropView CreateIndex DropInde
 ; likewise, with the condition in cond.
 class Stmt {
   def kind:SK SK.Bad
+  ; Bad: the error, `syntax` or `overflow` (a literal too large)
+  def problem:string "syntax"
   ; the statement as written, without its `;`
   def text:string ""
   ; the same up to the `;`, with the white space before it

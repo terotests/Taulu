@@ -1,6 +1,49 @@
 Import "../src/value.rgr"
 
 class ValueTest {
+  ; The INT of digits, or "too big".
+  sfn parsed:string (digits:string negative:boolean) {
+    def st:IntsParse (new IntsParse)
+    def v:i64 (Ints.parse(digits negative st))
+    if (false == st.ok) { return "too big" }
+    return ("" + v)
+  }
+
+  sfn ints:void (t:Check) {
+    t.equal("an INT past 2^53 is shown exactly" Val.show(Val.int(9007199254740993)) "9007199254740993")
+    t.equal("the largest INT is shown exactly" Val.show(Val.int(Ints.max())) "9223372036854775807")
+    t.equal("the smallest INT is shown exactly" Val.show(Val.int(Ints.min())) "-9223372036854775808")
+    t.int("INTs past 2^53 that differ by one compare apart" Val.cmp(Val.int(9007199254740992) Val.int(9007199254740993)) -1)
+    t.int("the smallest INT sorts below the largest" Val.order(Val.int(Ints.min()) Val.int(Ints.max())) -1)
+    t.no("INTs past 2^53 that differ by one are not the same" Val.same(Val.int(9007199254740992) Val.int(9007199254740993)))
+    t.no("INTs past 2^53 that differ by one have different keys" (Val.key(Val.int(9007199254740992)) == Val.key(Val.int(9007199254740993))))
+    t.yes("the largest INT plus 0 fits" Ints.addFits(Ints.max() 0))
+    t.no("the largest INT plus 1 does not fit" Ints.addFits(Ints.max() 1))
+    t.no("the smallest INT plus -1 does not fit" Ints.addFits(Ints.min() -1))
+    t.yes("the smallest INT plus the largest fits" Ints.addFits(Ints.min() Ints.max()))
+    t.no("the smallest INT minus 1 does not fit" Ints.subFits(Ints.min() 1))
+    t.no("0 minus the smallest INT does not fit" Ints.subFits(0 Ints.min()))
+    t.yes("-1 minus the smallest INT fits" Ints.subFits(-1 Ints.min()))
+    t.yes("2^62 times -2 fits" Ints.mulFits(4611686018427387904 -2))
+    t.no("2^62 times 2 does not fit" Ints.mulFits(4611686018427387904 2))
+    t.no("-2^62 - 1 times 2 does not fit" Ints.mulFits(-4611686018427387905 2))
+    t.yes("3037000499 squared fits" Ints.mulFits(3037000499 3037000499))
+    t.no("3037000500 squared does not fit" Ints.mulFits(3037000500 3037000500))
+    t.no("the smallest INT times -1 does not fit" Ints.mulFits(Ints.min() -1))
+    t.no("-1 times the smallest INT does not fit" Ints.mulFits(-1 Ints.min()))
+    t.yes("two negatives whose product is the largest fit" Ints.mulFits(-3 -3074457345618258602))
+    t.int("a small number stays" Ints.small(-42) -42)
+    t.int("a huge position is cut to a billion" Ints.small(Ints.max()) 1000000000)
+    t.int("a huge negative position is cut to minus a billion" Ints.small(Ints.min()) -1000000000)
+    t.equal("digits are read exactly" ValueTest.parsed("9007199254740993" false) "9007199254740993")
+    t.equal("the largest INT is read" ValueTest.parsed("9223372036854775807" false) "9223372036854775807")
+    t.equal("one more than the largest INT is too big" ValueTest.parsed("9223372036854775808" false) "too big")
+    t.equal("the smallest INT is read with its minus" ValueTest.parsed("9223372036854775808" true) "-9223372036854775808")
+    t.equal("one less than the smallest INT is too big" ValueTest.parsed("9223372036854775809" true) "too big")
+    t.equal("many digits are too big" ValueTest.parsed("123456789012345678901" false) "too big")
+    t.equal("no digits are not an INT" ValueTest.parsed("" false) "too big")
+  }
+
   sfn sign:int (n:int) {
     if (n < 0) { return -1 }
     if (n > 0) { return 1 }
@@ -15,6 +58,7 @@ class ValueTest {
 
   sfn all:void (t:Check) {
     ValueTest.texts(t)
+    ValueTest.ints(t)
     def n:Value (Val.nul())
     t.int("a smaller integer compares below" Val.cmp(Val.int(-5) Val.int(3)) -1)
     t.int("equal integers compare equal" Val.cmp(Val.int(3) Val.int(3)) 0)

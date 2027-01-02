@@ -68,3 +68,49 @@ test "window: no rows" {
     add_window(plan.first.wins[0], mut rows, db, mut run)?
     assert rows.is_empty()
 }
+
+/// What a window function gives, or the kind of its error.
+priv fn win_word(call: str) -> str {
+    match try win(call) {
+        .Ok(v) => v
+        .Err(e) => e.kind.word()
+    }
+}
+
+test "window: SUM of a frame past 53 bits is exact" {
+    assert win_word("SUM(x * 900719925474099) OVER (ORDER BY k ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING)") == "9007199254740990 9007199254740990 13510798882111485 22517998136852475 18014398509481980"
+}
+test "window: SUM of a frame outside the range overflows" {
+    assert win_word("SUM(x * 461168601842738790) OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)") == "overflow"
+}
+test "window: SUM of frames inside the range whose running total is not" {
+    assert win_word("SUM(x * 461168601842738790) OVER (ORDER BY k ROWS BETWEEN CURRENT ROW AND CURRENT ROW)") == "4611686018427387900 NULL 4611686018427387900 2305843009213693950 9223372036854775800"
+}
+test "window: AVG of a frame outside the range overflows" {
+    assert win_word("AVG(x * 461168601842738790) OVER (ORDER BY k)") == "overflow"
+}
+test "window: AVG of a frame past 53 bits" {
+    assert win_word("AVG(x * 461168601842738790) OVER (ORDER BY k ROWS BETWEEN 1 FOLLOWING AND 1 FOLLOWING)") == "NULL 4611686018427387900 2305843009213693950 9223372036854775800 NULL"
+}
+test "window: frame bounds of the largest INT take the whole partition" {
+    assert win("COUNT(*) OVER (ORDER BY k ROWS BETWEEN 9223372036854775807 PRECEDING AND 9223372036854775807 FOLLOWING)")? == "5 5 5 5 5"
+}
+test "window: a frame that starts the largest INT ahead is empty" {
+    assert win("COUNT(*) OVER (ORDER BY k ROWS BETWEEN 9223372036854775807 FOLLOWING AND 9223372036854775807 FOLLOWING)")? == "0 0 0 0 0"
+}
+test "window: LEAD by the largest INT" { assert win("LEAD(k, 9223372036854775807, 0) OVER (ORDER BY k)")? == "0 0 0 0 0" }
+test "window: LAG by the largest INT" { assert win("LAG(k, 9223372036854775807) OVER (ORDER BY k)")? == "NULL NULL NULL NULL NULL" }
+test "window: NTILE of the largest INT" { assert win("NTILE(9223372036854775807) OVER (ORDER BY k)")? == "1 2 3 4 5" }
+test "window: a sum in 128 bits" {
+    let w = Wide { high: 0, low: 0 }.plus(9223372036854775807).plus(9223372036854775807).plus(-9223372036854775807)
+    assert w.exact()? == 9223372036854775807
+}
+test "window: the difference of two sums in 128 bits" {
+    let a = Wide { high: 0, low: 0 }.plus(-9223372036854775807).plus(-9223372036854775807)
+    let b = Wide { high: 0, low: 0 }.plus(-9223372036854775807).plus(1)
+    assert a.minus(b).exact()? == -9223372036854775807 - 1
+}
+test "window: a sum in 128 bits outside the range overflows" {
+    let w = Wide { high: 0, low: 0 }.plus(9223372036854775807).plus(1)
+    assert (try w.exact()).is_err()
+}

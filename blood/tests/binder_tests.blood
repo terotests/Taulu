@@ -297,3 +297,5 @@ test "binder: a source has a guard only when its table has policies and the user
     let c = Binder.new()
     assert bind_query(mut c, db, parse_query("SELECT 1 FROM t")?)?.first.steps[0].guard.is_empty()
 }
+test "binder: ORDER BY the least INT is a constant, not a place" { assert bind_word("SELECT a FROM t ORDER BY -9223372036854775808")? == "ok" }
+test "binder: ORDER BY the largest INT is a place out of range" { assert bind_word("SELECT a FROM t ORDER BY 9223372036854775807")? == "arity" }

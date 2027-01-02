@@ -9,6 +9,9 @@ pub enum Token {
     /// A keyword, in upper case.
     Key(&'static str),
     Int(i64),
+    /// A run of digits past the largest INT; true when it is 9223372036854775808,
+    /// which is the smallest INT after a unary `-`.
+    Big(bool),
     Text(Rc<str>),
     Sym(&'static str),
     /// Something that is no token: a syntax error wherever it stands.
@@ -64,7 +67,7 @@ pub fn located(script: &str) -> (Vec<Token>, Vec<(usize, usize)>) {
             }
             let word = &script[start..at];
             out.push(if b.is_ascii_digit() {
-                word.parse().map_or(Token::Bad, Token::Int)
+                number(word)
             } else {
                 match keyword(word) {
                     Some(k) => Token::Key(k),
@@ -84,6 +87,26 @@ pub fn located(script: &str) -> (Vec<Token>, Vec<(usize, usize)>) {
         }
     }
     (out, spans)
+}
+
+/// A word that starts with a digit: an integer literal when it is all digits
+/// (leading zeros allowed), of any size.
+fn number(word: &str) -> Token {
+    if !word.bytes().all(|b| b.is_ascii_digit()) {
+        return Token::Bad;
+    }
+    // Counted with one more than the largest INT, so that its magnitude fits.
+    let mut n: u64 = 0;
+    for d in word.bytes() {
+        match n.checked_mul(10).and_then(|n| n.checked_add((d - b'0') as u64)) {
+            Some(next) if next <= 1 << 63 => n = next,
+            _ => return Token::Big(false),
+        }
+    }
+    match i64::try_from(n) {
+        Ok(i) => Token::Int(i),
+        Err(_) => Token::Big(true),
+    }
 }
 
 /// A text literal that starts at `at`; moves `at` behind it.

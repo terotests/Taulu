@@ -56,6 +56,24 @@ impl Ctx {
         self.error != ""
     }
 
+    /// Keeps the first error of the statement.
+    pub fn fail(&mut self, kind: &str) {
+        if !self.failed() {
+            self.error = kind.to_string();
+        }
+    }
+
+    /// The value of a computation that may fail; NULL after a failure.
+    fn checked(&mut self, r: Result<Value, string>) -> Value {
+        match r {
+            Ok(v) => v,
+            Err(kind) => {
+                self.fail(&kind);
+                Value::Null
+            }
+        }
+    }
+
     /// The rows of a query that no row is needed for, from the first run when
     /// there was one. At most `want` rows are needed when that is not -1.
     pub fn rows_of(&mut self, cat: &Catalog, q: &PQuery, want: int) -> Rc<Rows> {
@@ -90,7 +108,8 @@ impl Ctx {
                 let mut acc = self.eval(cat, &c.first, row);
                 for s in c.steps.iter() {
                     let v = self.eval(cat, &s.e, row);
-                    acc = functions::arithmetic(s.op, &acc, &v);
+                    let r = functions::arithmetic(s.op, &acc, &v);
+                    acc = self.checked(r);
                 }
                 acc
             }
@@ -99,8 +118,8 @@ impl Ctx {
                 if rows.list.len() == 0 {
                     return Value::Null;
                 }
-                if rows.list.len() > 1 && !self.failed() {
-                    self.error = "cardinality".to_string();
+                if rows.list.len() > 1 {
+                    self.fail("cardinality");
                 }
                 rows.list[0].v[0].clone()
             }
@@ -213,7 +232,8 @@ impl Ctx {
             _ => {
                 let a = self.eval(cat, &c.args[0], row);
                 if c.args.len() == 1 {
-                    return functions::unary(c.op, &a);
+                    let r = functions::unary(c.op, &a);
+                    return self.checked(r);
                 }
                 let b = self.eval(cat, &c.args[1], row);
                 if c.args.len() == 2 {

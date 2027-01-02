@@ -3,27 +3,28 @@
 //! point, and only the ASCII letters have another case.
 
 use crate::ast::BinOp;
-use crate::value::Value;
+use crate::value::{position, Error, Value};
 use std::rc::Rc;
 
-/// `+ - * / %`; dividing by 0 gives NULL.
-pub fn arithmetic(op: BinOp, a: &Value, b: &Value) -> Value {
-    let (Value::Int(a), Value::Int(b)) = (a, b) else { return Value::Null };
+/// `+ - * / %`; dividing by 0 gives NULL, a result outside the 64 bits `overflow`.
+pub fn arithmetic(op: BinOp, a: &Value, b: &Value) -> Result<Value, Error> {
+    let (Value::Int(a), Value::Int(b)) = (a, b) else { return Ok(Value::Null) };
     let result = match op {
-        BinOp::Add => a.wrapping_add(*b),
-        BinOp::Sub => a.wrapping_sub(*b),
-        BinOp::Mul => a.wrapping_mul(*b),
-        BinOp::Div if *b != 0 => a.wrapping_div(*b),
-        BinOp::Mod if *b != 0 => a.wrapping_rem(*b),
-        _ => return Value::Null,
+        BinOp::Add => a.checked_add(*b),
+        BinOp::Sub => a.checked_sub(*b),
+        BinOp::Mul => a.checked_mul(*b),
+        BinOp::Div if *b != 0 => a.checked_div(*b),
+        // The smallest INT % -1 is 0.
+        BinOp::Mod if *b != 0 => Some(a.wrapping_rem(*b)),
+        _ => return Ok(Value::Null),
     };
-    Value::Int(result)
+    result.map(Value::Int).ok_or(Error::Overflow)
 }
 
-pub fn negate(a: &Value) -> Value {
+pub fn negate(a: &Value) -> Result<Value, Error> {
     match a {
-        Value::Int(i) => Value::Int(i.wrapping_neg()),
-        _ => Value::Null,
+        Value::Int(i) => i.checked_neg().map(Value::Int).ok_or(Error::Overflow),
+        _ => Ok(Value::Null),
     }
 }
 
@@ -67,8 +68,8 @@ pub fn substr(a: &Value, start: &Value, len: &Value) -> Value {
     let (Value::Text(t), Value::Int(start), Value::Int(len)) = (a, start, len) else {
         return Value::Null;
     };
-    let from = (*start - 1).max(0) as usize;
-    let count = (*len).max(0) as usize;
+    let from = position(start.saturating_sub(1));
+    let count = position(*len);
     if t.is_ascii() {
         let from = from.min(t.len());
         let to = from.saturating_add(count).min(t.len());
@@ -81,10 +82,10 @@ pub fn substr(a: &Value, start: &Value, len: &Value) -> Value {
     Value::text(&t[begin..end])
 }
 
-pub fn abs(a: &Value) -> Value {
+pub fn abs(a: &Value) -> Result<Value, Error> {
     match a {
-        Value::Int(i) => Value::Int(i.wrapping_abs()),
-        _ => Value::Null,
+        Value::Int(i) => i.checked_abs().map(Value::Int).ok_or(Error::Overflow),
+        _ => Ok(Value::Null),
     }
 }
 

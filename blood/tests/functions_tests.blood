@@ -1,37 +1,64 @@
 namespace taulu
 
-priv fn calc(f: fn(Value, Value) -> Value, a: str, b: str) -> str { show_value(f(val(a), val(b))) }
+priv fn arith(op: str, a: Value, b: Value) -> Value fails { SqlError } {
+    match op {
+        "+" => add(a, b)?
+        "-" => subtract(a, b)?
+        "*" => multiply(a, b)?
+        "/" => divide(a, b)?
+        "%" => remainder(a, b)
+        "||" => concat(a, b)
+        _ => like(a, b)
+    }
+}
+
+/// The result of `a op b`, or the kind of its error.
+priv fn calc(op: str, a: str, b: str) -> str {
+    match try arith(op, val(a), val(b)) {
+        .Ok(v) => show_value(v)
+        .Err(e) => e.kind.word()
+    }
+}
+
+/// The result of a function of one INT, or the kind of its error.
+priv fn unary(f: str, a: str) -> str {
+    let r = try { if f == "abs" { absolute(val(a))? } else { negate(val(a))? } }
+    match r {
+        .Ok(v) => show_value(v)
+        .Err(e) => e.kind.word()
+    }
+}
 
 priv fn is_like(t: str, p: str) -> bool { like_text(t, p) }
 
-test "functions: addition" { assert calc(add, "2", "-5") == "-3" }
-test "functions: subtraction" { assert calc(subtract, "2", "5") == "-3" }
-test "functions: multiplication" { assert calc(multiply, "-4", "5") == "-20" }
-test "functions: division truncates toward zero" { assert calc(divide, "-7", "2") == "-3" }
-test "functions: division by 0 is NULL" { assert calc(divide, "1", "0") == "NULL" }
-test "functions: the remainder has the sign of the left operand" { assert calc(remainder, "-7", "2") == "-1" }
-test "functions: a negative divisor does not change the sign" { assert calc(remainder, "7", "-2") == "1" }
-test "functions: the remainder by 0 is NULL" { assert calc(remainder, "1", "0") == "NULL" }
+test "functions: addition" { assert calc("+", "2", "-5") == "-3" }
+test "functions: subtraction" { assert calc("-", "2", "5") == "-3" }
+test "functions: multiplication" { assert calc("*", "-4", "5") == "-20" }
+test "functions: division truncates toward zero" { assert calc("/", "-7", "2") == "-3" }
+test "functions: division by 0 is NULL" { assert calc("/", "1", "0") == "NULL" }
+test "functions: the remainder has the sign of the left operand" { assert calc("%", "-7", "2") == "-1" }
+test "functions: a negative divisor does not change the sign" { assert calc("%", "7", "-2") == "1" }
+test "functions: the remainder by 0 is NULL" { assert calc("%", "1", "0") == "NULL" }
 test "functions: NULL in arithmetic gives NULL" {
-    let all: Vec<str> = [calc(add, "NULL", "1"), calc(subtract, "1", "NULL"), calc(multiply, "NULL", "0"), calc(divide, "NULL", "0"), calc(remainder, "1", "NULL")]
+    let all: Vec<str> = [calc("+", "NULL", "1"), calc("-", "1", "NULL"), calc("*", "NULL", "0"), calc("/", "NULL", "0"), calc("%", "1", "NULL")]
     assert std.text.join(all, " ") == "NULL NULL NULL NULL NULL"
 }
-test "functions: negation" { assert show_value(negate(val("-5"))) == "5" }
-test "functions: negation of NULL" { assert is_null(negate(.Null)) }
-test "functions: || joins texts" { assert calc(concat, "ab", "c") == "abc" }
-test "functions: || writes integers in decimal" { assert calc(concat, "-1", "2") == "-12" }
-test "functions: || with NULL is NULL" { assert calc(concat, "a", "NULL") == "NULL" }
+test "functions: negation" { assert unary("-", "-5") == "5" }
+test "functions: negation of NULL" { assert unary("-", "NULL") == "NULL" }
+test "functions: || joins texts" { assert calc("||", "ab", "c") == "abc" }
+test "functions: || writes integers in decimal" { assert calc("||", "-1", "2") == "-12" }
+test "functions: || with NULL is NULL" { assert calc("||", "a", "NULL") == "NULL" }
 test "functions: LENGTH" { assert show_value(length(.Text("abc"))) == "3" }
 test "functions: LENGTH of the empty text" { assert show_value(length(.Text(""))) == "0" }
 test "functions: UPPER" { assert show_value(upper(.Text("aB1z"))) == "AB1Z" }
 test "functions: LOWER" { assert show_value(lower(.Text("aB1Z"))) == "ab1z" }
-test "functions: ABS" { assert show_value(absolute(.Int(-4))) == "4" }
+test "functions: ABS" { assert unary("abs", "-4") == "4" }
 test "functions: SUBSTR counts from 1" { assert show_value(substr(.Text("hello"), .Int(2), .Int(3))) == "ell" }
 test "functions: SUBSTR stops at the end" { assert show_value(substr(.Text("hello"), .Int(4), .Int(9))) == "lo" }
 test "functions: SUBSTR past the end is empty" { assert show_value(substr(.Text("hi"), .Int(7), .Int(1))) == "" }
 test "functions: SUBSTR of length 0 is empty" { assert show_value(substr(.Text("hi"), .Int(1), .Int(0))) == "" }
 test "functions: NULL in a function gives NULL" {
-    assert is_null(length(.Null)) && is_null(upper(.Null)) && is_null(lower(.Null)) && is_null(absolute(.Null))
+    assert is_null(length(.Null)) && is_null(upper(.Null)) && is_null(lower(.Null)) && unary("abs", "NULL") == "NULL"
 }
 test "functions: NULL anywhere in SUBSTR gives NULL" {
     assert is_null(substr(.Null, .Int(1), .Int(1))) && is_null(substr(.Text("a"), .Null, .Int(1))) && is_null(substr(.Text("a"), .Int(1), .Null))
@@ -42,7 +69,7 @@ test "functions: LIKE _ is exactly one character" { assert is_like("abc", "a_c")
 test "functions: LIKE % is any run" { assert is_like("abc", "%") && is_like("", "%") && is_like("abc", "a%c") && is_like("ac", "a%c") }
 test "functions: LIKE % goes back when needed" { assert is_like("abab", "%ab") && is_like("xaybaz", "%a_") && !is_like("aba", "%ab") }
 test "functions: LIKE of the empty pattern" { assert is_like("", "") && !is_like("a", "") }
-test "functions: LIKE with NULL is NULL" { assert calc(like, "NULL", "%") == "NULL" && calc(like, "a", "NULL") == "NULL" }
+test "functions: LIKE with NULL is NULL" { assert calc("like", "NULL", "%") == "NULL" && calc("like", "a", "NULL") == "NULL" }
 test "functions: LENGTH counts characters, not bytes" { assert show_value(length(.Text("äö€😀"))) == "4" }
 test "functions: SUBSTR counts characters" { assert show_value(substr(.Text("äö€😀"), .Int(2), .Int(2))) == "ö€" }
 test "functions: SUBSTR reaches a character of four bytes" { assert show_value(substr(.Text("a😀b"), .Int(2), .Int(5))) == "😀b" }
@@ -54,3 +81,22 @@ test "functions: _ in LIKE does not match two characters" { assert !is_like("ä�
 test "functions: % in LIKE skips whole characters" { assert is_like("€x😀y", "%😀_") }
 test "functions: LIKE folds only ASCII letters" { assert !is_like("ä", "Ä") }
 test "functions: LIKE matches the same character" { assert is_like("Bär", "bä_") }
+test "functions: addition past 32 and 53 bits is exact" { assert calc("+", "9007199254740992", "2147483649") == "9007201402224641" }
+test "functions: the largest INT plus 1 overflows" { assert calc("+", "9223372036854775807", "1") == "overflow" }
+test "functions: addition down to the least INT" { assert calc("+", "-9223372036854775807", "-1") == "-9223372036854775808" }
+test "functions: subtraction below the least INT overflows" { assert calc("-", "-9223372036854775808", "1") == "overflow" }
+test "functions: subtraction of a negative number past the largest INT overflows" { assert calc("-", "0", "-9223372036854775808") == "overflow" }
+test "functions: multiplication to the least INT" { assert calc("*", "4611686018427387904", "-2") == "-9223372036854775808" }
+test "functions: multiplication past the largest INT overflows" { assert calc("*", "3037000500", "3037000500") == "overflow" }
+test "functions: multiplication of two negative numbers past the range overflows" { assert calc("*", "-4611686018427387905", "-2") == "overflow" }
+test "functions: the least INT divided by -1 overflows" { assert calc("/", "-9223372036854775808", "-1") == "overflow" }
+test "functions: the least INT divided by 1" { assert calc("/", "-9223372036854775808", "1") == "-9223372036854775808" }
+test "functions: the least INT % -1 is 0" { assert calc("%", "-9223372036854775808", "-1") == "0" }
+test "functions: NULL beside an INT that would overflow is NULL" { assert calc("*", "NULL", "9223372036854775807") == "NULL" }
+test "functions: negation of the least INT overflows" { assert unary("-", "-9223372036854775808") == "overflow" }
+test "functions: negation of the largest INT" { assert unary("-", "9223372036854775807") == "-9223372036854775807" }
+test "functions: ABS of the least INT overflows" { assert unary("abs", "-9223372036854775808") == "overflow" }
+test "functions: || writes the least INT exactly" { assert calc("||", "-9223372036854775808", "") == "-9223372036854775808" }
+test "functions: SUBSTR with the largest length" { assert show_value(substr(.Text("abc"), .Int(2), .Int(9223372036854775807))) == "bc" }
+test "functions: SUBSTR from the largest start is empty" { assert show_value(substr(.Text("abc"), .Int(9223372036854775807), .Int(1))) == "" }
+test "functions: SUBSTR from the least start does not overflow" { assert show_value(substr(.Text("abc"), .Int(-9223372036854775808), .Int(2))) == "ab" }

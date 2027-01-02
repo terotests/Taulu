@@ -16,7 +16,7 @@ with example data, charts and CSV import, running the WebAssembly builds ([playg
 
 The full description is [docs/SPEC.md](docs/SPEC.md). In short:
 
-- **Tables:** `CREATE TABLE`, `DROP TABLE`, types `INT` (32 bits) and `TEXT`, NULL,
+- **Tables:** `CREATE TABLE`, `DROP TABLE`, types `INT` and `TEXT`, NULL,
   `PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `DEFAULT`
 - **Indexes:** `CREATE [UNIQUE] INDEX` on one or more columns, `DROP INDEX`; `WHERE c = value`,
   correlated subqueries, UPDATE and DELETE find rows through them. A correlated lookup on a column
@@ -31,6 +31,8 @@ The full description is [docs/SPEC.md](docs/SPEC.md). In short:
 - **Offline copies:** `SYNC 'server.taulu'` makes a copy with only the rows its user may read. It works
   without the server; the transactions wait in the copy's log, and the next SYNC puts each on
   the server whole or hands it back in `taulu_rejected`. Also in a browser (Worker and OPFS)
+- **Integers** are exact 64-bit in every build, also in JavaScript; a literal or result past them is
+  `error: overflow`, and a statement nested past 500 levels is `error: syntax`, never a crash
 - **Text** is UTF-8: `LENGTH`, `SUBSTR` and `LIKE` count characters, and texts sort by code point
 - **Queries:** `SELECT`, `DISTINCT`, `WHERE`, `ORDER BY`, `LIMIT`/`OFFSET`, `INNER`, `LEFT` and
   `CROSS JOIN`, subqueries in FROM and in expressions, correlated ones too

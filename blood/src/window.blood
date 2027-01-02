@@ -41,7 +41,7 @@ pub fn add_window(w: WinPlan, mut rows: Vec<Vec<Value>>, db: Catalog, mut run: R
             i -= 1
             peers[i] = if same_row(order[from + i].keys, order[from + i + 1].keys) { peers[i + 1] } else { i + 1 }
         }
-        let values = partition_values(w, args, peers)
+        let values = partition_values(w, args, peers)?
         for i in from..to {
             let at = order[i].at
             let outside = shifted(w, i - from, to - from) is .None
@@ -54,7 +54,7 @@ pub fn add_window(w: WinPlan, mut rows: Vec<Vec<Value>>, db: Catalog, mut run: R
 
 /// The row that LAG or LEAD reads for row `i` of `n`; for other functions the row itself.
 priv fn shifted(w: WinPlan, i: u64, n: u64) -> Option<u64> {
-    let at = i.to_i64() + (match w.func {
+    let at = i.to_i64().saturating_add(match w.func {
         .Lag => -w.n
         .Lead => w.n
         _ => 0
@@ -64,7 +64,8 @@ priv fn shifted(w: WinPlan, i: u64, n: u64) -> Option<u64> {
 
 /// The values of `w` for the rows of one partition in order. `args` has its argument for each row
 /// (nothing for COUNT(*) and the ranking functions), `peers` where the peers of each row end.
-pub fn partition_values(w: WinPlan, args: Vec<Value>, peers: Vec<u64>) -> Vec<Value> {
+/// A SUM or AVG whose frame adds up to more than an INT holds fails with `overflow`.
+pub fn partition_values(w: WinPlan, args: Vec<Value>, peers: Vec<u64>) -> Vec<Value> fails { SqlError } {
     let n = peers.len()
     let out: Vec<Value> = Vec.with_capacity(n)
     let start: u64 = 0
@@ -90,7 +91,7 @@ pub fn partition_values(w: WinPlan, args: Vec<Value>, peers: Vec<u64>) -> Vec<Va
         .Lag | .Lead => for i in 0..n {
             out.push(if shifted(w, i, n) is .Some(at) { args[at].clone() } else { .Null })
         }
-        _ => frame_values(w, args, peers, mut out)
+        _ => frame_values(w, args, peers, mut out)?
     }
     out
 }
@@ -102,22 +103,47 @@ priv fn frame_of(w: WinPlan, i: u64, peers: Vec<u64>) -> (u64, u64) {
         let none: u64 = 0
         return (none, peers[i])
     }
-    let from = std.num.clamp(i.to_i64() + f.from, 0, n.to_i64()).to_u64()
-    let to = std.num.clamp(i.to_i64() + f.to + 1, 0, n.to_i64()).to_u64()
+    // A bound may be as far as the largest INT: past the partition is as far as it goes.
+    let from = std.num.clamp(i.to_i64().saturating_add(f.from), 0, n.to_i64()).to_u64()
+    let to = std.num.clamp(i.to_i64().saturating_add(f.to).saturating_add(1), 0, n.to_i64()).to_u64()
     (from, std.num.max(from, to))
+}
+
+/// A sum of INTs in 128 bits, so that running sums never overflow: `high` is the upper half in
+/// two's complement, `low` the lower.
+@derive(Copy)
+pub struct Wide { high: i64, low: u64 }
+
+pub fn Wide.plus(a: Wide, x: i64) -> Wide {
+    let low = a.low.wrapping_add(x.cast_unsigned())
+    let carry: i64 = if low < a.low { 1 } else { 0 }
+    let sign: i64 = if x < 0 { -1 } else { 0 }
+    Wide { high: a.high + sign + carry, low }
+}
+
+pub fn Wide.minus(a: Wide, b: Wide) -> Wide {
+    let borrow: i64 = if a.low < b.low { 1 } else { 0 }
+    Wide { high: a.high - b.high - borrow, low: a.low.wrapping_sub(b.low) }
+}
+
+/// The sum as an INT, or `overflow` when it is outside their range.
+pub fn Wide.exact(a: Wide) -> i64 fails { SqlError } {
+    let top: u64 = 1 << 63
+    if a.high == 0 && a.low < top || a.high == -1 && a.low >= top { return a.low.cast_signed() }
+    fail overflow()
 }
 
 /// The functions over a frame. Both ends of it only move forward, so sums are differences of
 /// running sums, and the least value is at the front of a queue of those that can still be it.
-priv fn frame_values(w: WinPlan, args: Vec<Value>, peers: Vec<u64>, mut out: Vec<Value>) {
+priv fn frame_values(w: WinPlan, args: Vec<Value>, peers: Vec<u64>, mut out: Vec<Value>) fails { SqlError } {
     let n = peers.len()
     let counts: Vec<i64> = [0]
-    let sums: Vec<i64> = [0]
+    let sums: Vec<Wide> = [Wide { high: 0, low: 0 }]
     for i in 0..n {
         let c = counts[i]
         let s = sums[i]
         if args.is_empty() || !is_null(args[i]) { c += 1 }
-        if !args.is_empty() && args[i] is .Int(x) { s += x }
+        if !args.is_empty() && args[i] is .Int(x) { s = s.plus(x) }
         counts.push(c)
         sums.push(s)
     }
@@ -129,8 +155,8 @@ priv fn frame_values(w: WinPlan, args: Vec<Value>, peers: Vec<u64>, mut out: Vec
         let count = counts[to] - counts[from]
         let v: Value = match w.func {
             .Count => .Int(count)
-            .Sum => if count == 0 { .Null } else { .Int(sums[to] - sums[from]) }
-            .Avg => if count == 0 { .Null } else { .Int((sums[to] - sums[from]) / count) }
+            .Sum => if count == 0 { .Null } else { .Int(sums[to].minus(sums[from]).exact()?) }
+            .Avg => if count == 0 { .Null } else { .Int(sums[to].minus(sums[from]).exact()? / count) }
             .FirstValue => if from == to { .Null } else { args[from].clone() }
             .LastValue => if from == to { .Null } else { args[to - 1].clone() }
             _ => {

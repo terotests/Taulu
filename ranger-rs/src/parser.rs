@@ -3,11 +3,17 @@ use ranger::prelude::*;
 use std::rc::Rc;
 
 use crate::ast::*;
-use crate::lexer::{tokenize, utf8, Tok, Token};
+use crate::lexer::{tokenize, utf8, Tok, Token, MIN};
 use crate::value::{text, Op, Ty, Value};
 
 /// The level of an operand of `||`.
 const UNARY_LEVEL: int = 8;
+
+/// How deep a statement may nest: parentheses, operators with their operands,
+/// calls, CASE, IN, BETWEEN, LIKE, IS NULL, subqueries and set operations are
+/// a level each. Deeper is a `syntax` error, found before anything recurses
+/// further, so that every later step stays within the stack.
+pub const MAX_DEPTH: int = 420;
 
 /// `src` has the bytes of the script; `start` is the first token of the last
 /// statement read.
@@ -16,10 +22,15 @@ pub struct Parser {
     toks: Vec<Token>,
     pos: usize,
     start: usize,
+    depth: int,
 }
 
 fn syntax() -> string {
     "syntax".to_string()
+}
+
+fn overflow() -> string {
+    "overflow".to_string()
 }
 
 fn need(ok: bool) -> Result<bool, string> {
@@ -32,7 +43,7 @@ fn need(ok: bool) -> Result<bool, string> {
 
 impl Parser {
     pub fn new(src: &str) -> Parser {
-        Parser { src: src.as_bytes().to_vec(), toks: tokenize(src), pos: 0, start: 0 }
+        Parser { src: src.as_bytes().to_vec(), toks: tokenize(src), pos: 0, start: 0, depth: 0 }
     }
 
     // ---- tokens
@@ -82,13 +93,33 @@ impl Parser {
         Ok(s)
     }
 
-    fn number(&mut self) -> Result<int, string> {
+    /// `levels` deeper; `syntax` past `MAX_DEPTH`.
+    fn enter(&mut self, levels: int) -> Result<bool, string> {
+        self.depth += levels;
+        need(self.depth <= MAX_DEPTH)
+    }
+
+    fn leave(&mut self, levels: int) {
+        self.depth -= levels;
+    }
+
+    /// An integer literal; `overflow` past the INT range.
+    fn integer(&mut self) -> Result<long, string> {
         if self.toks[self.pos].kind != Tok::Int {
             return Err(syntax());
+        }
+        if self.toks[self.pos].text != "" {
+            return Err(overflow());
         }
         let n = self.toks[self.pos].num;
         self.pos += 1;
         Ok(n)
+    }
+
+    /// A count or an offset, cut to `MOST`.
+    fn number(&mut self) -> Result<int, string> {
+        let n = self.integer()?;
+        Ok(position(n))
     }
 
     // ---- statements
@@ -104,6 +135,7 @@ impl Parser {
     /// The next statement with its `;`.
     pub fn statement(&mut self) -> Result<Statement, string> {
         self.start = self.pos;
+        self.depth = 0;
         let s = self.statement_body()?;
         need(self.symbol(";"))?;
         Ok(s)
@@ -274,15 +306,11 @@ impl Parser {
                     def.unique = true;
                 } else if self.word("default") {
                     let minus = self.symbol("-");
-                    let v = self.literal()?;
-                    def.default = match &v {
-                        Value::Int(n) => Value::Int(if minus { -*n } else { *n }),
-                        Value::Text(_) => {
-                            def.negative_text = minus;
-                            v.clone()
-                        }
-                        Value::Null => Value::Null,
-                    };
+                    let v = self.literal(minus)?;
+                    if let Value::Text(_) = &v {
+                        def.negative_text = minus;
+                    }
+                    def.default = v;
                 } else {
                     break;
                 }
@@ -375,25 +403,38 @@ impl Parser {
         self.is_word("select") || self.is_word("with")
     }
 
+    /// A query; its parts are functions of their own, see `level`.
     pub fn query(&mut self) -> Result<Query, string> {
-        let mut with: Vec<Cte> = Vec::new();
-        let mut recursive = false;
+        let mut q = Query { recursive: false, with: vec![], parts: vec![], order: vec![], limit: -1, offset: 0 };
         if self.word("with") {
-            recursive = self.word("recursive");
-            loop {
-                let name = self.name()?;
-                let cols = self.name_list()?;
-                need(self.word("as"))?;
-                let q = self.subquery()?;
-                with.push(Cte { name: name, cols: cols, query: q });
-                if !self.symbol(",") {
-                    break;
-                }
+            self.with(&mut q)?;
+        }
+        self.parts(&mut q)?;
+        self.order_and_limit(&mut q)?;
+        Ok(q)
+    }
+
+    /// After `WITH`.
+    fn with(&mut self, q: &mut Query) -> Result<bool, string> {
+        q.recursive = self.word("recursive");
+        loop {
+            let name = self.name()?;
+            let cols = self.name_list()?;
+            need(self.word("as"))?;
+            let sub = self.subquery()?;
+            q.with.push(Cte { name: name, cols: cols, query: sub });
+            if !self.symbol(",") {
+                break;
             }
         }
-        let mut parts: Vec<Part> = Vec::new();
+        Ok(true)
+    }
+
+    /// The SELECTs and the set operations between them, a level each.
+    fn parts(&mut self, q: &mut Query) -> Result<bool, string> {
         let first = self.select()?;
-        parts.push(Part { op: SetOp::First, select: first });
+        q.parts.push(Part { op: SetOp::First, select: first });
+        let mut levels: int = 0;
         loop {
             let op = if self.word("union") {
                 if self.word("all") {
@@ -408,25 +449,32 @@ impl Parser {
             } else {
                 break;
             };
+            self.enter(1)?;
+            levels += 1;
             let s = self.select()?;
-            parts.push(Part { op: op, select: s });
+            q.parts.push(Part { op: op, select: s });
         }
-        let order = self.order_by()?;
-        let mut limit: int = -1;
-        let mut offset: int = 0;
+        self.leave(levels);
+        Ok(true)
+    }
+
+    fn order_and_limit(&mut self, q: &mut Query) -> Result<bool, string> {
+        q.order = self.order_by()?;
         if self.word("limit") {
-            limit = self.number()?;
+            q.limit = self.number()?;
             if self.word("offset") {
-                offset = self.number()?;
+                q.offset = self.number()?;
             }
         }
-        Ok(Query { recursive: recursive, with: with, parts: parts, order: order, limit: limit, offset: offset })
+        Ok(true)
     }
 
     /// `( query )`
     fn subquery(&mut self) -> Result<Box<Query>, string> {
         need(self.symbol("("))?;
+        self.enter(1)?;
         let q = self.query()?;
+        self.leave(1);
         need(self.symbol(")"))?;
         Ok(Box::new(q))
     }
@@ -452,9 +500,15 @@ impl Parser {
         Ok(keys)
     }
 
+    /// A SELECT; its parts are functions of their own, see `level`.
     fn select(&mut self) -> Result<Select, string> {
         need(self.word("select"))?;
         let distinct = self.word("distinct");
+        let items = self.items()?;
+        self.select_rest(distinct, items)
+    }
+
+    fn items(&mut self) -> Result<Vec<Item>, string> {
         let mut items: Vec<Item> = Vec::new();
         loop {
             let item = self.item()?;
@@ -463,6 +517,11 @@ impl Parser {
                 break;
             }
         }
+        Ok(items)
+    }
+
+    /// FROM, WHERE, GROUP BY and HAVING.
+    fn select_rest(&mut self, distinct: bool, items: Vec<Item>) -> Result<Select, string> {
         let mut sources: Vec<Source> = Vec::new();
         if self.word("from") {
             self.from(&mut sources)?;
@@ -606,20 +665,36 @@ impl Parser {
 
     /// An expression of operators that bind at least as tightly as `min`.
     /// Chains are loops, so only parentheses make the recursion deeper.
+    ///
+    /// The parts are functions of their own: nested expressions recurse
+    /// through here, and small frames let a stack that is small by default
+    /// (JavaScript's) hold `MAX_DEPTH` levels.
     fn level(&mut self, min: int) -> Result<Expr, string> {
-        let mut last = UNARY_LEVEL;
-        let mut left = if min <= NOT_LEVEL && self.is_word("not") {
-            let mut count: int = 0;
-            while self.word("not") {
-                count += 1;
-            }
-            last = NOT_LEVEL;
-            let x = self.level(COMPARE_LEVEL)?;
-            let once = negate(x, true);
-            negate(once, count % 2 == 0)
-        } else {
-            self.unary()?
-        };
+        if min <= NOT_LEVEL && self.is_word("not") {
+            let x = self.negation()?;
+            return self.operators(x, min, NOT_LEVEL);
+        }
+        let x = self.unary()?;
+        self.operators(x, min, UNARY_LEVEL)
+    }
+
+    /// `NOT ... NOT x`
+    fn negation(&mut self) -> Result<Expr, string> {
+        let mut count: int = 0;
+        while self.word("not") {
+            count += 1;
+        }
+        self.enter(count)?;
+        let x = self.level(COMPARE_LEVEL)?;
+        self.leave(count);
+        let once = negate(x, true);
+        Ok(negate(once, count % 2 == 0))
+    }
+
+    /// The operators after `first`, whose own level is `after`.
+    fn operators(&mut self, first: Expr, min: int, after: int) -> Result<Expr, string> {
+        let mut last = after;
+        let mut left = first;
         loop {
             let op = self.operator();
             let prec = level_of(op);
@@ -628,12 +703,18 @@ impl Parser {
                 break;
             }
             last = prec;
+            // each operator of a chain is a level around the ones before it
+            let mut levels: int = 0;
             if prec == COMPARE_LEVEL {
+                self.enter(1)?;
+                levels = 1;
                 left = self.comparison(left, op)?;
             } else if op == Op::And || op == Op::Or || op == Op::Concat {
                 let mut args: Vec<Expr> = vec![left];
                 while self.operator() == op {
                     self.pos += 1;
+                    self.enter(1)?;
+                    levels += 1;
                     let e = self.level(prec + 1)?;
                     args.push(e);
                 }
@@ -646,11 +727,14 @@ impl Parser {
                         break;
                     }
                     self.pos += 1;
+                    self.enter(1)?;
+                    levels += 1;
                     let e = self.level(prec + 1)?;
                     steps.push(Step { op: step_op, e: e });
                 }
                 left = Expr::Chain(Chain { first: Box::new(left), steps: steps });
             }
+            self.leave(levels);
         }
         Ok(left)
     }
@@ -694,7 +778,17 @@ impl Parser {
         while self.symbol("-") {
             count += 1;
         }
-        let x = self.primary()?;
+        let levels = count;
+        self.enter(levels)?;
+        // 2^63 is the smallest INT right after a `-`, which it takes
+        let x = if count > 0 && self.toks[self.pos].kind == Tok::Int && self.toks[self.pos].text == MIN {
+            count -= 1;
+            let v = self.literal(true)?;
+            lit(v)
+        } else {
+            self.primary()?
+        };
+        self.leave(levels);
         if count == 0 {
             return Ok(x);
         }
@@ -705,7 +799,9 @@ impl Parser {
         Ok(once)
     }
 
-    fn literal(&mut self) -> Result<Value, string> {
+    /// NULL, a text or an integer; `negated` when a `-` came before it,
+    /// which an integer takes.
+    fn literal(&mut self, negated: bool) -> Result<Value, string> {
         if self.word("null") {
             return Ok(Value::Null);
         }
@@ -714,48 +810,79 @@ impl Parser {
             self.pos += 1;
             return Ok(v);
         }
-        let n = self.number()?;
+        if negated && self.toks[self.pos].kind == Tok::Int && self.toks[self.pos].text == MIN {
+            let smallest = self.toks[self.pos].num;
+            self.pos += 1;
+            return Ok(Value::Int(smallest));
+        }
+        let n = self.integer()?;
+        if negated {
+            let m: long = 0 - n;
+            return Ok(Value::Int(m));
+        }
         Ok(Value::Int(n))
     }
 
+    /// Only dispatches, see `level`.
     fn primary(&mut self) -> Result<Expr, string> {
         let kind = self.toks[self.pos].kind;
         if kind == Tok::Name {
-            let first = self.name()?;
-            if self.symbol(".") {
-                let second = self.name()?;
-                return Ok(Expr::Column(ColumnRef { table: first, name: second }));
-            }
-            return Ok(Expr::Column(ColumnRef { table: String::new(), name: first }));
+            return self.column();
         }
         if kind == Tok::Function {
             return self.function();
         }
         if self.is_symbol("(") {
-            if self.next_is_word("select") || self.next_is_word("with") {
-                let q = self.subquery()?;
-                return Ok(Expr::Scalar(q));
-            }
-            self.pos += 1;
-            let e = self.expr()?;
-            need(self.symbol(")"))?;
-            return Ok(e);
+            return self.parenthesized();
         }
         if self.word("case") {
             return self.case();
         }
         if self.word("exists") {
-            let q = self.subquery()?;
-            return Ok(Expr::Exists(q));
+            return self.exists();
         }
         if self.word("current_user") {
             return Ok(Expr::User);
         }
-        let v = self.literal()?;
+        self.constant()
+    }
+
+    fn column(&mut self) -> Result<Expr, string> {
+        let first = self.name()?;
+        if self.symbol(".") {
+            let second = self.name()?;
+            return Ok(Expr::Column(ColumnRef { table: first, name: second }));
+        }
+        Ok(Expr::Column(ColumnRef { table: String::new(), name: first }))
+    }
+
+    /// `(expr)` or `(query)`.
+    fn parenthesized(&mut self) -> Result<Expr, string> {
+        if self.next_is_word("select") || self.next_is_word("with") {
+            let q = self.subquery()?;
+            return Ok(Expr::Scalar(q));
+        }
+        self.pos += 1;
+        self.enter(1)?;
+        let e = self.expr()?;
+        self.leave(1);
+        need(self.symbol(")"))?;
+        Ok(e)
+    }
+
+    fn exists(&mut self) -> Result<Expr, string> {
+        let q = self.subquery()?;
+        Ok(Expr::Exists(q))
+    }
+
+    fn constant(&mut self) -> Result<Expr, string> {
+        let v = self.literal(false)?;
         Ok(lit(v))
     }
 
+    /// After `CASE`.
     fn case(&mut self) -> Result<Expr, string> {
+        self.enter(1)?;
         let mut args: Vec<Expr> = Vec::new();
         let mut op = Op::CaseWhen;
         if !self.is_word("when") {
@@ -779,12 +906,21 @@ impl Parser {
             args.push(e);
         }
         need(self.word("end"))?;
+        self.leave(1);
         Ok(call(op, args))
     }
 
     // ---- functions
 
+    /// A call: one level, the window included.
     fn function(&mut self) -> Result<Expr, string> {
+        self.enter(1)?;
+        let e = self.call()?;
+        self.leave(1);
+        Ok(e)
+    }
+
+    fn call(&mut self) -> Result<Expr, string> {
         let name = self.toks[self.pos].text.clone();
         self.pos += 1;
         need(self.symbol("("))?;

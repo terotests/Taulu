@@ -11,6 +11,13 @@ class Parser {
   def src:string ""
   ; the subqueries read so far
   def subqueries:int 0
+  ; the first problem of the statement: `syntax` or `overflow`
+  def problem:string ""
+  ; how many levels deep the statement is where the parser reads, the most
+  ; levels seen in the subquery being read, and the levels of the last subquery
+  def nest:int 0
+  def peak:int 0
+  def lastHeight:int 0
 
   Constructor (script:string) {
     src = script
@@ -19,9 +26,35 @@ class Parser {
     endToken = (new Token)
   }
 
-  ; After a failure every token reads as the end, so all loops stop.
+  ; After a failure every token reads as the end, so all loops stop. The first
+  ; problem met is the one the statement gets.
   fn fail:void () {
+    this.failWith("syntax")
+  }
+  fn failWith:void (kind:string) {
+    if (false == failed) { problem = kind }
     failed = true
+  }
+
+  ; A statement nested deeper than this is a syntax error, before binding and
+  ; running it can take more stack.
+  sfn deepest:int () {
+    return 500
+  }
+  ; One level deeper where the parser reads; fails past the limit.
+  fn enter:void () {
+    nest = (nest + 1)
+    if (nest > peak) { peak = nest }
+    if (nest > (Parser.deepest())) { this.fail() }
+  }
+  fn leave:void () {
+    nest = (nest - 1)
+  }
+  ; Is an expression made where the parser reads too deep?
+  fn measure:void (e:Expr) {
+    def levels:int (nest + e.height)
+    if (levels > peak) { peak = levels }
+    if (levels > (Parser.deepest())) { this.fail() }
   }
   fn peekAt:Token (d:int) {
     if (failed || ((p + d) >= (array_length toks))) { return (unwrap endToken) }
@@ -71,10 +104,14 @@ class Parser {
     p = (p + 1)
     return t.text
   }
-  fn number:int () {
+  fn number:i64 () {
     def t:Token (this.peekAt(0))
     if (t.kind != TK.Number) {
       this.fail()
+      return 0
+    }
+    if (t.over > 0) {
+      this.failWith("overflow")
       return 0
     }
     p = (p + 1)
@@ -105,6 +142,9 @@ class Parser {
     while (this.takeSym(";")) {
       failed = false
     }
+    problem = ""
+    nest = 0
+    peak = 0
     def t:Token (this.peekAt(0))
     if (t.kind == TK.End) {
       def none:Stmt (new Stmt)
@@ -126,6 +166,7 @@ class Parser {
     if failed {
       failed = false
       st.kind = SK.Bad
+      st.problem = problem
       def t2:Token (this.peekAt(0))
       while ((t2.kind != TK.End) && (false == this.isSym(";"))) {
         p = (p + 1)
@@ -270,7 +311,11 @@ class Parser {
     this.needSym(")")
   }
 
+  ; the columns with PRIMARY KEY in the table being read
+  def primaries:int 0
+
   fn createTable:void (st:Stmt) {
+    primaries = 0
     st.kind = SK.CreateTable
     st.name = (this.name())
     this.needSym("(")
@@ -279,11 +324,6 @@ class Parser {
       push st.defs (this.colDef())
     }
     this.needSym(")")
-    def primaries:int 0
-    for st.defs d:ColDef i {
-      if d.primary { primaries = (primaries + 1) }
-    }
-    if (primaries > 1) { this.fail() }
   }
 
   fn colDef:ColDef () {
@@ -305,7 +345,8 @@ class Parser {
   fn constraint:boolean (c:ColDef) {
     if (this.takeKw("primary")) {
       this.needKw("key")
-      if c.primary { this.fail() }
+      primaries = (primaries + 1)
+      if (primaries > 1) { this.fail() }
       c.primary = true
       c.notNull = true
       c.unique = true
@@ -322,6 +363,11 @@ class Parser {
     }
     if (this.takeKw("default")) {
       def minus:boolean (this.takeSym("-"))
+      if (minus && this.isSmallest()) {
+        p = (p + 1)
+        c.dflt = (Val.int(Ints.min()))
+        return true
+      }
       def t:Token (this.peekAt(0))
       def e:Expr (this.literal())
       c.dflt = (unwrap e.value)
@@ -390,6 +436,7 @@ class Parser {
       }
     }
     push q.selects (this.select())
+    def outside:int nest
     def more:boolean true
     while more {
       def r:SetOpRef (new SetOpRef)
@@ -407,10 +454,13 @@ class Parser {
         }
       }
       if more {
+        ; each set operation of a chain is one level more
+        this.enter()
         push q.ops r
         push q.selects (this.select())
       }
     }
+    nest = outside
     if (this.takeKw("order")) {
       q.order = (this.orderList())
     }
@@ -431,12 +481,27 @@ class Parser {
   }
 
   ; ( query )
+  ; ( query ); lastHeight gets its levels.
   fn subquery:Query () {
     subqueries = (subqueries + 1)
     this.needSym("(")
+    def start:int nest
+    def around:int peak
+    peak = nest
+    this.enter()
     def q:Query (this.query())
+    this.leave()
+    lastHeight = (peak - start)
+    if (around > peak) { peak = around }
     this.needSym(")")
     return q
+  }
+
+  ; An expression with a subquery is as high as the subquery is deep; the
+  ; subquery's own level is the expression's.
+  fn holds:void (e:Expr) {
+    if (lastHeight > e.height) { e.height = lastHeight }
+    this.measure(e)
   }
 
   ; BY key [ASC|DESC], ...
@@ -598,7 +663,10 @@ class Parser {
   }
 
   ; An expression of operators that bind at least as strongly as `least`.
+  ; Each call is a level: parentheses, an operand, the arguments of a call. A
+  ; chain of operators is read here in a loop, and its levels are its height.
   fn expr:Expr (least:int) {
+    this.enter()
     def e:Expr (this.operand(least))
     def s:int (this.strength())
     while ((s >= least) && (s > 0)) {
@@ -608,8 +676,10 @@ class Parser {
       } {
         e = (this.binary(e s))
       }
+      this.measure(e)
       s = (this.strength())
     }
+    this.leave()
     return e
   }
 
@@ -672,6 +742,7 @@ class Parser {
     if (this.isQuery(1)) {
       def q:Expr (Parser.unaryNode(EK.InQuery left))
       q.query = (this.subquery())
+      this.holds(q)
       return q
     }
     def e:Expr (Parser.unaryNode(EK.InList left))
@@ -684,14 +755,34 @@ class Parser {
     return e
   }
 
+  ; `-9223372036854775808` is the smallest INT; past it the minus is an operator.
   fn unary:Expr () {
-    if (this.takeSym("-")) { return Parser.unaryNode(EK.Neg this.unary()) }
+    if (this.takeSym("-")) {
+      if (this.isSmallest()) {
+        p = (p + 1)
+        return Parser.constant(Val.int(Ints.min()))
+      }
+      this.enter()
+      def e:Expr (Parser.unaryNode(EK.Neg this.unary()))
+      this.leave()
+      return e
+    }
     return this.primary()
+  }
+
+  ; Is the token 9223372036854775808, which only a minus before it lets be?
+  fn isSmallest:boolean () {
+    def t:Token (this.peekAt(0))
+    return ((t.kind == TK.Number) && (t.over == 1))
   }
 
   fn literal:Expr () {
     def t:Token (this.peekAt(0))
     if (t.kind == TK.Number) {
+      if (t.over > 0) {
+        this.failWith("overflow")
+        return Parser.constant(Val.nul())
+      }
       p = (p + 1)
       return Parser.constant(Val.int(t.num))
     }
@@ -711,16 +802,21 @@ class Parser {
       if (this.isQuery(1)) {
         def q:Expr (Parser.node(EK.Scalar Op.None))
         q.query = (this.subquery())
+        this.holds(q)
         return q
       }
       p = (p + 1)
       def e:Expr (this.expr(1))
       this.needSym(")")
+      ; the parentheses are a level too
+      e.height = (e.height + 1)
+      this.measure(e)
       return e
     }
     if (this.takeKw("exists")) {
       def x:Expr (Parser.node(EK.Exists Op.None))
       x.query = (this.subquery())
+      this.holds(x)
       return x
     }
     if (this.takeKw("case")) { return this.caseExpr() }
@@ -845,7 +941,7 @@ class Parser {
   }
 
   ; The kind of a frame bound; its number goes to boundN.
-  def boundN:int 0
+  def boundN:i64 0
   fn bound:int () {
     boundN = 0
     if (this.takeKw("current")) {

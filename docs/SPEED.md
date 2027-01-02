@@ -94,7 +94,7 @@ each row is a heap object, and an UPDATE makes new ones.
 
 ## What to read from it
 
-- The engine does far less than SQLite: 32-bit integers and text, no collations, and hash indexes only,
+- The engine does far less than SQLite: 64-bit integers and text, no collations, and hash indexes only,
   so ranges and `ORDER BY` read the whole table. Since round 4 it has a database file that several
   processes share (transactions one after another, under `flock`), but the file is a log that is read
   whole into memory when a process starts. Rows are plain arrays in memory, which SQLite's pages are

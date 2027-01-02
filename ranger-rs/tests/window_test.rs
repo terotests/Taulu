@@ -276,3 +276,89 @@ fn a_large_running_maximum_costs_one_pass() {
     let v = values_of("MAX(x) OVER (ORDER BY k ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)", &rows);
     assert_eq!(show(&v[49999]), "1");
 }
+
+// ---- 64-bit sums and huge frames
+
+/// The values of a window function over w (g, k, x) with `xs` as x, k = 1, 2, ...,
+/// in the order of k; or the error of the statement.
+fn over(function: &str, xs: Vec<long>) -> string {
+    let mut cols: Vec<Column> = Vec::new();
+    for name in "g k x".split(' ') {
+        cols.push(Column { name: name.to_string(), ty: Ty::Int, not_null: false, unique: false, default: Value::Null });
+    }
+    let mut cat = Catalog::new();
+    cat.create_table("w", cols);
+    let mut rows: Vec<Row> = Vec::new();
+    let mut k: long = 1;
+    for x in xs {
+        rows.push(row(vec![Value::Int(1), Value::Int(k), Value::Int(x)]));
+        k += 1;
+    }
+    let mut b = Binder::new();
+    let plan = match Parser::new(&format!("SELECT {} FROM w;", function)).statement() {
+        Ok(Statement::Select(q)) => b.query(&cat, &q),
+        _ => Err("syntax".to_string()),
+    };
+    match plan {
+        Ok(q) => {
+            let mut ctx = Ctx::new(b.queries, b.sources, b.works);
+            let v = compute(&mut ctx, &cat, &q.parts[0].select.windows[0], &rows);
+            if ctx.failed() {
+                return ctx.error;
+            }
+            let mut out: Vec<string> = Vec::new();
+            for x in v.iter() {
+                out.push(show(x));
+            }
+            out.join(" ")
+        }
+        Err(e) => e,
+    }
+}
+
+#[test]
+fn a_window_sum_is_exact_past_53_bits() {
+    assert_eq!(over("SUM(x) OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)", vec![9007199254740993, 2147483648, -4294967296]), "9007199254740993 9007201402224641 -2147483648");
+}
+
+#[test]
+fn a_window_sum_past_the_range_overflows() {
+    assert_eq!(over("SUM(x) OVER (ORDER BY k)", vec![9223372036854775807, 2147483648]), "overflow");
+}
+
+#[test]
+fn a_window_average_whose_sum_overflows_overflows() {
+    assert_eq!(over("AVG(x) OVER ()", vec![-9223372036854775807, -2]), "overflow");
+}
+
+#[test]
+fn a_sliding_frame_drops_rows_before_adding_new_ones() {
+    assert_eq!(over("SUM(x) OVER (ORDER BY k ROWS BETWEEN CURRENT ROW AND CURRENT ROW)", vec![9223372036854775807, 9223372036854775807, 1]), "9223372036854775807 9223372036854775807 1");
+}
+
+#[test]
+fn a_frame_that_jumps_ahead_holds_only_its_rows() {
+    assert_eq!(over("SUM(x) OVER (ORDER BY k ROWS BETWEEN 2 FOLLOWING AND 2 FOLLOWING)", vec![9223372036854775807, 9223372036854775807, 1, 2, 3]), "1 2 3 NULL NULL");
+}
+
+#[test]
+fn min_max_and_count_over_the_whole_range_do_not_overflow() {
+    let got = vec![over("MIN(x) OVER ()", vec![9223372036854775807, -9223372036854775807 - 1]), over("MAX(x) OVER ()", vec![9223372036854775807, -9223372036854775807 - 1]), over("COUNT(x) OVER ()", vec![9223372036854775807, 9223372036854775807])];
+    assert_eq!(got.join(" "), "-9223372036854775808 -9223372036854775808 9223372036854775807 9223372036854775807 2 2");
+}
+
+#[test]
+fn the_largest_frame_offsets_take_the_whole_partition() {
+    assert_eq!(over("COUNT(*) OVER (ORDER BY k ROWS BETWEEN 9223372036854775807 PRECEDING AND 9223372036854775807 FOLLOWING)", vec![1, 2, 3]), "3 3 3");
+}
+
+#[test]
+fn a_frame_past_the_partition_by_the_largest_offset_is_empty() {
+    assert_eq!(over("SUM(x) OVER (ORDER BY k ROWS BETWEEN 9223372036854775807 FOLLOWING AND 9223372036854775807 FOLLOWING)", vec![1, 2]), "NULL NULL");
+}
+
+#[test]
+fn lag_and_ntile_take_the_largest_literal() {
+    let got = (over("LAG(x, 9223372036854775807, 0) OVER (ORDER BY k)", vec![5, 6]), over("NTILE(9223372036854775807) OVER (ORDER BY k)", vec![5, 6]));
+    assert_eq!(got, ("0 0".to_string(), "1 2".to_string()));
+}

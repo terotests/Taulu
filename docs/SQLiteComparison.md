@@ -23,10 +23,9 @@ Checked against `main` on 2027-01-02 (after round 6). The findings marked *tried
 | SQL | Ordered indexes | Ranges and `ORDER BY` read and sort the whole table | Slow on large tables |
 | SQL | `ALTER TABLE` | Schema changes mean copying tables | Hard to evolve an app |
 | SQL | Foreign keys, `CHECK` | The application must keep the data consistent itself | Risk of bad data |
-| SQL | 32-bit INT not checked | Out-of-range values pass silently, and one build cuts long literals | Wrong answers outside the spec |
 | SQL | Other forms (below) | Queries must be rewritten | Inconvenience |
 | Planner | Join order, statistics | A query is as fast as the order it is written in | Slow queries, not wrong |
-| Robustness | Error detail, limits, interrupt | Hard to debug; a runaway query cannot be stopped | Operations |
+| Robustness | Error detail, row and memory limits, interrupt | Hard to debug; a runaway query cannot be stopped | Operations |
 | Project | Blood not in CI, Blood has no files in the browser | Blood can break unnoticed; the browser works only with Rust and Ranger | Maintenance |
 
 ## Access: how a program uses the database
@@ -115,25 +114,25 @@ builds can lose commits.
 
 ## SQL
 
-### Types: REAL, decimals, dates, BLOB, 64-bit integers
+### Types: REAL, decimals, dates, BLOB
 
-Taulu has `INT` (32 bits in the specification) and `TEXT`. SQLite has 64-bit integers, `REAL`,
-`BLOB`, and date and time functions over text or numbers.
+Taulu has `INT` (64 bits) and `TEXT`. SQLite also has `REAL`, `BLOB`, and date and time functions
+over text or numbers.
 
 In practice: prices must be stored in cents, measurements in fixed units, times as integers or
 `'2027-01-02'` texts that can be compared but not computed with (no "plus 30 days", no day of the
-week), and pictures or files cannot be stored. 32 bits also runs out: a sum of 50,000 orders of
-100,000 cents is already past 2,147,483,647.
+week), and pictures or files cannot be stored.
 
-### INT overflow check
+### INT overflow check (fixed in round 7)
 
-The specification promises that results stay within 32 bits and says nothing about what happens
-otherwise. *Tried*: `SELECT 2147483647 + 1` prints `2147483648` in every build, so the builds really
-compute with 64 bits (or JavaScript numbers) and nothing checks the limit. Worse, the `.rs` source
-cuts long literals: `SELECT 12345678901` prints `1234567890` in `rangerrs-js` and `rangerrs-cargo`,
-a wrong answer with no error. SQLite uses 64 bits, turns an integer that overflows into a REAL and
-reports an integer literal that is too big. Taulu needs one rule for all builds: an error, or
-64-bit integers with an error past them.
+Before round 7 the specification promised results within 32 bits and nothing checked it: *tried*,
+`SELECT 2147483647 + 1` gave `2147483648` in Go, Rust, Python and JavaScript, `-2147483648` in the
+C++ and Java builds, a crash in PHP and a trap in Blood; JavaScript rounded literals past 2^53 and
+the `.rs` source cut `12345678901` to `1234567890`. Now INT is 64 bits in every build, exact also
+in JavaScript (Ranger's new `i64` type uses BigInt past 2^53), and a literal or result outside the
+range fails with `error: overflow` and changes nothing. SQLite differs in one way: a result that
+overflows becomes a REAL there, and `SUM` overflow is an error in both. *Tried*: `tests/ints.py`
+(42 cases and 300 random expressions against a Python model) gives the same answers in all 23 builds.
 
 ### Ordered indexes
 
@@ -195,13 +194,14 @@ once per statement (17 ms), where SQLite reads it again for every outer row (38,
   complaint, and nothing can interrupt a long query or cap its memory. SQLite has
   `sqlite3_interrupt`, a progress handler, and documented limits (`SQLITE_MAX_EXPR_DEPTH` 1000, lengths,
   number of columns) that fail with a clear error.
-- **Deep nesting crashes the JavaScript builds.** *Tried*: 5,000 nested parentheses work in the Rust
-  build, but `ranger-js` and `rangerrs-js` stop with a JavaScript stack overflow and print the stack.
-  The specification promises 300 levels; past that each build fails differently.
+- **Deep nesting** (fixed in round 7). Before, 5,000 nested parentheses stopped `ranger-js` and
+  `rangerrs-js` with a JavaScript stack overflow. Now every build handles 400 levels and answers
+  `error: syntax` past 500 (SQLite's limit is 1000), also at 20,000 levels.
 - **Testing depth.** Taulu's random testing against SQLite is the right method, and no run has given a
   wrong answer. SQLite's own tests are hundreds of times the size of its code, reach 100 % of its
   branches, and include fuzzing, out-of-memory and I/O-error injection and crash tests. Taulu's tests
-  stay inside the specification, which is why the overflow and literal findings above were not caught.
+  stayed inside the specification, which is why the overflow and literal faults were not caught
+  before; `tests/ints.py` now tests the edges on purpose.
 
 Fixed since the review of 2027-01-01: `LIMIT` now ends an endless `WITH RECURSIVE`, and `LENGTH`,
 `SUBSTR` and `LIKE` count UTF-8 characters the same way in every build (*tried*: `LENGTH('äö€')` is 3
@@ -239,8 +239,7 @@ What that comparison leaves out, from the sections above:
 
 1. A library API with `?` parameters and typed rows, in native code and WebAssembly.
 2. Compaction (checkpoint), so the file and the opening time follow the size of the data.
-3. One integer rule for every build (64 bits, an error past them), errors with a position, a limit on
-   nesting, and an interrupt.
+3. Errors with a position, and an interrupt. (One integer rule and a nesting limit are done.)
 4. A server process with authentication, so that row-level security and SYNC work across a network.
 5. `REAL`, dates, ordered indexes, `ALTER TABLE`, foreign keys and `CHECK`.
 6. A page file and a planner, for databases that do not fit in memory and queries not written for

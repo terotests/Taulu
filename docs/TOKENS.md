@@ -151,6 +151,39 @@ tests failed on the way is not known; only tokens, time and tool calls are repor
 | Lines added, with unit tests | 1,509 | 1,943 | 2,623 | 1,805 |
 | Unit tests | 767 | 1,130 | 674 | 810 |
 
+## Round 7: 64-bit integers, overflow, deep nesting
+
+One agent per language ([the task](rounds/7-integers.md)), starting from round 6: INT is an exact
+64-bit integer in every build (before, C++ and Java wrapped at 32 bits and JavaScript rounded past
+2^53), overflow in arithmetic, SUM, ABS and literals is an error that changes nothing, and nesting
+deeper than about 450 levels is a `syntax` error instead of a crash. The Ranger versions use the new
+`i64` type (`long` in `.rs`), added to Ranger for this round.
+
+| | Blood | Ranger .rgr | Ranger .rs | Rust |
+| --- | --- | --- | --- | --- |
+| Hand-made cases wrong, first run (`tests/ints.py`) | 0 of 42 | 0 of 42 | 0 of 42 | 0 of 42 |
+| Random cases wrong (300, Python model of 64-bit rules) | 0 | 0 | 0 | 0 |
+| Old tests (`tests/run.py -n 100`) | 0 wrong | 0 wrong | 0 wrong | 0 wrong |
+
+Two changes were needed after the agents finished, both found because the Java build of `.rs` did
+not compile. The `.rs` agent wrote `const MOST: int = 1099511627776`, which does not fit the 32-bit
+`int` of C++ and Java; it is now 10^9 (the `.rgr` version already used 10^9). And Ranger wrote an
+enum variant's `long` payload as Java `Long` in the constructor, which an `int` argument cannot
+fill; fixed in the compiler. After that all 23 builds passed every test.
+
+The new tests (`tests/ints.py`) were by mistake in the folder of old tests each agent could read
+(`.check/tests`); the `.rgr` agent said it ran them, the others did not say. From round 8 on the new
+round's tests are left out of that folder.
+
+| | Blood | Ranger .rgr | Ranger .rs | Rust |
+| --- | --- | --- | --- | --- |
+| Net tokens | 178,000 | 202,000 | 240,000 | 126,000 |
+| Time | 14 min | 20 min | 21 min | 8 min |
+| Tool calls | 65 | 104 | 107 | 42 |
+| Lines added, engine | 302 | 406 | 563 | 253 |
+| Lines added, with unit tests | 600 | 714 | 1,226 | 394 |
+| Unit tests | 892 | 1,312 | 755 | 907 |
+
 ## All rounds
 
 Net tokens with Rust as 1. Round 0 is the mean of five agents, the others one agent each, so
@@ -165,3 +198,4 @@ small differences can be chance.
 | 4: added, with a file layer per target | 1.5 | 1.5 | 1.8 | 1 |
 | 5: indexes | 1.3 | 1.2 | 1.2 | 1 |
 | 6: row-level security, offline copies | 1.1 | 1.2 | 1.2 | 1 |
+| 7: 64-bit integers, overflow, depth | 1.4 | 1.6 | 1.9 | 1 |

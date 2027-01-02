@@ -492,7 +492,7 @@ pub fn matching_slots(ctx: &mut Ctx, cat: &Catalog, s: &PSelect) -> Vec<int> {
 /// smallest or largest.
 pub struct Acc {
     pub count: int,
-    pub sum: int,
+    pub sum: long,
     pub best: Value,
 }
 
@@ -509,18 +509,26 @@ pub fn better(fun: Fun, v: &Value, best: &Value) -> bool {
     }
 }
 
-/// Adds a value that is not NULL.
-pub fn accumulate(acc: &mut Acc, fun: Fun, v: &Value) {
+/// `total` with `n` added (`Op::Add`) or taken away (`Op::Sub`), or `overflow`.
+pub fn total(op: Op, total: long, n: &Value) -> Result<long, string> {
+    let r = functions::arithmetic(op, &Value::Int(total), n)?;
+    match r {
+        Value::Int(t) => Ok(t),
+        _ => Ok(total),
+    }
+}
+
+/// Adds a value that is not NULL; `overflow` when the sum leaves the range.
+pub fn accumulate(acc: &mut Acc, fun: Fun, v: &Value) -> Result<bool, string> {
     acc.count += 1;
     if fun == Fun::Min || fun == Fun::Max {
         if acc.count == 1 || better(fun, v, &acc.best) {
             acc.best = v.clone();
         }
     } else if fun != Fun::Count {
-        if let Value::Int(n) = v {
-            acc.sum += *n;
-        }
+        acc.sum = total(Op::Add, acc.sum, v)?;
     }
+    Ok(true)
 }
 
 pub fn finish(acc: &Acc, fun: Fun) -> Value {
@@ -569,7 +577,9 @@ fn grouped(ctx: &mut Ctx, cat: &Catalog, s: &PSelect, rows: &Vec<Row>) -> Vec<Ro
             if value::is_null(&v) || (agg.distinct && !seen[a].insert(&value::row(vec![Value::Int(g), v.clone()]))) {
                 continue;
             }
-            accumulate(&mut accs[g as usize * s.aggs.len() + a], agg.fun, &v);
+            if let Err(kind) = accumulate(&mut accs[g as usize * s.aggs.len() + a], agg.fun, &v) {
+                ctx.fail(&kind);
+            }
         }
     }
     let mut out: Vec<Row> = Vec::with_capacity(groups.len());

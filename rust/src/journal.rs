@@ -170,8 +170,8 @@ fn value(bytes: &[u8], at: &mut usize) -> Option<Value> {
         b'N' => Some(Value::Null),
         b'I' => {
             let negative = expect(bytes, at, b'-').is_some();
-            let n = number(bytes, at)? as i64;
-            Some(Value::Int(if negative { -n } else { n }))
+            let n = number(bytes, at)? as i128;
+            Some(Value::Int(i64::try_from(if negative { -n } else { n }).ok()?))
         }
         b'T' => {
             let length = number(bytes, at)? as usize;

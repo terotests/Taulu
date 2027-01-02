@@ -182,9 +182,9 @@ fn the_example_prints_what_it_should() {
 
 #[test]
 fn deep_and_long_expressions_work() {
-    let deep = format!("SELECT {}1{} d;", "(".repeat(300), " + 1)".repeat(300));
-    let long = format!("SELECT 1{} d;", " + 1".repeat(1000));
-    assert_eq!(run(&format!("{}{}", deep, long)), "d\n301\n(1 rows)\nd\n1001\n(1 rows)\n");
+    let deep = format!("SELECT {}1{} d;", "(".repeat(190), " + 1)".repeat(190));
+    let long = format!("SELECT 1{} d;", " + 1".repeat(390));
+    assert_eq!(run(&format!("{}{}", deep, long)), "d\n191\n(1 rows)\nd\n391\n(1 rows)\n");
 }
 
 #[test]
@@ -571,4 +571,72 @@ fn a_view_whose_table_was_dropped_is_still_in_the_copy() {
     let (server, copy) = with_copy("engine-view");
     on_file("CREATE TABLE gone (a INT); CREATE VIEW g AS SELECT a FROM gone; DROP TABLE gone;", &server);
     assert_eq!(on_file(&format!("SYNC '{}'; SELECT * FROM g; SELECT n FROM w;", server), &copy), "pushed 0 rejected 0\nerror: table\nn\n1\n(1 rows)\n");
+}
+
+// ---- 64-bit integers, overflow and nesting depth
+
+#[test]
+fn an_overflow_is_printed_as_an_error() {
+    assert_eq!(run("SELECT 9223372036854775807 + 1; SELECT 9223372036854775808; SELECT 1 AS a;"), "error: overflow\nerror: overflow\na\n1\n(1 rows)\n");
+}
+
+#[test]
+fn an_update_that_overflows_changes_nothing() {
+    assert_eq!(last("UPDATE t SET a = 9223372036854775807 WHERE id = 1; UPDATE t SET a = a + id; SELECT a FROM t ORDER BY id;"), "a 9223372036854775807 NULL (2 rows)");
+}
+
+#[test]
+fn an_insert_that_overflows_stores_no_row() {
+    assert_eq!(last("INSERT INTO t (id) VALUES (3), (9223372036854775807 * 2); SELECT COUNT(*) FROM t;"), "? 2 (1 rows)");
+}
+
+#[test]
+fn a_delete_that_overflows_removes_nothing() {
+    assert_eq!(last("DELETE FROM t WHERE id * 9223372036854775807 > 0; SELECT COUNT(*) FROM t;"), "? 2 (1 rows)");
+}
+
+#[test]
+fn an_overflow_does_not_end_the_transaction() {
+    assert_eq!(last("BEGIN; UPDATE t SET a = 1 WHERE id = 1; UPDATE t SET a = 9223372036854775807 * id; ROLLBACK; SELECT a FROM t WHERE id = 1;"), "a 10 (1 rows)");
+}
+
+#[test]
+fn the_smallest_int_may_be_a_default() {
+    assert_eq!(run("CREATE TABLE d (k INT, a INT DEFAULT -9223372036854775808); INSERT INTO d (k) VALUES (1); SELECT a FROM d; SELECT a - 1 FROM d;"), "ok\ninserted 1\na\n-9223372036854775808\n(1 rows)\nerror: overflow\n");
+}
+
+#[test]
+fn the_file_keeps_64_bit_integers_exactly() {
+    let path = scratch("ints");
+    on_file("CREATE TABLE f (a INT); INSERT INTO f VALUES (9223372036854775807), (-9223372036854775808), (9007199254740993);", &path);
+    assert_eq!(on_file("SELECT a FROM f ORDER BY a;", &path), "a\n-9223372036854775808\n9007199254740993\n9223372036854775807\n(3 rows)\n");
+}
+
+/// What the script prints, run on a stack as large as the release build's:
+/// the frames of a test build are many times larger.
+fn run_deep(script: string) -> string {
+    std::thread::Builder::new().stack_size(256 << 20).spawn(move || run(&script)).unwrap().join().unwrap()
+}
+
+fn deep(n: usize, pre: &str, mid: &str, post: &str) -> string {
+    format!("{}{}{}", pre.repeat(n), mid, post.repeat(n))
+}
+
+#[test]
+fn four_hundred_levels_run_in_every_step() {
+    let script = format!(
+        "CREATE TABLE n (v INT); INSERT INTO n VALUES ({}); SELECT {} AS a, {} AS b, {} AS c FROM n; UPDATE n SET v = {};",
+        deep(400, "ABS(", "-1", ")"),
+        deep(400, "(SELECT ", "v", ")"),
+        deep(400, "CASE WHEN 1 THEN ", "v", " END"),
+        deep(400, "EXISTS (SELECT ", "v", ")"),
+        deep(400, "(SELECT ", "v + 1", ")")
+    );
+    assert_eq!(run_deep(script), "ok\ninserted 1\na|b|c\n1|1|1\n(1 rows)\nupdated 1\n");
+}
+
+#[test]
+fn a_statement_deeper_than_the_limit_is_a_syntax_error_and_the_next_one_runs() {
+    let script = format!("SELECT {}; SELECT 1{}; SELECT 1 AS a;", deep(600, "(SELECT ", "1", ")"), " + 1".repeat(20000));
+    assert_eq!(run_deep(script), "error: syntax\nerror: syntax\na\n1\n(1 rows)\n");
 }

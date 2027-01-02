@@ -3,8 +3,16 @@ use ranger::prelude::*;
 use crate::functions::*;
 use crate::value::{show, text, Op, Value};
 
-fn int(op: Op, a: int, b: int) -> string {
-    show(&arithmetic(op, &Value::Int(a), &Value::Int(b)))
+fn int(op: Op, a: long, b: long) -> string {
+    shown(arithmetic(op, &Value::Int(a), &Value::Int(b)))
+}
+
+/// The value, or `error: kind`.
+fn shown(r: Result<Value, string>) -> string {
+    match r {
+        Ok(v) => show(&v),
+        Err(kind) => format!("error: {}", kind),
+    }
 }
 
 fn compared(op: Op) -> string {
@@ -19,7 +27,7 @@ fn fits(s: &str, pattern: &str) -> string {
     show(&like(&text(s), &text(pattern)))
 }
 
-fn part(s: &str, start: int, len: int) -> string {
+fn part(s: &str, start: long, len: long) -> string {
     show(&substr(&text(s), &Value::Int(start), &Value::Int(len)))
 }
 
@@ -50,7 +58,7 @@ fn modulo_by_zero_gives_null() {
 
 #[test]
 fn arithmetic_with_null_gives_null() {
-    assert_eq!(show(&arithmetic(Op::Mul, &Value::Int(0), &Value::Null)), "NULL");
+    assert_eq!(shown(arithmetic(Op::Mul, &Value::Int(0), &Value::Null)), "NULL");
 }
 
 #[test]
@@ -75,12 +83,12 @@ fn comparing_null_with_null_gives_null() {
 
 #[test]
 fn negate_changes_the_sign() {
-    assert_eq!(show(&negate(&Value::Int(-4))), "4");
+    assert_eq!(shown(negate(&Value::Int(-4))), "4");
 }
 
 #[test]
 fn abs_drops_the_sign() {
-    assert_eq!((show(&abs(&Value::Int(-4))), show(&abs(&Value::Int(4)))), ("4".to_string(), "4".to_string()));
+    assert_eq!((shown(abs(&Value::Int(-4))), shown(abs(&Value::Int(4)))), ("4".to_string(), "4".to_string()));
 }
 
 #[test]
@@ -116,7 +124,7 @@ fn substr_of_no_length_is_empty() {
 #[test]
 fn functions_of_null_give_null() {
     let n = Value::Null;
-    let got = format!("{} {} {} {} {}", show(&length(&n)), show(&upper(&n)), show(&lower(&n)), show(&abs(&n)), show(&negate(&n)));
+    let got = format!("{} {} {} {} {}", show(&length(&n)), show(&upper(&n)), show(&lower(&n)), shown(abs(&n)), shown(negate(&n)));
     assert_eq!(got, "NULL NULL NULL NULL NULL");
 }
 
@@ -202,4 +210,88 @@ fn like_does_not_fold_other_than_ascii_letters() {
 #[test]
 fn like_percent_runs_over_long_characters() {
     assert_eq!(fits("x€😀y", "x%y"), "1");
+}
+
+// ---- 64-bit integers and overflow
+
+const MAX: &str = "9223372036854775807";
+const MIN: &str = "-9223372036854775808";
+
+fn max() -> long {
+    crate::value::largest()
+}
+
+fn min() -> long {
+    crate::value::smallest()
+}
+
+#[test]
+fn results_past_32_and_53_bits_are_exact() {
+    let big: long = 9007199254740993;
+    let got = vec![int(Op::Add, 2147483647, 1), int(Op::Mul, 65536, 65536), int(Op::Mul, big, 3), int(Op::Div, big, 7), int(Op::Mod, big, 10)];
+    assert_eq!(got.join(" "), "2147483648 4294967296 27021597764222979 1286742750677284 3");
+}
+
+#[test]
+fn results_at_the_ends_of_the_range_fit() {
+    let got = vec![int(Op::Sub, max(), 1), int(Op::Sub, -max(), 1), int(Op::Mul, 4611686018427387904, -2), int(Op::Mul, 3037000499, 3037000499), int(Op::Add, max(), min())];
+    assert_eq!(got.join(" "), format!("9223372036854775806 {} {} 9223372030926249001 -1", MIN, MIN));
+}
+
+#[test]
+fn a_sum_past_the_range_overflows() {
+    assert_eq!((int(Op::Add, max(), 1), int(Op::Add, min(), -1)), ("error: overflow".to_string(), "error: overflow".to_string()));
+}
+
+#[test]
+fn a_difference_past_the_range_overflows() {
+    assert_eq!((int(Op::Sub, min(), 1), int(Op::Sub, max(), -1), int(Op::Sub, 0, min())), ("error: overflow".to_string(), "error: overflow".to_string(), "error: overflow".to_string()));
+}
+
+#[test]
+fn a_product_past_the_range_overflows_with_any_signs() {
+    let got = vec![int(Op::Mul, 4611686018427387904, 2), int(Op::Mul, 3037000500, 3037000500), int(Op::Mul, -4611686018427387905, 2), int(Op::Mul, 2, -4611686018427387905), int(Op::Mul, -3037000500, -3037000500), int(Op::Mul, min(), -1), int(Op::Mul, -1, min())];
+    assert_eq!(got, vec!["error: overflow"; 7]);
+}
+
+#[test]
+fn the_smallest_int_divided_by_minus_one_overflows() {
+    assert_eq!(int(Op::Div, min(), -1), "error: overflow");
+}
+
+#[test]
+fn the_smallest_int_modulo_minus_one_is_zero() {
+    assert_eq!((int(Op::Mod, min(), -1), int(Op::Mod, max(), 1)), ("0".to_string(), "0".to_string()));
+}
+
+#[test]
+fn the_smallest_int_has_no_negation_nor_absolute_value() {
+    let m = Value::Int(min());
+    assert_eq!((shown(negate(&m)), shown(abs(&m))), ("error: overflow".to_string(), "error: overflow".to_string()));
+}
+
+#[test]
+fn the_largest_int_negates_and_keeps_its_absolute_value() {
+    let m = Value::Int(max());
+    assert_eq!((shown(negate(&m)), shown(abs(&Value::Int(-max())))), ("-9223372036854775807".to_string(), MAX.to_string()));
+}
+
+#[test]
+fn an_overflow_through_unary_is_an_error() {
+    assert_eq!(shown(unary(Op::Neg, &Value::Int(min()))), "error: overflow");
+}
+
+#[test]
+fn substr_takes_any_length() {
+    assert_eq!(part("abc", 2, max()), "bc");
+}
+
+#[test]
+fn substr_from_any_start_past_the_end_is_empty() {
+    assert_eq!((part("abc", max(), 1), part("äö", 3, max())), ("".to_string(), "".to_string()));
+}
+
+#[test]
+fn substr_from_the_smallest_start_counts_from_the_first() {
+    assert_eq!(part("abc", min(), max()), "abc");
 }

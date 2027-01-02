@@ -13,14 +13,15 @@ Statements end with `;`. White space and newlines separate tokens; `--` starts
 a comment that runs to the end of the line. Keywords, function, table, column
 and alias names are case-insensitive. Names are `[A-Za-z_][A-Za-z0-9_]*` and
 never a keyword. Keywords are the capitalised words of this document other than
-function names and error kinds; no name is the name of a function either. Literals: non-negative integers, `'text'` (`''` inside is one
+function names and error kinds; no name is the name of a function either. Literals: non-negative integers
+(leading zeros allowed; [Integers](#integers) for the largest), `'text'` (`''` inside is one
 quote; a text may contain `;` and `--`), `NULL`. Names and keywords are ASCII; texts are UTF-8 ([Text](#text)). Empty
 statements are ignored and print nothing.
 
 ## Types
 
-`INT` and `TEXT`; any value may be NULL. All integer results stay within
-32 bits. Every expression has a static type: INT, TEXT, or untyped (the literal
+`INT` and `TEXT`; any value may be NULL. An INT is a signed 64-bit integer
+([Integers](#integers)). Every expression has a static type: INT, TEXT, or untyped (the literal
 `NULL`, and expressions all of whose possible results are it), which fits
 everywhere. Comparisons and logic give INT: 1 true, 0 false, NULL unknown.
 There is no implicit conversion except in `||`.
@@ -564,13 +565,43 @@ Besides the ops of [The file](#the-file) there are:
 - Applying the `Q` of a CREATE VIEW checks nothing: on the server the table of a view may
   have been dropped after the view was made.
 
+## Integers
+
+An INT is a signed 64-bit integer, −9223372036854775808 to 9223372036854775807, as SQLite's
+INTEGER. Every build keeps, compares, sorts, hashes, prints and stores the exact value.
+
+- A literal larger than 9223372036854775807 fails with `overflow`, except
+  `9223372036854775808` directly after a unary `-`. Reading the statement from left to
+  right, the parser prints the first problem it meets, `overflow` or `syntax`.
+- `+`, `-` (both forms), `*`, `/`, `%`, `ABS`, `SUM` and `AVG` give the exact result; outside the
+  range the statement fails with `overflow` and changes nothing (a failed statement does not end
+  a transaction). −9223372036854775808 / −1 and `ABS(-9223372036854775808)` overflow;
+  −9223372036854775808 % −1 is 0. `AVG` is the exact total divided by the count, truncated.
+- An expression overflows only when it is evaluated: VALUES rows, SET and WHERE of UPDATE and
+  DELETE for the rows they touch, WHERE, ON, items, ORDER BY keys, aggregate arguments and HAVING
+  of a query for the rows and groups they are asked about, a subquery when its value is needed.
+  CASE evaluates only the branch it takes and COALESCE stops at its first non-NULL argument.
+  Whether `AND` and `OR` evaluate their right side when the left side decides is not specified,
+  nor whether rows left out by LIMIT or OFFSET are evaluated.
+- Positions never overflow inside the engine: `SUBSTR('abc', 2, 9223372036854775807)` is `bc`,
+  and the largest LIMIT, OFFSET and window frame offsets work.
+
+### Nesting depth
+
+A statement nested up to 400 levels deep works in every build; one nested more than 500 levels
+deep fails with `syntax` before it runs, never with a crash or stack overflow. Between 401 and 500
+a build may do either. One level is a pair of parentheses, an operator with its operands, a
+function call, `CASE`, `IN`, `BETWEEN`, `LIKE`, `IS NULL`, a subquery, or a set operation in a
+chain. The depth is measured while parsing, so the limit protects binding and evaluation too.
+
 ## Errors
 
-A statement that fails prints `error: KIND` and changes nothing at all. All
-kinds but the last three are found before the statement runs, also when no row
-would reach the problem. A statement never has more than one kind of error.
+A statement that fails prints `error: KIND` and changes nothing at all. The kinds
+from `syntax` to `arity`, and `overflow` of a literal, are found before the statement runs,
+also when no row would reach the problem. A statement never has more than one kind of error.
 
-- `syntax`: not in this grammar. Skip to after the next `;`.
+- `syntax`: not in this grammar, or nested too deep ([Nesting depth](#nesting-depth)). Skip to
+  after the next `;`.
 - `table`: unknown table or `name.*`/`name.c` with an unknown name; CREATE of a
   name that exists; see also Views and Indexes.
 - `column`: unknown column, or an unqualified name that fits two sources of the
@@ -583,6 +614,7 @@ would reach the problem. A statement never has more than one kind of error.
   used as a value or after IN, or of arguments; ORDER BY position out of range.
 - `constraint`: NOT NULL, UNIQUE, PRIMARY KEY or a UNIQUE index violated.
 - `cardinality`: a subquery used as a value gave more than one row.
+- `overflow`: an integer literal or an evaluated INT result outside 64 bits ([Integers](#integers)).
 - `transaction`: BEGIN inside a transaction, COMMIT or ROLLBACK outside one.
 - `permission`: a statement the session's user may not run, or a new row that no policy allows
   ([Users and roles](#users-and-roles)).

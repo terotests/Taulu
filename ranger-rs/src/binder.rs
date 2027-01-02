@@ -50,6 +50,23 @@ struct BoundSelect {
     order: Vec<int>,
 }
 
+/// A literal with its type; NULL is untyped.
+fn literal(v: &Value) -> Typed {
+    let ty = match v {
+        Value::Null => Ty::Any,
+        Value::Int(_) => Ty::Int,
+        Value::Text(_) => Ty::Text,
+    };
+    typed(PExpr::Const(Constant { v: v.clone() }), ty)
+}
+
+/// The checked SELECTs of a query with its output columns and sort keys.
+struct BoundParts {
+    parts: Vec<PPart>,
+    cols: Vec<OutCol>,
+    order: Vec<int>,
+}
+
 /// `queries`, `sources` and `works` count the places a run needs. Scopes from
 /// `base` and WITH names from `cte_base` are visible. `low` is the lowest level
 /// whose columns the query being checked has used. `access` has the user whose
@@ -166,6 +183,25 @@ impl Binder {
         self.low = NO_LEVEL;
         let names = self.ctes.len();
         self.with(cat, q)?;
+        let bound = self.parts(cat, q)?;
+        let mut desc: Vec<bool> = Vec::new();
+        for k in q.order.iter() {
+            desc.push(k.desc);
+        }
+        self.ctes.truncate(names);
+        let correlated = self.low < level;
+        if !correlated || low < self.low {
+            self.low = low;
+        }
+        self.queries += 1;
+        Ok(PQuery { id: self.queries - 1, correlated: correlated, isolated: false, recursive: false, work: 0, cols: bound.cols, parts: bound.parts, order: bound.order, desc: desc, limit: q.limit, offset: q.offset })
+    }
+
+    /// The SELECTs of a query and the set operations between them. Nested
+    /// queries recurse through `query`, `select` and `expr`, so each of them
+    /// leaves its work to smaller functions like this one: a stack that is
+    /// small by default (JavaScript's) must hold `parser::MAX_DEPTH` levels.
+    fn parts(&mut self, cat: &Catalog, q: &Query) -> Result<BoundParts, string> {
         let mut parts: Vec<PPart> = Vec::new();
         let none: Vec<OrderKey> = vec![];
         let single = q.parts.len() == 1;
@@ -187,17 +223,7 @@ impl Binder {
                 order.push(i);
             }
         }
-        let mut desc: Vec<bool> = Vec::new();
-        for k in q.order.iter() {
-            desc.push(k.desc);
-        }
-        self.ctes.truncate(names);
-        let correlated = self.low < level;
-        if !correlated || low < self.low {
-            self.low = low;
-        }
-        self.queries += 1;
-        Ok(PQuery { id: self.queries - 1, correlated: correlated, isolated: false, recursive: false, work: 0, cols: cols, parts: parts, order: order, desc: desc, limit: q.limit, offset: q.offset })
+        Ok(BoundParts { parts: parts, cols: cols, order: order })
     }
 
     /// The columns of a set operation so far take in those of the next SELECT.
@@ -365,6 +391,18 @@ impl Binder {
         }
         self.scopes[top].agg_ok = grouped;
         self.scopes[top].win_ok = true;
+        let cols = self.items(cat, s, &mut sel)?;
+        let keys = self.sort_keys(cat, s, order, &cols, &mut sel)?;
+        sel.distinct = s.distinct;
+        if let Some(scope) = self.scopes.pop() {
+            sel.aggs = scope.aggs;
+            sel.windows = scope.windows;
+        }
+        Ok(BoundSelect { select: sel, cols: cols, order: keys })
+    }
+
+    /// The items of a SELECT go to `sel`; their output columns.
+    fn items(&mut self, cat: &Catalog, s: &Select, sel: &mut PSelect) -> Result<Vec<OutCol>, string> {
         let mut cols: Vec<OutCol> = Vec::new();
         for item in s.items.iter() {
             match item {
@@ -372,10 +410,10 @@ impl Binder {
                     if s.sources.len() == 0 {
                         return Err(fail("syntax"));
                     }
-                    self.star("", &mut sel, &mut cols)?;
+                    self.star("", sel, &mut cols)?;
                 }
                 Item::TableStar(t) => {
-                    self.star(t, &mut sel, &mut cols)?;
+                    self.star(t, sel, &mut cols)?;
                 }
                 Item::Value(v) => {
                     let t = self.expr(cat, &v.e)?;
@@ -391,9 +429,14 @@ impl Binder {
                 }
             }
         }
+        Ok(cols)
+    }
+
+    /// The sort keys as positions in the items; an expression is added behind them.
+    fn sort_keys(&mut self, cat: &Catalog, s: &Select, order: &Vec<OrderKey>, cols: &Vec<OutCol>, sel: &mut PSelect) -> Result<Vec<int>, string> {
         let mut keys: Vec<int> = Vec::new();
         for k in order.iter() {
-            let out = output_key(k, &cols)?;
+            let out = output_key(k, cols)?;
             if out >= 0 {
                 keys.push(out);
             } else if s.distinct {
@@ -404,12 +447,7 @@ impl Binder {
                 sel.items.push(t.e);
             }
         }
-        sel.distinct = s.distinct;
-        if let Some(scope) = self.scopes.pop() {
-            sel.aggs = scope.aggs;
-            sel.windows = scope.windows;
-        }
-        Ok(BoundSelect { select: sel, cols: cols, order: keys })
+        Ok(keys)
     }
 
     /// Decides whether the SELECT is grouped and by what; the scope follows.
@@ -509,58 +547,62 @@ impl Binder {
 
     // ---- expressions
 
+    /// Only dispatches, see `parts`.
     pub fn expr(&mut self, cat: &Catalog, e: &Expr) -> Result<Typed, string> {
         match e {
-            Expr::Lit(l) => {
-                let ty = match &l.v {
-                    Value::Null => Ty::Any,
-                    Value::Int(_) => Ty::Int,
-                    Value::Text(_) => Ty::Text,
-                };
-                Ok(typed(PExpr::Const(Constant { v: l.v.clone() }), ty))
-            }
+            Expr::Lit(l) => Ok(literal(&l.v)),
             Expr::Column(c) => self.column(c),
             Expr::User => Ok(typed(PExpr::Const(Constant { v: value::text(&self.access.user) }), Ty::Text)),
-            Expr::Call(c) => {
-                let args = self.expr_list(cat, &c.args)?;
-                let ty = call_type(c.op, &args)?;
-                Ok(typed(PExpr::Call(PCall { op: c.op, args: exprs(args) }), ty))
-            }
-            Expr::Chain(c) => {
-                let first = self.expr(cat, &c.first)?;
-                unify(first.ty, Ty::Int)?;
-                let mut steps: Vec<PStep> = Vec::new();
-                for s in c.steps.iter() {
-                    let t = self.expr(cat, &s.e)?;
-                    unify(t.ty, Ty::Int)?;
-                    steps.push(PStep { op: s.op, e: t.e });
-                }
-                Ok(typed(PExpr::Chain(PChain { first: Box::new(first.e), steps: steps }), Ty::Int))
-            }
-            Expr::Scalar(q) => {
-                let plan = self.query(cat, q)?;
-                if plan.cols.len() != 1 {
-                    return Err(fail("arity"));
-                }
-                let ty = plan.cols[0].ty;
-                Ok(typed(PExpr::Scalar(Box::new(plan)), ty))
-            }
-            Expr::Exists(q) => {
-                let plan = self.query(cat, q)?;
-                Ok(typed(PExpr::Exists(Box::new(plan)), Ty::Int))
-            }
-            Expr::InQuery(q) => {
-                let x = self.expr(cat, &q.x)?;
-                let plan = self.query(cat, &q.query)?;
-                if plan.cols.len() != 1 {
-                    return Err(fail("arity"));
-                }
-                unify(x.ty, plan.cols[0].ty)?;
-                Ok(typed(PExpr::InQuery(PInQuery { x: Box::new(x.e), query: Box::new(plan) }), Ty::Int))
-            }
+            Expr::Call(c) => self.call(cat, c),
+            Expr::Chain(c) => self.chain(cat, c),
+            Expr::Scalar(q) => self.scalar(cat, q),
+            Expr::Exists(q) => self.exists(cat, q),
+            Expr::InQuery(q) => self.in_query(cat, q),
             Expr::Agg(a) => self.aggregate(cat, a),
             Expr::Window(w) => self.window(cat, w),
         }
+    }
+
+    fn call(&mut self, cat: &Catalog, c: &Call) -> Result<Typed, string> {
+        let args = self.expr_list(cat, &c.args)?;
+        let ty = call_type(c.op, &args)?;
+        Ok(typed(PExpr::Call(PCall { op: c.op, args: exprs(args) }), ty))
+    }
+
+    fn chain(&mut self, cat: &Catalog, c: &Chain) -> Result<Typed, string> {
+        let first = self.expr(cat, &c.first)?;
+        unify(first.ty, Ty::Int)?;
+        let mut steps: Vec<PStep> = Vec::new();
+        for s in c.steps.iter() {
+            let t = self.expr(cat, &s.e)?;
+            unify(t.ty, Ty::Int)?;
+            steps.push(PStep { op: s.op, e: t.e });
+        }
+        Ok(typed(PExpr::Chain(PChain { first: Box::new(first.e), steps: steps }), Ty::Int))
+    }
+
+    fn scalar(&mut self, cat: &Catalog, q: &Query) -> Result<Typed, string> {
+        let plan = self.query(cat, q)?;
+        if plan.cols.len() != 1 {
+            return Err(fail("arity"));
+        }
+        let ty = plan.cols[0].ty;
+        Ok(typed(PExpr::Scalar(Box::new(plan)), ty))
+    }
+
+    fn exists(&mut self, cat: &Catalog, q: &Query) -> Result<Typed, string> {
+        let plan = self.query(cat, q)?;
+        Ok(typed(PExpr::Exists(Box::new(plan)), Ty::Int))
+    }
+
+    fn in_query(&mut self, cat: &Catalog, q: &InQuery) -> Result<Typed, string> {
+        let x = self.expr(cat, &q.x)?;
+        let plan = self.query(cat, &q.query)?;
+        if plan.cols.len() != 1 {
+            return Err(fail("arity"));
+        }
+        unify(x.ty, plan.cols[0].ty)?;
+        Ok(typed(PExpr::InQuery(PInQuery { x: Box::new(x.e), query: Box::new(plan) }), Ty::Int))
     }
 
     fn expr_list(&mut self, cat: &Catalog, list: &Vec<Expr>) -> Result<Vec<Typed>, string> {

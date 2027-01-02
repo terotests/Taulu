@@ -10,11 +10,20 @@ operators {
       * ("")
     }
   }
+  ; Lets a statement nested as deep as the parser allows (Parser.deepest) be
+  ; bound and run where the target counts calls in a small limit of its own.
+  deep_calls _:void () {
+    templates {
+      python ("import sys; sys.setrecursionlimit(50000)")
+      * ("")
+    }
+  }
 }
 
 class Main {
   sfn main:void () {
     utf8_output
+    deep_calls
     def script@(optional):string (read_file "." "input.sql")
     if (null? script) {
       print "input.sql cannot be read"

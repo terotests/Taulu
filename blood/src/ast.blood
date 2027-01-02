@@ -114,3 +114,85 @@ pub enum Statement {
     Rollback
     Select(Query)
 }
+
+/// The scalar function of a name.
+pub fn scalar_func(w: str) -> Option<Func> {
+    match w {
+        "length" => .Some(.Length)
+        "upper" => .Some(.Upper)
+        "lower" => .Some(.Lower)
+        "substr" => .Some(.Substr)
+        "abs" => .Some(.Abs)
+        "coalesce" => .Some(.Coalesce)
+        "nullif" => .Some(.Nullif)
+        _ => .None
+    }
+}
+
+/// The aggregate or window function of a name.
+pub fn agg_func(w: str) -> Option<Agg> {
+    match w {
+        "count" => .Some(.Count)
+        "sum" => .Some(.Sum)
+        "avg" => .Some(.Avg)
+        "min" => .Some(.Min)
+        "max" => .Some(.Max)
+        "row_number" => .Some(.RowNumber)
+        "rank" => .Some(.Rank)
+        "dense_rank" => .Some(.DenseRank)
+        "ntile" => .Some(.Ntile)
+        "lag" => .Some(.Lag)
+        "lead" => .Some(.Lead)
+        "first_value" => .Some(.FirstValue)
+        "last_value" => .Some(.LastValue)
+        _ => .None
+    }
+}
+
+priv fn count_in(list: Vec<Ex>, windows: bool) -> u64 {
+    let n: u64 = 0
+    for e in list { n += count_aggregates(e, windows) }
+    n
+}
+
+/// How many aggregates `e` has outside its subqueries; `windows` counts the window functions too.
+pub fn count_aggregates(e: Ex, windows: bool) -> u64 {
+    match e {
+        .Lit(_) | .CurrentUser | .Col { .. } | .Scalar(_) | .Exists(_) => 0
+        .Neg(a) | .Not(a) | .IsNull(a) => count_aggregates(a, windows)
+        .Bin { a, b, .. } => count_aggregates(a, windows) + count_aggregates(b, windows)
+        .InList { e: a, list } => count_aggregates(a, windows) + count_in(list, windows)
+        .InQuery { e: a, .. } => count_aggregates(a, windows)
+        .Between { e: a, lo, hi } => count_aggregates(a, windows) + count_aggregates(lo, windows) + count_aggregates(hi, windows)
+        .Case { subject, whens, other } => {
+            let n = count_in(subject, windows) + count_in(other, windows)
+            for w in whens { n += count_aggregates(w.cond, windows) + count_aggregates(w.result, windows) }
+            n
+        }
+        .Call { args, .. } => count_in(args, windows)
+        .Aggregate(call) => 1 + count_in(call.args, windows)
+        .Window { call, over } => {
+            let n = count_in(call.args, windows) + count_in(over.partition, windows)
+            for k in over.order { n += count_aggregates(k.e, windows) }
+            if windows { n + 1 } else { n }
+        }
+    }
+}
+
+priv fn any_subquery(list: Vec<Ex>) -> bool { list.any { e => has_subquery(e) } }
+
+/// Whether a query stands anywhere in `e`.
+pub fn has_subquery(e: Ex) -> bool {
+    match e {
+        .Lit(_) | .CurrentUser | .Col { .. } => false
+        .Scalar(_) | .Exists(_) | .InQuery { .. } => true
+        .Neg(a) | .Not(a) | .IsNull(a) => has_subquery(a)
+        .Bin { a, b, .. } => has_subquery(a) || has_subquery(b)
+        .InList { e: a, list } => has_subquery(a) || any_subquery(list)
+        .Between { e: a, lo, hi } => has_subquery(a) || has_subquery(lo) || has_subquery(hi)
+        .Case { subject, whens, other } => any_subquery(subject) || any_subquery(other) || whens.any({ w => has_subquery(w.cond) || has_subquery(w.result) })
+        .Call { args, .. } => any_subquery(args)
+        .Aggregate(call) => any_subquery(call.args)
+        .Window { call, over } => any_subquery(call.args) || any_subquery(over.partition) || over.order.any({ k => has_subquery(k.e) })
+    }
+}

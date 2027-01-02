@@ -249,3 +249,8 @@ case!(open_existing_needs_a_database, {
     (Journal::open_existing(&none).err(), Journal::open_existing(&other).err(), std::fs::read(&other).unwrap().len())
 }, (Some(Error::Storage), Some(Error::Storage), 0));
 case!(a_file_with_only_the_header_is_empty, { let mut j = Journal::open(&path("empty")).unwrap(); let before = j.is_empty(); j.commit(&[Op::Push(1, 1)]).unwrap(); (before, j.is_empty()) }, (true, false));
+
+// 64-bit integers
+case!(the_ends_of_the_int_range_are_written_exactly, payload_text(&[add(&[int(i64::MIN), int(i64::MAX)])]), "+ t I-9223372036854775808 I9223372036854775807\n");
+case!(the_ends_of_the_int_range_read_back, round_trip(vec![add(&[int(i64::MIN), int(i64::MAX), int(9007199254740993), int(-2147483649)])]), true);
+case!(an_int_outside_the_range_is_storage, (ops(b"+ t I9223372036854775808\n"), ops(b"+ t I-9223372036854775809\n")), (Err(Error::Storage), Err(Error::Storage)));

@@ -140,7 +140,9 @@ def fuzz(seed):
         hidden[t] = g.q(f'SELECT * FROM {t} WHERE NOT ({q(conds)})')
         g.db.execute(f'DELETE FROM {t} WHERE NOT ({q(conds)})')
         if g.q(f'SELECT * FROM {t} WHERE NOT ({q(write)})'): frozen.add(t)
-    while len(g.out) < 25:
+    tries = 0
+    while len(g.out) < 25 and tries < 400:  # sel gives up after 50 queries that cannot be used (big numbers)
+        tries += 1
         try:
             if r.random() < .8: g.sel()
             else:

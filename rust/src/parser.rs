@@ -7,6 +7,10 @@ use std::rc::Rc;
 
 type Parsed<T> = Result<T, Error>;
 
+/// How deep a statement may be nested: deeper is a `syntax` error, found while
+/// parsing, so that no later step (binding, evaluating) recurses deeper either.
+pub const MAX_DEPTH: usize = 450;
+
 pub struct Parser {
     script: String,
     tokens: Vec<Token>,
@@ -17,12 +21,30 @@ pub struct Parser {
     end: usize,
     /// The index of the first token of the current statement.
     start: usize,
+    /// How many nested constructs the parser is inside of now.
+    depth: usize,
+    /// The height of the expression parsed last: 0 for a literal or a column, one
+    /// more than its highest part for everything else.
+    height: usize,
+    /// The greatest height of the expressions built in the current nested
+    /// construct (a call, a subquery, ...).
+    seen: usize,
 }
 
 impl Parser {
     pub fn new(script: &str) -> Parser {
         let (tokens, spans) = located(script);
-        Parser { script: script.to_string(), tokens, spans, at: 0, end: 0, start: 0 }
+        Parser {
+            script: script.to_string(),
+            tokens,
+            spans,
+            at: 0,
+            end: 0,
+            start: 0,
+            depth: 0,
+            height: 0,
+            seen: 0,
+        }
     }
 
     /// The text of the last statement, from its first token to its last.
@@ -58,6 +80,7 @@ impl Parser {
             }
             self.at += 1;
         }
+        (self.depth, self.height, self.seen) = (0, 0, 0);
         let result = self.statement().and_then(|s| {
             if self.at == self.end { Ok(s) } else { Err(Error::Syntax) }
         });
@@ -122,8 +145,57 @@ impl Parser {
                 self.at += 1;
                 Ok(i)
             }
+            Some(Token::Big(_)) => Err(Error::Overflow),
             _ => Err(Error::Syntax),
         }
+    }
+
+    /// After a unary `-`: whether the literal 9223372036854775808 follows, which
+    /// is then taken as the smallest INT.
+    fn smallest(&mut self) -> bool {
+        let found = self.peek() == Some(&Token::Big(true));
+        self.at += found as usize;
+        found
+    }
+
+    // Nesting
+
+    /// Goes one construct deeper; `syntax` past the limit.
+    fn enter(&mut self) -> Parsed<()> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH { Err(Error::Syntax) } else { Ok(()) }
+    }
+
+    fn leave(&mut self) {
+        self.depth -= 1;
+    }
+
+    /// An expression of this height is built; `syntax` when it is too high.
+    fn built(&mut self, height: usize) -> Parsed<()> {
+        if height > MAX_DEPTH {
+            return Err(Error::Syntax);
+        }
+        self.height = height;
+        self.seen = self.seen.max(height);
+        Ok(())
+    }
+
+    /// Parses a nested construct; gives it with the greatest height of the
+    /// expressions in it.
+    fn nested<T>(&mut self, inner: impl FnOnce(&mut Parser) -> Parsed<T>) -> Parsed<(T, usize)> {
+        self.enter()?;
+        let outer = std::mem::replace(&mut self.seen, 0);
+        let parsed = inner(self)?;
+        let height = std::mem::replace(&mut self.seen, outer);
+        self.leave();
+        Ok((parsed, height))
+    }
+
+    /// A nested construct that is one level above what is in it.
+    fn level<T>(&mut self, inner: impl FnOnce(&mut Parser) -> Parsed<T>) -> Parsed<T> {
+        let (parsed, height) = self.nested(inner)?;
+        self.built(height + 1)?;
+        Ok(parsed)
     }
 
     /// One or more, separated by commas.
@@ -223,7 +295,7 @@ impl Parser {
                 self.need_key("USER")?;
                 Ok(Statement::SetUser(self.name()?))
             }
-            "SYNC" => match self.literal() {
+            "SYNC" => match self.literal()? {
                 Some(Value::Text(path)) => Ok(Statement::Sync(path.to_string())),
                 _ => Err(Error::Syntax),
             },
@@ -279,7 +351,11 @@ impl Parser {
                 def.unique = true;
             } else if self.key("DEFAULT") {
                 let minus = self.sym("-");
-                def.default = Some((self.literal().ok_or(Error::Syntax)?, minus));
+                def.default = Some(if minus && self.smallest() {
+                    (Value::Int(i64::MIN), false)
+                } else {
+                    (self.literal()?.ok_or(Error::Syntax)?, minus)
+                });
             } else {
                 return Ok(def);
             }
@@ -319,13 +395,13 @@ impl Parser {
                 let columns = p.name_list()?;
                 p.need_key("AS")?;
                 p.need_sym("(")?;
-                let query = p.query()?;
+                let query = p.level(Parser::query)?;
                 p.need_sym(")")?;
                 Ok(With { name, columns, query })
             })?;
         }
         let first = self.select()?;
-        let mut rest = Vec::new();
+        let mut rest: Vec<(SetOp, Select)> = Vec::new();
         loop {
             let op = if self.key("UNION") {
                 if self.key("ALL") { SetOp::UnionAll } else { SetOp::Union }
@@ -336,8 +412,13 @@ impl Parser {
             } else {
                 break;
             };
+            // Each set operation is one level above the ones before it.
+            if rest.len() + 1 > MAX_DEPTH {
+                return Err(Error::Syntax);
+            }
             rest.push((op, self.select()?));
         }
+        self.built(self.seen + rest.len())?;
         let order = self.order_by()?;
         let (mut limit, mut offset) = (None, 0);
         if self.key("LIMIT") {
@@ -437,7 +518,7 @@ impl Parser {
 
     fn source(&mut self) -> Parsed<Source> {
         if self.sym("(") {
-            let query = Box::new(self.query()?);
+            let query = Box::new(self.level(Parser::query)?);
             self.need_sym(")")?;
             let alias = self.alias()?.ok_or(Error::Syntax)?;
             return Ok(Source::Query { query, alias });
@@ -451,7 +532,9 @@ impl Parser {
     pub fn expr(&mut self) -> Parsed<Expr> {
         let mut left = self.conjunction()?;
         while self.key("OR") {
+            let height = self.height;
             left = Expr::Or(Box::new(left), Box::new(self.conjunction()?));
+            self.built(height.max(self.height) + 1)?;
         }
         Ok(left)
     }
@@ -459,20 +542,27 @@ impl Parser {
     fn conjunction(&mut self) -> Parsed<Expr> {
         let mut left = self.negation()?;
         while self.key("AND") {
+            let height = self.height;
             left = Expr::And(Box::new(left), Box::new(self.negation()?));
+            self.built(height.max(self.height) + 1)?;
         }
         Ok(left)
     }
 
     fn negation(&mut self) -> Parsed<Expr> {
         if self.key("NOT") {
-            return Ok(Expr::Not(Box::new(self.negation()?)));
+            self.enter()?;
+            let inner = self.negation()?;
+            self.leave();
+            self.built(self.height + 1)?;
+            return Ok(Expr::Not(Box::new(inner)));
         }
         self.comparison()
     }
 
     fn comparison(&mut self) -> Parsed<Expr> {
         let left = self.binary(0)?;
+        let height = self.height;
         for (sym, op) in [
             ("=", BinOp::Eq),
             ("<>", BinOp::Ne),
@@ -482,31 +572,42 @@ impl Parser {
             (">=", BinOp::Ge),
         ] {
             if self.sym(sym) {
-                return Ok(Expr::Binary(op, Box::new(left), Box::new(self.binary(0)?)));
+                let right = self.binary(0)?;
+                self.built(height.max(self.height) + 1)?;
+                return Ok(Expr::Binary(op, Box::new(left), Box::new(right)));
             }
         }
         let left = Box::new(left);
         if self.key("IS") {
             let not = self.key("NOT");
             self.need_key("NULL")?;
+            self.built(height + 1)?;
             return Ok(Expr::IsNull(left, not));
         }
         let not = self.key("NOT");
         if self.key("IN") {
             self.need_sym("(")?;
-            let expr = if self.at_query() {
-                Expr::InQuery(left, Box::new(self.query()?), not)
-            } else {
-                Expr::InList(left, self.list(Parser::expr)?, not)
-            };
+            let (expr, inner) = self.nested(|p| {
+                Ok(if p.at_query() {
+                    Expr::InQuery(left, Box::new(p.query()?), not)
+                } else {
+                    Expr::InList(left, p.list(Parser::expr)?, not)
+                })
+            })?;
             self.need_sym(")")?;
+            self.built(height.max(inner) + 1)?;
             Ok(expr)
         } else if self.key("BETWEEN") {
             let low = Box::new(self.binary(0)?);
+            let low_height = self.height;
             self.need_key("AND")?;
-            Ok(Expr::Between(left, low, Box::new(self.binary(0)?), not))
+            let high = Box::new(self.binary(0)?);
+            self.built(height.max(low_height).max(self.height) + 1)?;
+            Ok(Expr::Between(left, low, high, not))
         } else if self.key("LIKE") {
-            Ok(Expr::Like(left, Box::new(self.binary(0)?), not))
+            let pattern = Box::new(self.binary(0)?);
+            self.built(height.max(self.height) + 1)?;
+            Ok(Expr::Like(left, pattern, not))
         } else if not {
             Err(Error::Syntax)
         } else {
@@ -527,14 +628,24 @@ impl Parser {
         let mut left = self.binary(level + 1)?;
         while let Some((_, op)) = LEVELS[level].iter().find(|(s, _)| self.is_sym_at(0, s)) {
             self.at += 1;
+            let height = self.height;
             left = Expr::Binary(*op, Box::new(left), Box::new(self.binary(level + 1)?));
+            self.built(height.max(self.height) + 1)?;
         }
         Ok(left)
     }
 
     fn unary(&mut self) -> Parsed<Expr> {
         if self.sym("-") {
-            return Ok(Expr::Neg(Box::new(self.unary()?)));
+            if self.smallest() {
+                self.built(0)?;
+                return Ok(Expr::Literal(Value::Int(i64::MIN)));
+            }
+            self.enter()?;
+            let inner = self.unary()?;
+            self.leave();
+            self.built(self.height + 1)?;
+            return Ok(Expr::Neg(Box::new(inner)));
         }
         self.primary()
     }
@@ -543,48 +654,51 @@ impl Parser {
         self.is_key("SELECT") || self.is_key("WITH")
     }
 
-    fn literal(&mut self) -> Option<Value> {
-        let value = match self.peek()? {
-            Token::Int(i) => Value::Int(*i),
-            Token::Text(t) => Value::Text(t.clone()),
-            Token::Key("NULL") => Value::Null,
-            _ => return None,
+    /// A literal if one is next; `overflow` for an integer past the largest INT.
+    fn literal(&mut self) -> Parsed<Option<Value>> {
+        let value = match self.peek() {
+            Some(Token::Int(i)) => Value::Int(*i),
+            Some(Token::Text(t)) => Value::Text(t.clone()),
+            Some(Token::Key("NULL")) => Value::Null,
+            Some(Token::Big(_)) => return Err(Error::Overflow),
+            _ => return Ok(None),
         };
         self.at += 1;
-        Some(value)
+        Ok(Some(value))
     }
 
     fn primary(&mut self) -> Parsed<Expr> {
-        if let Some(value) = self.literal() {
+        if let Some(value) = self.literal()? {
+            self.built(0)?;
             return Ok(Expr::Literal(value));
         }
         if self.sym("(") {
-            let inner = if self.at_query() {
-                Expr::Scalar(Box::new(self.query()?))
-            } else {
-                self.expr()?
-            };
+            let inner = self.level(|p| {
+                if p.at_query() { Ok(Expr::Scalar(Box::new(p.query()?))) } else { p.expr() }
+            })?;
             self.need_sym(")")?;
             return Ok(inner);
         }
         if self.key("EXISTS") {
             self.need_sym("(")?;
-            let query = Box::new(self.query()?);
+            let query = Box::new(self.level(Parser::query)?);
             self.need_sym(")")?;
             return Ok(Expr::Exists(query));
         }
         if self.key("CURRENT_USER") {
+            self.built(0)?;
             return Ok(Expr::CurrentUser);
         }
         if self.key("CASE") {
-            return self.case();
+            return self.level(Parser::case);
         }
         if let Some(Token::Name(n)) = self.peek() {
             if let Some(f) = function(n) {
                 self.at += 1;
-                return self.call(f);
+                return self.level(|p| p.call(f));
             }
         }
+        self.built(0)?;
         let name = self.name()?;
         if self.sym(".") {
             return Ok(Expr::Column(Some(name), self.name()?));

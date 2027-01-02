@@ -8,32 +8,45 @@ priv fn int_pair(a: Value, b: Value) -> Option<(i64, i64)> {
     .None
 }
 
-pub fn add(a: Value, b: Value) -> Value {
-    if int_pair(a, b) is .Some(p) { .Int(p.0 + p.1) } else { .Null }
+pub fn add(a: Value, b: Value) -> Value fails { SqlError } {
+    let .Some(p) = int_pair(a, b) else { return .Null }
+    .Int(std.i64.checked_add(p.0, p.1) catch { std.Overflow {} => fail overflow() })
 }
 
-pub fn subtract(a: Value, b: Value) -> Value {
-    if int_pair(a, b) is .Some(p) { .Int(p.0 - p.1) } else { .Null }
+pub fn subtract(a: Value, b: Value) -> Value fails { SqlError } {
+    let .Some(p) = int_pair(a, b) else { return .Null }
+    .Int(std.i64.checked_sub(p.0, p.1) catch { std.Overflow {} => fail overflow() })
 }
 
-pub fn multiply(a: Value, b: Value) -> Value {
-    if int_pair(a, b) is .Some(p) { .Int(p.0 * p.1) } else { .Null }
+pub fn multiply(a: Value, b: Value) -> Value fails { SqlError } {
+    let .Some(p) = int_pair(a, b) else { return .Null }
+    .Int(std.i64.checked_mul(p.0, p.1) catch { std.Overflow {} => fail overflow() })
 }
 
-/// Truncates toward zero; NULL when dividing by 0.
-pub fn divide(a: Value, b: Value) -> Value {
-    if int_pair(a, b) is .Some(p) && p.1 != 0 { .Int(p.0 / p.1) } else { .Null }
+/// Truncates toward zero; NULL when dividing by 0. The least INT divided by -1 overflows.
+pub fn divide(a: Value, b: Value) -> Value fails { SqlError } {
+    let .Some(p) = int_pair(a, b) else { return .Null }
+    if p.1 == 0 { return .Null }
+    if p.1 == -1 { return negate(.Int(p.0))? }
+    .Int(p.0 / p.1)
 }
 
-/// The remainder has the sign of `a`; NULL when dividing by 0.
+/// The remainder has the sign of `a`; NULL when dividing by 0. Never overflows.
 pub fn remainder(a: Value, b: Value) -> Value {
-    if int_pair(a, b) is .Some(p) && p.1 != 0 { .Int(p.0 % p.1) } else { .Null }
+    let .Some(p) = int_pair(a, b) else { return .Null }
+    if p.1 == 0 { return .Null }
+    if p.1 == -1 { return .Int(0) }
+    .Int(p.0 % p.1)
 }
 
-pub fn negate(a: Value) -> Value { if a is .Int(x) { .Int(-x) } else { .Null } }
+pub fn negate(a: Value) -> Value fails { SqlError } {
+    let .Int(x) = a else { return .Null }
+    .Int(std.i64.checked_neg(x) catch { std.Overflow {} => fail overflow() })
+}
 
-pub fn absolute(a: Value) -> Value {
-    if a is .Int(x) { .Int(if x < 0 { -x } else { x }) } else { .Null }
+pub fn absolute(a: Value) -> Value fails { SqlError } {
+    let .Int(x) = a else { return .Null }
+    if x < 0 { negate(a)? } else { .Int(x) }
 }
 
 /// `||`: integers join as decimal text.
@@ -91,7 +104,8 @@ pub fn substr(a: Value, start: Value, len: Value) -> Value {
     let .Some(p) = int_pair(start, len) else { return .Null }
     if a is .Text(t) {
         let b: [u8] = t
-        let first = std.num.max(p.0 - 1, 0).to_u64()
+        // Positions as if integers had no bounds: no start or length overflows.
+        let first: u64 = if p.0 <= 1 { 0 } else { (p.0 - 1).to_u64() }
         let from = char_at(b, first)
         let to = from
         let left = std.num.max(p.1, 0)

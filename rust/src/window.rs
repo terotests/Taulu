@@ -3,9 +3,9 @@
 use crate::ast::{Agg, Bound, WinFunc};
 use crate::catalog::Catalog;
 use crate::eval::{eval, Env};
-use crate::exec::directed;
+use crate::exec::{directed, total};
 use crate::plan::{Expr, Window};
-use crate::value::{Error, Row, Value};
+use crate::value::{position, Error, Row, Value};
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -60,7 +60,7 @@ fn compute(
         let same = |i: &usize| by_partition(sorted[start], *i).is_eq();
         let length = sorted[start..].iter().take_while(|i| same(i)).count();
         let part = Partition { window, args: &args, rows: &sorted[start..start + length] };
-        part.fill(|a, b| by_keys(a, b).is_eq(), &mut out);
+        part.fill(|a, b| by_keys(a, b).is_eq(), &mut out)?;
         start += length;
     }
     Ok(out)
@@ -87,7 +87,7 @@ impl Partition<'_> {
         }
     }
 
-    fn fill(&self, peers: impl Fn(usize, usize) -> bool, out: &mut [Value]) {
+    fn fill(&self, peers: impl Fn(usize, usize) -> bool, out: &mut [Value]) -> Result<(), Error> {
         let count = self.rows.len();
         // For each row where its peers begin and end, and their number.
         let mut first = vec![0; count];
@@ -147,13 +147,20 @@ impl Partition<'_> {
                 }
             }
             WinFunc::Agg(agg @ (Agg::Min | Agg::Max)) => self.extremes(agg, frame, set),
-            WinFunc::Agg(agg) => self.sums(agg, frame, set),
+            WinFunc::Agg(agg) => return self.sums(agg, frame, set),
         }
+        Ok(())
     }
 
-    /// COUNT, SUM and AVG from running totals.
-    fn sums(&self, agg: Agg, frame: impl Fn(usize) -> Range<usize>, mut set: impl FnMut(usize, Value)) {
-        let mut totals = vec![(0i64, 0i64)];
+    /// COUNT, SUM and AVG from exact running totals; `overflow` when the SUM of a
+    /// frame does not fit in an INT.
+    fn sums(
+        &self,
+        agg: Agg,
+        frame: impl Fn(usize) -> Range<usize>,
+        mut set: impl FnMut(usize, Value),
+    ) -> Result<(), Error> {
+        let mut totals = vec![(0i64, 0i128)];
         for i in 0..self.rows.len() {
             let (count, sum) = totals[i];
             totals.push(if self.args.is_empty() {
@@ -161,7 +168,7 @@ impl Partition<'_> {
             } else {
                 match self.arg(i) {
                     Value::Null => (count, sum),
-                    Value::Int(n) => (count + 1, sum.wrapping_add(*n)),
+                    Value::Int(n) => (count + 1, sum + *n as i128),
                     Value::Text(_) => (count + 1, sum),
                 }
             });
@@ -172,15 +179,16 @@ impl Partition<'_> {
             if !frame.is_empty() {
                 let (from, to) = (totals[frame.start], totals[frame.end]);
                 count = to.0 - from.0;
-                sum = to.1.wrapping_sub(from.1);
+                sum = to.1 - from.1;
             }
             set(i, match agg {
                 Agg::Count => Value::Int(count),
                 _ if count == 0 => Value::Null,
-                Agg::Avg => Value::Int(sum / count),
-                _ => Value::Int(sum),
+                Agg::Avg => Value::Int(total(sum)? / count),
+                _ => Value::Int(total(sum)?),
             });
         }
+        Ok(())
     }
 
     /// MIN and MAX. Both ends of the frame only move forward, so the values that
@@ -218,8 +226,8 @@ impl Partition<'_> {
 
 /// The places of the frame of row `i` among `count` rows.
 fn frame_range((start, end): (Bound, Bound), i: usize, count: usize) -> Range<usize> {
-    let back = |n: i64| i.saturating_sub(n as usize);
-    let forward = |n: i64| i.saturating_add(n as usize).min(count);
+    let back = |n: i64| i.saturating_sub(position(n));
+    let forward = |n: i64| i.saturating_add(position(n)).min(count);
     let start = match start {
         Bound::UnboundedPreceding => 0,
         Bound::Preceding(n) => back(n),
@@ -230,7 +238,7 @@ fn frame_range((start, end): (Bound, Bound), i: usize, count: usize) -> Range<us
     let end = match end {
         Bound::UnboundedPreceding => 0,
         // One behind the last row; nothing when that row is before the first.
-        Bound::Preceding(n) => (i + 1).saturating_sub(n as usize),
+        Bound::Preceding(n) => (i + 1).saturating_sub(position(n)),
         Bound::CurrentRow => i + 1,
         Bound::Following(n) => forward(n).saturating_add(1).min(count),
         Bound::UnboundedFollowing => count,

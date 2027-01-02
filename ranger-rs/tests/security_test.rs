@@ -217,3 +217,11 @@ fn a_new_row_outside_the_checks_is_a_permission_error() {
     let bad = kind(check_new(&mut ctx, &c, &check, &vec![tuple("ann", 1), tuple("bob", 1)]));
     assert_eq!((good, bad), ("ok".to_string(), "permission".to_string()));
 }
+
+#[test]
+fn a_new_row_whose_check_overflows_is_an_overflow() {
+    let c = catalog("CREATE POLICY wide ON t TO r USING (v * 4611686018427387904 > 0);");
+    let check = crate::plan::guard_conditions(&access(&c, "ann"), 0, true);
+    let mut ctx = Ctx::new(0, 0, 0);
+    assert_eq!(kind(check_new(&mut ctx, &c, &check, &vec![tuple("ann", 2)])), "overflow");
+}

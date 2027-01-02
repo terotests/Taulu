@@ -2,11 +2,14 @@
 namespace taulu
 
 /// `Word` is a keyword or the name of a function, `Name` any other name; both are in lower case.
+/// `Big` is a run of digits larger than the largest INT: `true` when it is 9223372036854775808,
+/// which is an INT only right after a unary minus.
 @derive(Eq)
 pub enum Tok {
     Word(str)
     Name(str)
     Int(i64)
+    Big(bool)
     Text(str)
     Sym(str)
     Bad
@@ -39,10 +42,20 @@ priv fn slice_text(src: [u8], from: u64, to: u64) -> str {
     std.text.from_utf8_lossy(src[from..to])
 }
 
-priv fn number(src: [u8], from: u64, to: u64) -> i64 {
-    let n: i64 = 0
-    for i in from..to { n = n.wrapping_mul(10).wrapping_add((src[i] - '0').to_i64()) }
-    n
+/// The least number that is too large for an INT, 2^63.
+const TOO_BIG: u64 = 9_223_372_036_854_775_808
+
+/// The token of the digits: exact, leading zeros allowed, `Big` past the largest INT.
+priv fn number(src: [u8], from: u64, to: u64) -> Tok {
+    let n: u64 = 0
+    for i in from..to {
+        let d = (src[i] - '0').to_u64()
+        // Past 2^63 the number only grows, so the rest of the digits need not be read.
+        if n > (TOO_BIG - d) / 10 { return .Big(false) }
+        n = n * 10 + d
+    }
+    if n == TOO_BIG { return .Big(true) }
+    .Int(n.to_i64())
 }
 
 /// The end of the text that starts after the quote at `from - 1`, or `None` when it never ends.
@@ -86,7 +99,7 @@ pub fn scan(script: str, mut spans: Vec<u64>) -> Vec<Tok> {
         } else if is_digit(c) {
             let from = i
             while i < n && is_digit(src[i]) { i += 1 }
-            out.push(.Int(number(src, from, i)))
+            out.push(number(src, from, i))
         } else if c == '\'' {
             let from = i + 1
             if text_end(src, from) is .Some(end) {

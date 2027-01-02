@@ -88,7 +88,7 @@ class Sync {
       case "C" { push c.users b.s }
       case "W" {
         if (c.id > 0) { c.seq = b.i }
-        def key:string (Copies.key(a.i b.i))
+        def key:string (Copies.key(Ints.small(a.i) Ints.small(b.i)))
         c.lastKey = key
         if (c.id == 0) { set c.outcomes key "" }
       }
@@ -219,8 +219,8 @@ class Sync {
         if (op.letter == "W") {
           def id:Value (itemAt op.vals 0)
           def seq:Value (itemAt op.vals 1)
-          key = (Copies.key(id.i seq.i))
-          mark = (Sync.mark(id.i seq.i))
+          key = (Copies.key(Ints.small(id.i) Ints.small(seq.i)))
+          mark = (Sync.mark(Ints.small(id.i) Ints.small(seq.i)))
         }
         if (op.letter == "L") {
           def l:Value (itemAt op.vals 0)

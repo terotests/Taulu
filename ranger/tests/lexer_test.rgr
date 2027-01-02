@@ -12,7 +12,9 @@ class LexerTest {
         case TK.Name { push out ("n:" + t.text) }
         case TK.Keyword { push out ("k:" + t.text) }
         case TK.Func { push out ("f:" + t.text) }
-        case TK.Number { push out ("i:" + (to_string t.num)) }
+        case TK.Number {
+          if (t.over > 0) { push out ("over" + (to_string t.over)) } { push out ("i:" + t.num) }
+        }
         case TK.Text { push out ("t:" + t.text) }
         case TK.Sym { push out t.text }
         case TK.Bad { push out "bad" }
@@ -29,6 +31,13 @@ class LexerTest {
     t.equal("names become lower case" LexerTest.show("User_1 _x") "n:user_1 n:_x end")
     t.equal("function names are their own kind" LexerTest.show("Row_Number") "f:row_number end")
     t.equal("integers are read" LexerTest.show("0 2147483647") "i:0 i:2147483647 end")
+    t.equal("integers past 32 and 53 bits are exact" LexerTest.show("2147483648 9007199254740993") "i:2147483648 i:9007199254740993 end")
+    t.equal("the largest INT is read" LexerTest.show("9223372036854775807") "i:9223372036854775807 end")
+    t.equal("leading zeros are allowed" LexerTest.show("007 000") "i:7 i:0 end")
+    t.equal("leading zeros do not make a number too big" LexerTest.show("0009223372036854775807") "i:9223372036854775807 end")
+    t.equal("one past the largest INT is marked" LexerTest.show("9223372036854775808") "over1 end")
+    t.equal("more past the largest INT is marked" LexerTest.show("9223372036854775809 99999999999999999999") "over2 over2 end")
+    t.equal("a minus stays its own token before a big number" LexerTest.show("-9223372036854775808") "- over1 end")
     t.equal("a text keeps its case" LexerTest.show("'aB'") "t:aB end")
     t.equal("an empty text is a text" LexerTest.show("''") "t: end")
     t.equal("two quotes inside a text are one" LexerTest.show("'it''s' ''''") "t:it's t:' end")

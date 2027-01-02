@@ -62,12 +62,13 @@ priv fn compare_op(op: Op, a: Value, b: Value) -> Value {
     })
 }
 
-pub fn apply(op: Op, a: Value, b: Value) -> Value {
+/// Fails with `overflow` when the result of arithmetic is outside the range of INT.
+pub fn apply(op: Op, a: Value, b: Value) -> Value fails { SqlError } {
     match op {
-        .Add => add(a, b)
-        .Sub => subtract(a, b)
-        .Mul => multiply(a, b)
-        .Div => divide(a, b)
+        .Add => add(a, b)?
+        .Sub => subtract(a, b)?
+        .Mul => multiply(a, b)?
+        .Div => divide(a, b)?
         .Rem => remainder(a, b)
         .Concat => concat(a, b)
         .Like => like(a, b)
@@ -82,18 +83,18 @@ pub fn eval(e: Expr, row: [Value], db: Catalog, mut run: Run) -> Value fails { S
         .Lit(v) => v.clone()
         .Col(i) => row[i].clone()
         .Outer { depth, slot } => run.outer[run.outer.len() - depth.to_u64()][slot].clone()
-        .Neg(a) => negate(eval(a, row, db, mut run)?)
+        .Neg(a) => negate(eval(a, row, db, mut run)?)?
         .Not(a) => logic_not(eval(a, row, db, mut run)?)
         .Bin { op, a, b } => {
             if peek(a, row) is .Some(x) {
-                if peek(b, row) is .Some(y) { return apply(op, x, y) }
+                if peek(b, row) is .Some(y) { return apply(op, x, y)? }
             }
             let x = eval(a, row, db, mut run)?
             if op == .And && x is .Int(i) && i == 0 { return .Int(0) }
             if op == .Or && passes(x) { return .Int(1) }
-            if peek(b, row) is .Some(y) { return apply(op, x, y) }
+            if peek(b, row) is .Some(y) { return apply(op, x, y)? }
             let y = eval(b, row, db, mut run)?
-            apply(op, x, y)
+            apply(op, x, y)?
         }
         .IsNull(a) => from_bool(is_null(eval(a, row, db, mut run)?))
         .InList { e: a, list } => {
@@ -177,7 +178,7 @@ priv fn call(func: Func, args: Vec<Expr>, row: [Value], db: Catalog, mut run: Ru
         .Length => length(x)
         .Upper => upper(x)
         .Lower => lower(x)
-        .Abs => absolute(x)
+        .Abs => absolute(x)?
         .Substr => {
             let start = eval(args[1], row, db, mut run)?
             substr(x, start, eval(args[2], row, db, mut run)?)

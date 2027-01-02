@@ -294,3 +294,21 @@ case!(a_view_whose_table_is_gone_comes_along, {
     let script = format!("SYNC '{}'; SELECT * FROM v; DROP VIEW v;", server);
     (run_file(&script, &local), run_file("SELECT * FROM v; DROP VIEW v;", &server))
 }, ("pushed 0 rejected 0\nerror: table\nerror: permission\n".to_string(), "error: table\nok\n".to_string()));
+
+// Round 7: 64-bit integers and nesting depth
+script!(ints_past_32_bits_are_kept_and_printed, "CREATE TABLE b (v INT); INSERT INTO b VALUES (9223372036854775807), (-9223372036854775808); SELECT v FROM b ORDER BY v;", "ok\ninserted 2\nv\n-9223372036854775808\n9223372036854775807\n(2 rows)\n");
+script!(a_literal_too_big_prints_overflow, "SELECT 9223372036854775808; SELECT -9223372036854775808;", "error: overflow\n?\n-9223372036854775808\n(1 rows)\n");
+script!(a_default_may_be_the_smallest_int, "CREATE TABLE b (k INT, v INT DEFAULT -9223372036854775808); INSERT INTO b (k) VALUES (1); SELECT v FROM b;", "ok\ninserted 1\nv\n-9223372036854775808\n(1 rows)\n");
+after!(an_overflowing_insert_changes_nothing, "INSERT INTO t (id) VALUES (4), (9223372036854775807 + 1); SELECT COUNT(*) FROM t;", "error: overflow\n?\n3\n(1 rows)\n");
+after!(an_overflowing_update_changes_nothing, "UPDATE t SET a = 9223372036854775800 WHERE id = 2; UPDATE t SET a = a + 10; SELECT a FROM t ORDER BY id;", "updated 1\nerror: overflow\na\n10\n9223372036854775800\nNULL\n(3 rows)\n");
+after!(an_overflowing_delete_changes_nothing, "DELETE FROM t WHERE a * 922337203685477581 > 0; SELECT COUNT(*) FROM t;", "error: overflow\n?\n3\n(1 rows)\n");
+after!(an_overflow_does_not_end_a_transaction, "BEGIN; DELETE FROM t WHERE id = 1; SELECT 9223372036854775807 + 1; ROLLBACK; SELECT COUNT(*) FROM t;", "ok\ndeleted 1\nerror: overflow\nok\n?\n3\n(1 rows)\n");
+script!(a_statement_400_levels_deep_works, &format!("SELECT {}1{};", "(".repeat(200), " + 1)".repeat(200)), "?\n201\n(1 rows)\n");
+script!(a_statement_600_levels_deep_is_syntax, &format!("SELECT {}1{}; SELECT 2 a;", "(".repeat(300), " + 1)".repeat(300)), "error: syntax\na\n2\n(1 rows)\n");
+script!(a_very_deep_statement_is_syntax_and_no_crash, &format!("SELECT {}1{};", "(SELECT ".repeat(50000), ")".repeat(50000)), "error: syntax\n");
+#[test]
+fn big_ints_survive_the_database_file() {
+    let path = path("big");
+    run_file("CREATE TABLE b (k INT, v INT DEFAULT -9223372036854775808); INSERT INTO b VALUES (1, 9223372036854775807), (2, 9007199254740993);", &path);
+    assert_eq!(run_file("INSERT INTO b (k) VALUES (3); SELECT v FROM b ORDER BY v;", &path).lines().skip(1).collect::<Vec<_>>().join(" "), "v -9223372036854775808 9007199254740993 9223372036854775807 (3 rows)");
+}

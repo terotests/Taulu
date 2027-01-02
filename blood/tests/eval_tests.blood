@@ -76,3 +76,11 @@ test "eval: IN a query with NULL" { assert ev("a + 9 IN (SELECT n FROM t)")? == 
 test "eval: NULL IN an empty query is 0" { assert ev("n IN (SELECT a FROM t WHERE 0)")? == "0" }
 test "eval: NULL NOT IN an empty query is 1" { assert ev("n NOT IN (SELECT a FROM t WHERE 0)")? == "1" }
 test "eval: IN a correlated query" { assert ev("6 IN (SELECT t.a FROM t WHERE t.id > o.id)")? == "1" }
+test "eval: an overflow fails" { assert ev("a + 9223372036854775807")? == "overflow" }
+test "eval: an overflow inside a function fails" { assert ev("LENGTH('x' || ABS(-9223372036854775807 - id))")? == "overflow" }
+test "eval: an overflow in a subquery fails" { assert ev("(SELECT a * 9223372036854775807 FROM t WHERE id = 2)")? == "overflow" }
+test "eval: CASE evaluates only the branch it takes" { assert ev("CASE WHEN id = 1 THEN 0 ELSE a * 9223372036854775807 END")? == "0" }
+test "eval: CASE fails in the branch it takes" { assert ev("CASE WHEN id = 1 THEN a * 9223372036854775807 ELSE 0 END")? == "overflow" }
+test "eval: COALESCE stops at its first non-NULL argument" { assert ev("COALESCE(a, a * 9223372036854775807)")? == "5" }
+test "eval: NULL beside an overflowing operand" { assert ev("n + (a - 5) * 9223372036854775807")? == "NULL" }
+test "eval: the least INT as a literal" { assert ev("-9223372036854775808 + a")? == "-9223372036854775803" }

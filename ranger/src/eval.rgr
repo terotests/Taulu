@@ -77,7 +77,14 @@ class Evaluator {
     def a:Value (Evaluator.value(run x env))
     def b:Value (Evaluator.value(run y env))
     if (e.kind == EK.Cmp) { return Funcs.compare(e.op a b) }
-    return Funcs.arith(e.op a b)
+    return Evaluator.checked(run Funcs.arith(e.op a b))
+  }
+
+  ; An overflow becomes the error of the run, and NULL.
+  sfn checked:Value (run:Run v:Value) {
+    if (v.kind != 3) { return v }
+    if (run.error == "") { run.error = "overflow" }
+    return Val.nul()
   }
 
   sfn both:Value (run:Run e:PExpr env:Env) {
@@ -92,14 +99,17 @@ class Evaluator {
     if (a == 1) { return Val.int(1) }
     return Val.logic(Val.or3(a Val.truth(Evaluator.arg(run e 1 env))))
   }
+  ; The argument in a local: Rust computed it twice in one nested call, which
+  ; doubled the time with each NOT.
   sfn negated:Value (run:Run e:PExpr env:Env) {
-    return Val.logic(Val.not3(Val.truth(Evaluator.arg(run e 0 env))))
+    def a:Value (Evaluator.arg(run e 0 env))
+    return Val.logic(Val.not3(Val.truth(a)))
   }
 
   sfn simple:Value (run:Run e:PExpr env:Env) {
     def a:Value (Evaluator.arg(run e 0 env))
     switch e.kind {
-      case EK.Neg { return Funcs.negate(a) }
+      case EK.Neg { return Evaluator.checked(run Funcs.negate(a)) }
       case EK.IsNull { return Val.bool((a.kind == 0)) }
       case EK.Like { return Funcs.like(a Evaluator.arg(run e 1 env)) }
       case EK.Between {
@@ -131,7 +141,7 @@ class Evaluator {
         return v
       }
     }
-    return Funcs.unary(e.op a)
+    return Evaluator.checked(run Funcs.unary(e.op a))
   }
 
   sfn caseWhen:Value (run:Run e:PExpr env:Env) {

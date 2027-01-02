@@ -57,7 +57,20 @@ class BinderTest {
     return (join out "|")
   }
 
+  ; Positions of 64 bits are cut to what rows and texts can reach.
+  sfn positions:void (t:Check) {
+    def f:Fixture (BinderTest.fixture())
+    def p:QueryPlan (f.plan("SELECT id FROM t LIMIT 9223372036854775807 OFFSET 9007199254740993"))
+    t.equal("a huge LIMIT and OFFSET are cut to a billion" ((to_string p.limit) + " " + (to_string p.offset)) "1000000000 1000000000")
+    def q:QueryPlan (f.plan("SELECT COUNT(*) OVER (ORDER BY id ROWS BETWEEN 9223372036854775807 PRECEDING AND 5 FOLLOWING) FROM t"))
+    def s:SelectPlan (itemAt q.selects 0)
+    def w:WinPlan (itemAt s.wins 0)
+    t.equal("huge frame bounds are cut to a billion" ((to_string w.loN) + " " + (to_string w.hiN)) "1000000000 5")
+    BinderTest.is(t "SELECT id FROM t ORDER BY 9223372036854775807" "arity")
+  }
+
   sfn all:void (t:Check) {
+    BinderTest.positions(t)
     BinderTest.recursion(t)
     BinderTest.outputs(t)
     BinderTest.tables(t)

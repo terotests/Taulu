@@ -119,6 +119,9 @@ class JournalTest {
     t.equal("NULL is N" Journal.value(Val.nul()) "N")
     t.equal("an INT is I and its decimal" Journal.value(Val.int(42)) "I42")
     t.equal("a negative INT has -" Journal.value(Val.int(-5)) "I-5")
+    t.equal("the largest INT is written exactly" Journal.value(Val.int(9223372036854775807)) "I9223372036854775807")
+    t.equal("the smallest INT is written exactly" Journal.value(Val.int(-9223372036854775808)) "I-9223372036854775808")
+    t.equal("an INT past 2^53 is written exactly" Journal.value(Val.int(9007199254740993)) "I9007199254740993")
     t.equal("a TEXT has its length in bytes" Journal.value(Val.text("ä😀")) "T6:ä😀")
     t.equal("a TEXT may hold spaces and newlines" Journal.value(Val.text("a b\n")) "T4:a b\n")
     t.equal("an empty TEXT has length 0" Journal.value(Val.text("")) "T0:")
@@ -144,6 +147,8 @@ class JournalTest {
     t.int("the end of nothing is the offset" JournalTest.endOf("") 8)
     def jr:JournalRead (Journal.read(text 8))
     t.no("whole records are not torn" jr.torn)
+    t.equal("INTs of 64 bits are read exactly" JournalTest.read(Journal.record("+ q I9223372036854775807\n+ q I-9223372036854775808\n+ q I9007199254740993\n")) "+q:9223372036854775807|+q:-9223372036854775808|+q:9007199254740993")
+    t.equal("an INT past the range is not a value" JournalTest.read(Journal.record("+ q I9223372036854775808\n")) "")
   }
 
   sfn torn:void (t:Check) {

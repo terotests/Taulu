@@ -232,3 +232,51 @@ fn a_query_in_from_sees_the_queries_around_its_own() {
 fn current_user_is_admin_by_default() {
     assert_eq!(ev("CURRENT_USER, CURRENT_USER || '!'"), "admin admin!");
 }
+
+// ---- overflow
+
+#[test]
+fn an_overflow_is_the_error_of_the_statement() {
+    assert_eq!(ev("1, 9223372036854775807 + a"), "overflow");
+}
+
+#[test]
+fn a_chain_overflows_when_a_step_leaves_the_range() {
+    assert_eq!((ev("9223372036854775807 + a - 10"), ev("9223372036854775807 - 10 + a")), ("overflow".to_string(), "9223372036854775802".to_string()));
+}
+
+#[test]
+fn every_operator_may_overflow() {
+    let got = vec![ev("-9223372036854775808 - a"), ev("a * 2000000000000000000"), ev("(-9223372036854775807 - 1) / (a - 6)"), ev("-(-9223372036854775807 - a + 4)"), ev("ABS(-9223372036854775807 - a + 4)")];
+    assert_eq!(got.join(" "), "overflow overflow overflow overflow overflow");
+}
+
+#[test]
+fn values_at_the_ends_of_the_range_do_not_overflow() {
+    assert_eq!(ev("-9223372036854775808 + a - a, 9223372036854775807 - a + a, (-9223372036854775808) % (a - 6)"), "-9223372036854775808 9223372036854775807 0");
+}
+
+#[test]
+fn case_evaluates_only_the_branch_it_takes() {
+    assert_eq!(ev("CASE WHEN a = 5 THEN 0 ELSE 9223372036854775807 + a END, CASE a WHEN 4 THEN a * 9223372036854775807 ELSE 1 END"), "0 1");
+}
+
+#[test]
+fn coalesce_stops_at_the_first_value() {
+    assert_eq!(ev("COALESCE(a, 9223372036854775807 + a)"), "5");
+}
+
+#[test]
+fn an_overflow_in_a_subquery_is_the_error() {
+    assert_eq!(ev("(SELECT 9223372036854775807 + a FROM t WHERE a = 1)"), "overflow");
+}
+
+#[test]
+fn the_first_error_is_kept() {
+    assert_eq!(ev("9223372036854775807 * a, (SELECT a FROM t)"), "overflow");
+}
+
+#[test]
+fn concatenation_writes_64_bit_integers() {
+    assert_eq!(ev("(-9223372036854775807 - 1) || '', 9007199254740993 || 'x'"), "-9223372036854775808 9007199254740993x");
+}

@@ -4,7 +4,7 @@ namespace taulu
 
 /// Why a statement failed; prints as the word after `error: `.
 @derive(Copy, Eq, Show)
-pub enum Kind { Syntax, Table, Column, Type, Aggregate, Arity, Constraint, Cardinality, Transaction, Storage, Permission }
+pub enum Kind { Syntax, Table, Column, Type, Aggregate, Arity, Constraint, Cardinality, Transaction, Storage, Permission, Overflow }
 
 @derive(Copy)
 pub struct SqlError { kind: Kind }
@@ -22,8 +22,12 @@ pub fn Kind.word(k: Kind) -> str {
         .Transaction => "transaction"
         .Storage => "storage"
         .Permission => "permission"
+        .Overflow => "overflow"
     }
 }
+
+/// The error of an integer outside the 64 bits of an INT.
+pub fn overflow() -> SqlError { SqlError { kind: .Overflow } }
 
 /// `==` is identity: two NULLs are equal, as DISTINCT and GROUP BY want.
 @derive(Eq, Hash)

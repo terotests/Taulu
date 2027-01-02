@@ -108,10 +108,35 @@ class EvalTest {
 
     def chain:string "x"
     def i:int 0
-    while (i < 1000) {
+    while (i < 399) {
       chain = (chain + " + 1")
       i = (i + 1)
     }
-    t.equal("a chain of 1000 operators works" EvalTest.value(chain) "1005")
+    t.equal("a chain of 399 operators works" EvalTest.value(chain) "404")
+    EvalTest.overflow(t)
+  }
+
+  sfn overflow:void (t:Check) {
+    EvalTest.is(t "9223372036854775807 + x - 5" "overflow")
+    EvalTest.is(t "9223372036854775807 - x + 5" "9223372036854775807")
+    EvalTest.is(t "-9223372036854775808 - x" "overflow")
+    EvalTest.is(t "4611686018427387904 * -2" "-9223372036854775808")
+    EvalTest.is(t "4611686018427387904 * 2" "overflow")
+    EvalTest.is(t "-9223372036854775808 / -1" "overflow")
+    EvalTest.is(t "-9223372036854775808 % -1" "0")
+    EvalTest.is(t "-(-9223372036854775808)" "overflow")
+    EvalTest.is(t "ABS(-9223372036854775808)" "overflow")
+    EvalTest.is(t "ABS(-9223372036854775807)" "9223372036854775807")
+    EvalTest.is(t "y + 9223372036854775807 * 2" "overflow")
+    EvalTest.is(t "9007199254740993 + x" "9007199254740998")
+    EvalTest.is(t "9223372036854775807 || ''" "9223372036854775807")
+    EvalTest.is(t "CASE WHEN x = 5 THEN 0 ELSE 9223372036854775807 * 2 END" "0")
+    EvalTest.is(t "CASE WHEN x = 4 THEN 0 ELSE 9223372036854775807 * 2 END" "overflow")
+    EvalTest.is(t "COALESCE(x, 9223372036854775807 * 2)" "5")
+    EvalTest.is(t "COALESCE(y, 9223372036854775807 * 2)" "overflow")
+    EvalTest.is(t "(SELECT 9223372036854775807 + x)" "overflow")
+    EvalTest.is(t "SUBSTR('abc', 2, 9223372036854775807)" "bc")
+    EvalTest.is(t "SUBSTR('abc', 9223372036854775807, 1)" "")
+    EvalTest.is(t "SUBSTR('abc', -9223372036854775808, 9223372036854775807)" "")
   }
 }

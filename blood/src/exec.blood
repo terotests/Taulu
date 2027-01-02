@@ -387,14 +387,14 @@ pub fn matching_rows(step: Step, db: Catalog, mut run: Run) -> Vec<u32> fails { 
 /// What an aggregate has seen of one group.
 pub struct Acc { count: i64, sum: i64, best: Value }
 
-/// Adds `v`, which is not NULL.
-pub fn Acc.add(mut a: Acc, func: Agg, move v: Value) {
+/// Adds `v`, which is not NULL; a sum outside the range of INT fails with `overflow`.
+pub fn Acc.add(mut a: Acc, func: Agg, move v: Value) fails { SqlError } {
     a.count += 1
     if func == .Min || func == .Max {
         let o = compare(v, a.best)
         if a.count == 1 || func == .Min && o is .Less || func == .Max && o is .Greater { a.best = v }
     } else if v is .Int(i) {
-        a.sum += i
+        a.sum = std.i64.checked_add(a.sum, i) catch { std.Overflow {} => fail overflow() }
     }
 }
 
@@ -440,7 +440,7 @@ priv fn group(s: SelectPlan, rows: Vec<Vec<Value>>, db: Catalog, mut run: Run) -
             }
             let v = eval(s.aggs[i].arg[0], r, db, mut run)?
             if is_null(v) || s.aggs[i].distinct && !seen[i].insert([Value.Int(g.to_i64()), v.clone()]) { continue }
-            accs[a].add(s.aggs[i].func, v)
+            accs[a].add(s.aggs[i].func, v)?
         }
     }
     let out = std.mem.take(mut groups.rows)

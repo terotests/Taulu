@@ -5,7 +5,10 @@ Enum TK ( End Name Keyword Func Number Text Sym Bad )
 class Token {
   def kind:TK TK.End
   def text:string ""
-  def num:int 0
+  ; a Number: its value, and how far it is past the largest INT: 0 not, 1 by
+  ; one (the smallest INT after a `-`), 2 more
+  def num:i64 0
+  def over:int 0
   ; where it is in the script: units from start up to stop
   def start:int 0
   def stop:int 0
@@ -30,7 +33,7 @@ class Lexer {
     }
   }
 
-  fn add:void (kind:TK text:string num:int) {
+  fn add:void (kind:TK text:string num:i64) {
     def t:Token (new Token)
     t.kind = kind
     t.text = text
@@ -85,12 +88,7 @@ class Lexer {
       return
     }
     if (Lexer.isDigit(c)) {
-      def num:int 0
-      while (Lexer.isDigit(this.code(pos))) {
-        num = ((num * 10) + (this.code(pos) - 48))
-        pos = (pos + 1)
-      }
-      this.add(TK.Number "" num)
+      this.number()
       return
     }
     if (c == 39) {
@@ -98,6 +96,48 @@ class Lexer {
       return
     }
     this.symbol(c)
+  }
+
+  ; Any run of digits; leading zeros are allowed.
+  fn number:void () {
+    while (this.code(pos) == 48) {
+      pos = (pos + 1)
+    }
+    def start:int pos
+    while (Lexer.isDigit(this.code(pos))) {
+      pos = (pos + 1)
+    }
+    def digits:string (substring src start pos)
+    def over:int (Lexer.past(digits))
+    def num:i64 0
+    if (over == 0) {
+      def i:int start
+      while (i < pos) {
+        num = ((num * 10) + ((this.code(i)) - 48))
+        i = (i + 1)
+      }
+    }
+    this.add(TK.Number digits num)
+    def t:Token (itemAt toks ((array_length toks) - 1))
+    t.over = over
+  }
+
+  ; How far digits without leading zeros are past 9223372036854775807: 0 not
+  ; at all, 1 when they are 9223372036854775808, 2 when more.
+  sfn past:int (digits:string) {
+    def n:int (strlen digits)
+    if (n < 19) { return 0 }
+    if (n > 19) { return 2 }
+    def edge:string "9223372036854775808"
+    def i:int 0
+    while (i < n) {
+      def a:int (charAt digits i)
+      def b:int (charAt edge i)
+      if (a < b) { return 0 }
+      if (a > b) { return 2 }
+      i = (i + 1)
+    }
+    return 1
   }
 
   fn word:void () {

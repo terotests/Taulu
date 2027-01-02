@@ -19,6 +19,8 @@ pub enum Error {
     Transaction,
     Storage,
     Permission,
+    /// An INT literal or result outside the 64 bits.
+    Overflow,
 }
 
 impl fmt::Display for Error {
@@ -35,6 +37,7 @@ impl fmt::Display for Error {
             Error::Transaction => "transaction",
             Error::Storage => "storage",
             Error::Permission => "permission",
+            Error::Overflow => "overflow",
         })
     }
 }
@@ -85,6 +88,13 @@ impl fmt::Display for Value {
             Value::Text(t) => f.write_str(t),
         }
     }
+}
+
+/// A count or a position computed by the engine (SUBSTR, LIMIT, frames) as an
+/// index, as if integers had no bounds: below 0 is 0, past the largest index is
+/// the largest index.
+pub fn position(n: i64) -> usize {
+    usize::try_from(n.max(0)).unwrap_or(usize::MAX)
 }
 
 /// SQL comparison: None when either side is NULL.

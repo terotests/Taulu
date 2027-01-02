@@ -12,6 +12,14 @@ priv fn query_rows(sql: str) -> Vec<Vec<Value>> fails { SqlError } {
 /// The rows in the order they come.
 priv fn ordered(sql: str) -> str fails { SqlError } { show_rows(query_rows(sql)?) }
 
+/// The rows in the order they come, or the kind of the error.
+priv fn outcome(sql: str) -> str {
+    match try ordered(sql) {
+        .Ok(rows) => rows
+        .Err(e) => e.kind.word()
+    }
+}
+
 /// The rows sorted as texts, for queries without ORDER BY.
 priv fn unordered(sql: str) -> str fails { SqlError } {
     let lines = query_rows(sql)?.map { r => show_rows([r.clone()]) }
@@ -258,4 +266,22 @@ test "exec: UPDATE and DELETE find only the rows the user changes" {
     let plan = bind_change(mut b, db, "t", [], [])?
     let run = Run.new(b.common)
     assert matching_rows(plan.step, db, mut run)? == [0]
+}
+test "exec: SUM past 32 bits" { assert outcome("SELECT SUM(a * 2147483647) FROM t") == "85899345880" }
+test "exec: SUM outside the range overflows" { assert outcome("SELECT SUM(a + 9223372036854775787) FROM t") == "overflow" }
+test "exec: SUM outside the range overflows in one group" { assert outcome("SELECT b, SUM(9223372036854775797 + a / 2) FROM t GROUP BY b") == "overflow" }
+test "exec: AVG of a total outside the range overflows" { assert outcome("SELECT AVG(a * 461168601842738790) FROM t") == "overflow" }
+test "exec: AVG of a total inside the range" { assert outcome("SELECT AVG(a * 230584300921369395) FROM t") == "3074457345618258600" }
+test "exec: SUM of the least and the largest INT" { assert outcome("SELECT SUM(CASE WHEN id = 1 THEN 9223372036854775807 WHEN id = 2 THEN -9223372036854775807 - 1 END) FROM t") == "-1" }
+test "exec: COUNT, MIN and MAX of large values do not overflow" {
+    assert outcome("SELECT COUNT(*), MIN(a * 461168601842738790), MAX(0 - a * 461168601842738790) FROM t") == "4|4611686018427387900|-4611686018427387900"
+}
+test "exec: an overflow in WHERE fails" { assert outcome("SELECT id FROM t WHERE a * 922337203685477581 > 0") == "overflow" }
+test "exec: an overflow in HAVING fails" { assert outcome("SELECT COUNT(*) FROM t HAVING COUNT(*) + 9223372036854775807 > 0") == "overflow" }
+test "exec: an overflow in ORDER BY fails" { assert outcome("SELECT id FROM t ORDER BY a * 922337203685477581") == "overflow" }
+test "exec: LIMIT and OFFSET of the largest INT" { assert outcome("SELECT id FROM t ORDER BY id LIMIT 9223372036854775807 OFFSET 9223372036854775807") == "" }
+test "exec: LIMIT of the largest INT gives all rows" { assert outcome("SELECT id FROM t ORDER BY id LIMIT 9223372036854775807 OFFSET 3") == "4" }
+test "exec: an overflow in a recursion fails" { assert outcome("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n * 2 FROM r) SELECT n FROM r") == "overflow" }
+test "exec: a recursion with the largest LIMIT and OFFSET" {
+    assert outcome("WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r LIMIT 9223372036854775807 OFFSET 1") == "2;3"
 }

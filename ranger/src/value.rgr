@@ -1,9 +1,11 @@
 ; A value, comparing, three-valued logic, hash keys and the text form.
 
 ; kind: 0 NULL, 1 INT, 2 TEXT. Static types use the same numbers (0 = untyped).
+; kind 3 is no value but an overflow: what an operator gives when its result is
+; outside the 64 bits of an INT. Eval makes it the error `overflow`.
 class Value {
   def kind:int 0
-  def i:int 0
+  def i:i64 0
   def s:string ""
 }
 
@@ -22,10 +24,15 @@ class Val {
   sfn nul:Value () {
     return (new Value)
   }
-  sfn int:Value (n:int) {
+  sfn int:Value (n:i64) {
     def r:Value (new Value)
     r.kind = 1
     r.i = n
+    return r
+  }
+  sfn overflow:Value () {
+    def r:Value (new Value)
+    r.kind = 3
     return r
   }
   sfn text:Value (s:string) {
@@ -78,7 +85,7 @@ class Val {
 
   ; A hash key; different values have different keys, NULL has its own.
   sfn key:string (a:Value) {
-    if (a.kind == 1) { return ("I" + (to_string a.i)) }
+    if (a.kind == 1) { return ("I" + a.i) }
     if (a.kind == 2) { return ("T" + a.s) }
     return "N"
   }
@@ -102,7 +109,7 @@ class Val {
   }
 
   sfn show:string (a:Value) {
-    if (a.kind == 1) { return (to_string a.i) }
+    if (a.kind == 1) { return ("" + a.i) }
     if (a.kind == 2) { return a.s }
     return "NULL"
   }
@@ -135,6 +142,80 @@ class Val {
     if (a < 0) { return -1 }
     return (1 - a)
   }
+}
+
+; INT is a signed 64-bit integer. Each operation is checked before it is
+; computed, because what comes past the ends differs from target to target.
+class Ints {
+  sfn max:i64 () {
+    return 9223372036854775807
+  }
+  sfn min:i64 () {
+    return -9223372036854775808
+  }
+
+  sfn addFits:boolean (a:i64 b:i64) {
+    if ((b > 0) && (a > (Ints.max() - b))) { return false }
+    if ((b < 0) && (a < (Ints.min() - b))) { return false }
+    return true
+  }
+  sfn subFits:boolean (a:i64 b:i64) {
+    if ((b < 0) && (a > (Ints.max() + b))) { return false }
+    if ((b > 0) && (a < (Ints.min() + b))) { return false }
+    return true
+  }
+  sfn mulFits:boolean (a:i64 b:i64) {
+    if ((a == 0) || (b == 0)) { return true }
+    if (a > 0) {
+      if (b > 0) { return (a <= (idiv Ints.max() b)) }
+      return (b >= (idiv Ints.min() a))
+    }
+    if (b > 0) { return (a >= (idiv Ints.min() b)) }
+    return (a >= (idiv Ints.max() b))
+  }
+
+  ; A position or a count for code that counts in `int`: texts and row lists are
+  ; far shorter than a billion, so a larger number works as it would unbounded.
+  sfn small:int (n:i64) {
+    if (n > 1000000000) { return 1000000000 }
+    if (n < -1000000000) { return -1000000000 }
+    def r:int 0
+    r = n
+    return r
+  }
+
+  ; The INT of a run of decimal digits, with a `-` before them when `negative`:
+  ; `ok` says whether it fits. Counts down, so that the smallest INT fits.
+  sfn parse:i64 (digits:string negative:boolean st:IntsParse) {
+    def n:int (strlen digits)
+    def v:i64 0
+    def i:int 0
+    st.ok = (n > 0)
+    while (i < n) {
+      def d:int ((charAt digits i) - 48)
+      if ((d < 0) || (d > 9)) {
+        st.ok = false
+        return 0
+      }
+      def limit:i64 (idiv (Ints.min() + d) 10)
+      if (v < limit) {
+        st.ok = false
+        return 0
+      }
+      v = ((v * 10) - d)
+      i = (i + 1)
+    }
+    if negative { return v }
+    if (v == Ints.min()) {
+      st.ok = false
+      return 0
+    }
+    return (0 - v)
+  }
+}
+
+class IntsParse {
+  def ok:boolean false
 }
 
 ; Text is UTF-8 and a character is one code point, whatever unit the strings of

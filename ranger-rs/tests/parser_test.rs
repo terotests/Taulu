@@ -1,7 +1,7 @@
 use ranger::prelude::*;
 
 use crate::ast::*;
-use crate::parser::Parser;
+use crate::parser::{Parser, MAX_DEPTH};
 use crate::value::{show, Value};
 
 fn list(args: &Vec<Expr>) -> string {
@@ -582,8 +582,8 @@ fn three_hundred_parentheses_parse() {
 }
 
 #[test]
-fn a_chain_of_a_thousand_operators_is_one_node() {
-    let src = format!("SELECT a{};", " AND a".repeat(1000));
+fn a_chain_of_four_hundred_operators_is_one_node() {
+    let src = format!("SELECT a{};", " AND a".repeat(400));
     let mut p = Parser::new(&src);
     let count = match p.statement() {
         Ok(Statement::Select(q)) => match &q.parts[0].select.items[0] {
@@ -595,7 +595,193 @@ fn a_chain_of_a_thousand_operators_is_one_node() {
         },
         _ => 0,
     };
-    assert_eq!(count, 1001);
+    assert_eq!(count, 401);
+}
+
+// ---- nesting depth
+
+/// The error of the statement, or `ok`.
+fn error_of(src: &str) -> string {
+    let mut p = Parser::new(src);
+    match p.statement() {
+        Ok(_) => "ok".to_string(),
+        Err(e) => e,
+    }
+}
+
+/// What `f` gives, run on a stack as large as the release build's: the frames
+/// of a test build are many times larger.
+fn on_big_stack(f: fn() -> string) -> string {
+    std::thread::Builder::new().stack_size(64 << 20).spawn(f).unwrap().join().unwrap()
+}
+
+/// `n` times `pre`, then `mid`, then `n` times `post`.
+fn deep(n: usize, pre: &str, mid: &str, post: &str) -> string {
+    format!("{}{}{}", pre.repeat(n), mid, post.repeat(n))
+}
+
+fn four_hundred_levels() -> string {
+    let cases = vec![
+        format!("SELECT {};", deep(400, "(", "1", ")")),
+        format!("SELECT 1{};", " + 1".repeat(399)),
+        format!("SELECT {}1;", "NOT ".repeat(400)),
+        format!("SELECT {}1;", "- ".repeat(400)),
+        format!("SELECT {};", deep(400, "ABS(", "1", ")")),
+        format!("SELECT {};", deep(400, "CASE WHEN 1 THEN ", "1", " END")),
+        format!("SELECT {};", deep(400, "(SELECT ", "1", ")")),
+        format!("SELECT {};", deep(200, "1 IN (SELECT ", "1", ")")),
+        format!("SELECT 1{};", " UNION SELECT 1".repeat(399)),
+    ];
+    let mut out: Vec<string> = Vec::new();
+    for c in cases.iter() {
+        out.push(error_of(c));
+    }
+    out.join(" ")
+}
+
+#[test]
+fn four_hundred_levels_of_each_kind_parse() {
+    assert_eq!(on_big_stack(four_hundred_levels), "ok ok ok ok ok ok ok ok ok");
+}
+
+fn one_level_too_deep() -> string {
+    let n = MAX_DEPTH as usize + 1;
+    let cases = vec![
+        format!("SELECT {};", deep(n, "(", "1", ")")),
+        format!("SELECT 1{};", " + 1".repeat(n)),
+        format!("SELECT 1{};", " AND 1".repeat(n)),
+        format!("SELECT 1{};", " || 1".repeat(n)),
+        format!("SELECT {}1;", "NOT ".repeat(n)),
+        format!("SELECT {}1;", "- ".repeat(n)),
+        format!("SELECT {};", deep(n, "ABS(", "1", ")")),
+        format!("SELECT {};", deep(n, "CASE WHEN 1 THEN ", "1", " END")),
+        format!("SELECT {};", deep(n, "(SELECT ", "1", ")")),
+        format!("SELECT {};", deep(n, "EXISTS (SELECT ", "1", ")")),
+        format!("SELECT {};", deep(n, "(1 IN ", "(1)", ")")),
+        format!("SELECT {};", deep(n, "(1 BETWEEN 0 AND ", "1", ")")),
+        format!("SELECT {};", deep(n, "('a' LIKE ", "'a'", ")")),
+        format!("SELECT {};", deep(n, "((", "1", ") IS NULL)")),
+        format!("SELECT 1{};", " UNION ALL SELECT 1".repeat(n)),
+    ];
+    let mut out: Vec<string> = Vec::new();
+    for c in cases.iter() {
+        out.push(error_of(c));
+    }
+    out.join(" ")
+}
+
+#[test]
+fn more_than_the_limit_of_each_kind_is_a_syntax_error() {
+    assert_eq!(on_big_stack(one_level_too_deep), vec!["syntax"; 15].join(" "));
+}
+
+fn far_too_deep() -> string {
+    let cases = vec![
+        format!("SELECT {};", deep(100000, "(", "1", ")")),
+        format!("SELECT {};", deep(100000, "(SELECT ", "1", ")")),
+        format!("UPDATE t SET a = {};", deep(100000, "ABS(", "1", ")")),
+    ];
+    let mut out: Vec<string> = Vec::new();
+    for c in cases.iter() {
+        out.push(error_of(c));
+    }
+    out.join(" ")
+}
+
+#[test]
+fn a_very_deep_statement_is_a_syntax_error_without_deep_recursion() {
+    assert_eq!(on_big_stack(far_too_deep), "syntax syntax syntax");
+}
+
+#[test]
+fn the_depth_starts_again_with_each_statement() {
+    let one = format!("SELECT {};", deep(300, "(", "1", ")"));
+    let mut p = Parser::new(&format!("{}{}", one, one));
+    let first = p.statement().is_ok();
+    assert_eq!((first, p.statement().is_ok()), (true, true));
+}
+
+#[test]
+fn a_statement_after_a_too_deep_one_parses() {
+    let mut p = Parser::new(&format!("SELECT {}; SELECT 1;", deep(600, "(", "1", ")")));
+    let first = p.statement().is_ok();
+    p.skip();
+    assert_eq!((first, p.statement().is_ok()), (false, true));
+}
+
+// ---- integer literals
+
+#[test]
+fn literals_keep_64_bits() {
+    assert_eq!(ex("2147483648, 9007199254740993, 9223372036854775807, 007"), "2147483648 9007199254740993 9223372036854775807 7");
+}
+
+#[test]
+fn a_literal_past_the_range_is_an_overflow() {
+    assert_eq!((ex("9223372036854775808"), ex("99999999999999999999999")), ("overflow".to_string(), "overflow".to_string()));
+}
+
+#[test]
+fn the_smallest_int_is_a_literal_right_after_a_minus() {
+    assert_eq!(ex("-9223372036854775808"), "-9223372036854775808");
+}
+
+#[test]
+fn a_minus_before_the_smallest_int_keeps_the_others() {
+    assert_eq!(ex("- - -9223372036854775808, 1 - -9223372036854775808"), "(Neg (Neg -9223372036854775808)) (Sub 1 -9223372036854775808)");
+}
+
+#[test]
+fn two_to_the_63_in_parentheses_is_an_overflow() {
+    assert_eq!((ex("-(9223372036854775808)"), ex("- 9223372036854775809")), ("overflow".to_string(), "overflow".to_string()));
+}
+
+#[test]
+fn a_default_may_be_the_smallest_int() {
+    assert_eq!(st("CREATE TABLE d (a INT DEFAULT -9223372036854775808, b INT DEFAULT -3);"), "create d a:Int:false:false:-9223372036854775808 b:Int:false:false:-3");
+}
+
+#[test]
+fn a_default_past_the_range_is_an_overflow() {
+    assert_eq!((st("CREATE TABLE d (a INT DEFAULT 9223372036854775808);"), st("CREATE TABLE d (a INT DEFAULT -9223372036854775809);")), ("overflow".to_string(), "overflow".to_string()));
+}
+
+#[test]
+fn the_first_problem_from_the_left_is_the_error() {
+    let mut p = Parser::new("SELECT 9223372036854775808 FROM; SELECT 1 FROM WHERE 9223372036854775808; SELECT (((9223372036854775808;");
+    let mut out: Vec<string> = Vec::new();
+    for _ in 0..3 {
+        match p.statement() {
+            Ok(_) => out.push("ok".to_string()),
+            Err(e) => {
+                out.push(e);
+                p.skip();
+            }
+        }
+    }
+    assert_eq!(out.join(" "), "overflow syntax overflow");
+}
+
+#[test]
+fn limit_offset_and_frames_past_the_range_are_an_overflow() {
+    let got = vec![
+        st("SELECT 1 LIMIT 9223372036854775808;"),
+        st("SELECT 1 LIMIT 1 OFFSET 9223372036854775808;"),
+        st("SELECT SUM(1) OVER (ROWS BETWEEN 9223372036854775808 PRECEDING AND CURRENT ROW);"),
+        st("SELECT NTILE(9223372036854775808) OVER ();"),
+    ];
+    assert_eq!(got.join(" "), "overflow overflow overflow overflow");
+}
+
+#[test]
+fn huge_counts_are_cut_to_most() {
+    let got = st("SELECT 1 LIMIT 9223372036854775807 OFFSET 9223372036854775807;");
+    assert_eq!(got, format!("select 1 limit {} offset {}", MOST, MOST));
+}
+
+#[test]
+fn huge_frame_offsets_are_cut_to_most() {
+    assert_eq!(ex("SUM(a) OVER (ROWS BETWEEN 9223372036854775807 PRECEDING AND 9223372036854775807 FOLLOWING)"), format!("(Sum a n1 part order 0:-{}..0:{})", MOST, MOST));
 }
 
 // ---- the text of a statement
