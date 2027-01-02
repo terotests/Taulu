@@ -6,7 +6,7 @@ use crate::binder;
 use crate::catalog::{Catalog, Policy, View};
 use crate::eval::{check_row, eval, eval_all, Env};
 use crate::exec;
-use crate::journal::{Journal, Op};
+use crate::journal::{record, Journal, Op};
 use crate::parser::Parser;
 use crate::plan::InsertSource;
 use crate::security;
@@ -65,7 +65,8 @@ pub fn run_with(
 }
 
 /// Runs the statement of a `Q` op of the file. The UNIQUE of an index made there
-/// was checked when it was committed, and what a view reads may be gone.
+/// was checked when it was committed, and what a view or a foreign key names may be
+/// gone or made later (a compact file keeps the order things were made in).
 fn run_sql(catalog: &mut Catalog, sql: &str) {
     catalog.set_statement(sql);
     let mut parser = Parser::new(sql);
@@ -78,6 +79,11 @@ fn run_sql(catalog: &mut Catalog, sql: &str) {
             }
             Ok(Statement::CreateView { name, columns, query }) => {
                 let _ = catalog.create_view(&name, View { columns, query });
+            }
+            Ok(Statement::CreateTable { name, columns, checks, foreign }) => {
+                if let Ok((columns, constraints)) = binder::bind_table_from_file(catalog, &name, &columns, &checks, &foreign) {
+                    let _ = catalog.create_constrained(&name, columns, constraints);
+                }
             }
             Ok(statement) => {
                 let _ = execute(catalog, statement, sql, None);
@@ -123,7 +129,7 @@ impl Engine {
                 ended.map(|_| "ok\n".to_string())
             }
             Statement::Begin | Statement::Commit | Statement::Rollback => Err(Error::Transaction),
-            Statement::Sync(_) if open => Err(Error::Transaction),
+            Statement::Sync(_) | Statement::Vacuum if open => Err(Error::Transaction),
             _ if open => self.change(statement, parser, open),
             Statement::Query(_) => {
                 self.take(Lock::Shared)?;
@@ -137,6 +143,13 @@ impl Engine {
                 self.release()?;
                 result
             }
+            Statement::Vacuum => {
+                self.check(&statement, open)?;
+                self.take(Lock::Exclusive).map_err(|_| Error::Storage)?;
+                let result = self.vacuum();
+                self.release()?;
+                result.map(|_| "ok\n".to_string()).map_err(|_| Error::Storage)
+            }
             _ => {
                 self.take(Lock::Exclusive)?;
                 let result = self.alone(statement, parser);
@@ -149,7 +162,7 @@ impl Engine {
     /// Whether the user may run the statement, and it may stand here.
     fn check(&self, statement: &Statement, open: bool) -> Result<(), Error> {
         security::may_run(statement, &self.catalog, self.copies.user().is_some())?;
-        if open && matches!(statement, Statement::SetUser(_)) {
+        if open && matches!(statement, Statement::SetUser(_) | Statement::Vacuum) {
             return Err(Error::Transaction);
         }
         Ok(())
@@ -191,7 +204,30 @@ impl Engine {
         }
         self.catalog.commit()?;
         marks.iter().for_each(|mark| self.copies.read(&mut self.catalog, mark, run_sql));
+        self.vacuum_if_large();
         Ok(())
+    }
+
+    /// Replaces the file, whose exclusive lock is held and all of it read, with a
+    /// compact file of the same database: a local copy's last snapshot and pending
+    /// records, or one record of everything. Nothing without a file.
+    fn vacuum(&mut self) -> Result<(), Error> {
+        let Some(journal) = &mut self.journal else { return Ok(()) };
+        let body = if self.copies.is_local() {
+            journal.from_snapshot()?
+        } else {
+            let ops = self.copies.compact(&self.catalog);
+            if ops.is_empty() { Vec::new() } else { record(&ops) }
+        };
+        journal.replace(&body)
+    }
+
+    /// After a record was appended: a VACUUM when the file has grown large. The
+    /// commit stands when it fails.
+    fn vacuum_if_large(&mut self) {
+        if self.journal.as_ref().is_some_and(Journal::is_large) {
+            let _ = self.vacuum();
+        }
     }
 
     fn rollback(&mut self) -> Result<(), Error> {
@@ -203,14 +239,26 @@ impl Engine {
     fn sync(&mut self, path: &str) -> Result<String, Error> {
         let Some(journal) = &mut self.journal else { return Err(Error::Storage) };
         let (pushed, rejected) = sync::sync(&mut self.catalog, journal, &mut self.copies, path, run_sql)?;
+        self.vacuum_if_large();
         Ok(format!("pushed {} rejected {}\n", pushed, rejected))
     }
 
     /// Takes the lock of the file and applies what other processes committed.
     fn take(&mut self, lock: Lock) -> Result<(), Error> {
         let Some(journal) = &mut self.journal else { return Ok(()) };
+        if journal.lock(lock, false)? {
+            // The file was replaced: it is read again from its start.
+            let user = self.catalog.user().to_string();
+            self.catalog.clear();
+            self.catalog.set_user(&user);
+            self.copies = Copies::default();
+        }
         let copies = &mut self.copies;
-        journal.take(lock, &mut self.catalog, &mut |catalog, op| copies.read(catalog, op, run_sql))
+        let caught = journal.catch_up(&mut self.catalog, &mut |catalog, op| copies.read(catalog, op, run_sql));
+        if caught.is_err() {
+            let _ = journal.release();
+        }
+        caught
     }
 
     fn release(&mut self) -> Result<(), Error> {
@@ -258,6 +306,8 @@ fn execute(
         Statement::SetUser(name) => catalog.set_user(&name),
         // The engine runs it when it has a file.
         Statement::Sync(_) => return Err(Error::Storage),
+        // Without a file there is nothing to make compact.
+        Statement::Vacuum => {}
         Statement::Begin => catalog.begin()?,
         Statement::Commit => catalog.commit()?,
         Statement::Rollback => catalog.rollback()?,

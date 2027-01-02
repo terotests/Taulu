@@ -788,3 +788,138 @@ fn the_file_holds_what_the_actions_changed() {
     on_file(&script, &path);
     assert_eq!(on_file("SELECT a FROM k; SELECT COUNT(*) FROM p;", &path), "a\n2\n(1 rows)\n?\n2\n(1 rows)\n");
 }
+
+// ---- VACUUM
+
+#[test]
+fn vacuum_without_a_file_prints_ok() {
+    assert_eq!(run("VACUUM; SELECT 1 AS a;"), "ok\na\n1\n(1 rows)\n");
+}
+
+#[test]
+fn vacuum_in_a_transaction_is_a_transaction_error() {
+    let path = scratch("engine-vacuum-open");
+    assert_eq!((run("BEGIN; VACUUM;"), on_file("BEGIN; VACUUM; ROLLBACK;", &path)), ("ok\nerror: transaction\n".to_string(), "ok\nerror: transaction\nok\n".to_string()));
+}
+
+#[test]
+fn vacuum_makes_the_file_one_record_of_the_database() {
+    let path = scratch("engine-vacuum-one");
+    on_file("CREATE TABLE t (a INT, s TEXT); CREATE TABLE x (b INT); INSERT INTO t VALUES (1, 'x'), (2, 'y'); UPDATE t SET a = 3 WHERE a = 1; DROP TABLE x; CREATE INDEX i ON t (s);", &path);
+    on_file("VACUUM;", &path);
+    let rec = journal::record("Q T30:CREATE TABLE t (a INT, s TEXT)\nQ T23:CREATE INDEX i ON t (s)\n+ t I2 T1:y\n+ t I3 T1:x\n");
+    assert_eq!(contents(&path), journal::compact_file(1, &rec));
+}
+
+#[test]
+fn vacuum_of_an_empty_database_leaves_only_the_first_line() {
+    let path = scratch("engine-vacuum-empty");
+    on_file("CREATE TABLE t (a INT); DROP TABLE t; VACUUM; VACUUM;", &path);
+    assert_eq!(contents(&path), "taulu 1 2 13\n");
+}
+
+#[test]
+fn a_script_with_vacuums_prints_what_it_prints_without_them() {
+    let path = scratch("engine-vacuum-parts");
+    let mut parts = String::new();
+    let mut whole = String::new();
+    for i in 0..PARTS.len() {
+        let part = if i == 4 { format!("{} ROLLBACK;", PARTS[i]) } else { PARTS[i].to_string() };
+        whole.push_str(&part);
+        parts.push_str(&on_file(&format!("{} VACUUM;", part), &path));
+        parts = parts.trim_end_matches("ok\n").to_string();
+        parts.push_str(if i == 4 { "ok\n" } else { "" });
+    }
+    assert_eq!(parts.replace("ok\n", ""), run(&whole).replace("ok\n", ""));
+}
+
+#[test]
+fn vacuum_is_for_every_user_and_in_a_local_copy() {
+    let (_server, copy) = with_copy("engine-vacuum-copy");
+    let path = scratch("engine-vacuum-user");
+    assert_eq!((as_user("VACUUM;", &path, "bob"), on_file("VACUUM;", &copy)), ("ok\n".to_string(), "ok\n".to_string()));
+}
+
+#[test]
+fn a_vacuumed_local_copy_is_its_snapshot_and_pending_records() {
+    let (server, copy) = with_copy("engine-vacuum-pending");
+    on_file("INSERT INTO p VALUES (5, 'ann', 5);", &copy);
+    let before = contents(&copy);
+    let at = before.find("R ").unwrap();
+    on_file("VACUUM;", &copy);
+    let after = contents(&copy);
+    let got = on_file(&format!("SELECT * FROM taulu_pending; SYNC '{}'; SELECT id FROM p ORDER BY id;", server), &copy);
+    assert_eq!((after[after.find('\n').unwrap() + 1..].to_string(), after.starts_with("taulu 1 1 "), got), (before[at..].to_string(), true, "n|sql\n1|INSERT INTO p VALUES (5, 'ann', 5)\n(1 rows)\npushed 1 rejected 0\nid\n1\n5\n(2 rows)\n".to_string()));
+}
+
+#[test]
+fn a_vacuumed_server_answers_an_old_push_as_before() {
+    let (server, copy) = with_copy("engine-vacuum-server");
+    on_file("INSERT INTO p VALUES (5, 'ann', 5); DELETE FROM p WHERE id = 1; INSERT INTO p VALUES (5, 'ann', 6);", &copy);
+    let old = contents(&copy);
+    let sync = format!("SYNC '{}'; SELECT * FROM taulu_rejected;", server);
+    let first = on_file(&sync, &copy);
+    on_file("VACUUM;", &server);
+    let kept = contents(&server);
+    let _ = std::fs::write(&copy, &old);
+    let again = on_file(&sync, &copy);
+    assert_eq!((again, contents(&server) == kept), (first, true));
+}
+
+#[test]
+fn another_session_reads_the_compact_file_and_commits_into_it() {
+    let path = scratch("engine-vacuum-other");
+    let mut a = crate::engine::open(&path, "").unwrap();
+    a.script("CREATE TABLE t (a INT); INSERT INTO t VALUES (1);");
+    let mut b = crate::engine::open(&path, "").unwrap();
+    b.script("INSERT INTO t VALUES (2); VACUUM; INSERT INTO t VALUES (3);");
+    let seen = a.script("INSERT INTO t VALUES (4); SELECT a FROM t ORDER BY a;");
+    let fresh = on_file("SELECT a FROM t ORDER BY a;", &path);
+    assert_eq!((seen, fresh, contents(&path).starts_with("taulu 1 1 ")), ("inserted 1\na\n1\n2\n3\n4\n(4 rows)\n".to_string(), "a\n1\n2\n3\n4\n(4 rows)\n".to_string(), true));
+}
+
+#[test]
+fn a_session_that_vacuumed_goes_on_with_the_new_file() {
+    let path = scratch("engine-vacuum-self");
+    let mut a = crate::engine::open(&path, "").unwrap();
+    a.script("CREATE TABLE t (a INT); INSERT INTO t VALUES (1); VACUUM;");
+    let mut b = crate::engine::open(&path, "").unwrap();
+    b.script("INSERT INTO t VALUES (2);");
+    assert_eq!(a.script("INSERT INTO t VALUES (3); VACUUM; SELECT COUNT(*) AS n FROM t;"), "inserted 1\nok\nn\n3\n(1 rows)\n");
+}
+
+#[test]
+fn a_vacuum_that_cannot_write_is_a_storage_error_and_changes_nothing() {
+    let path = scratch("engine-vacuum-fail");
+    on_file("CREATE TABLE t (a INT); INSERT INTO t VALUES (1);", &path);
+    let before = contents(&path);
+    let _ = std::fs::create_dir_all(format!("{}.vacuum", path));
+    let got = on_file("VACUUM; SELECT a FROM t;", &path);
+    let _ = std::fs::remove_dir(format!("{}.vacuum", path));
+    assert_eq!((got, contents(&path)), ("error: storage\na\n1\n(1 rows)\n".to_string(), before));
+}
+
+#[test]
+fn a_left_vacuum_file_is_never_read_and_is_overwritten() {
+    let path = scratch("engine-vacuum-left");
+    let _ = std::fs::write(format!("{}.vacuum", path), "taulu 1\nR 9 9\nrubbish and more rubbish");
+    on_file("CREATE TABLE t (a INT); VACUUM;", &path);
+    assert_eq!(on_file("SELECT COUNT(*) AS n FROM t;", &path), "n\n0\n(1 rows)\n");
+}
+
+#[test]
+fn a_file_grown_past_1_mib_and_twice_its_compact_size_is_made_compact() {
+    let path = scratch("engine-vacuum-auto");
+    on_file(&format!("CREATE TABLE t (n INT, s TEXT); INSERT INTO t VALUES (0, '{}');", "x".repeat(4000)), &path);
+    let out = on_file(&"UPDATE t SET n = n + 1; ".repeat(200), &path);
+    let size = contents(&path).as_bytes().len();
+    let got = on_file("SELECT n, LENGTH(s) AS l FROM t;", &path);
+    assert_eq!((out, size < 1048576, got, contents(&path).starts_with("taulu 1 1 ")), ("updated 1\n".repeat(200), true, "n|l\n200|4000\n(1 rows)\n".to_string(), true));
+}
+
+#[test]
+fn a_small_file_is_not_made_compact_by_itself() {
+    let path = scratch("engine-vacuum-small");
+    on_file("CREATE TABLE t (n INT); INSERT INTO t VALUES (1); UPDATE t SET n = 2; UPDATE t SET n = 3;", &path);
+    assert!(contents(&path).starts_with("taulu 1\n"));
+}

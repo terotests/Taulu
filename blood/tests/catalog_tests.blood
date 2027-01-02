@@ -512,6 +512,11 @@ test "catalog: the definitions are the CREATE statements of what exists, in thei
     assert std.text.join(db.definitions("bob"), ";") == "CREATE ROLE r;CREATE TABLE b (x INT);CREATE VIEW v AS SELECT 1;CREATE INDEX i ON b (x);CREATE USER bob ROLE r;CREATE POLICY p ON b TO r USING (1)"
     assert std.text.join(db.definitions("nobody"), ";") == "CREATE ROLE r;CREATE TABLE b (x INT);CREATE VIEW v AS SELECT 1;CREATE INDEX i ON b (x);CREATE POLICY p ON b TO r USING (1)"
 }
+test "catalog: all the definitions hold every user" {
+    let db = Catalog.new()
+    for s in ["CREATE ROLE r", "CREATE USER eve", "CREATE TABLE a (x INT)", "CREATE USER bob ROLE r", "CREATE TABLE b (x INT)", "DROP TABLE a"] { load_definition(s, mut db) }
+    assert std.text.join(db.all_definitions(), ";") == "CREATE ROLE r;CREATE USER eve;CREATE USER bob ROLE r;CREATE TABLE b (x INT)"
+}
 test "catalog: a row is found by its values with and without a key" {
     let db = keyed_db()?
     make_table(mut db, "CREATE TABLE d (a INT, b TEXT)", "1|x;NULL|x;1|x;2|NULL")?

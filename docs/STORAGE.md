@@ -60,7 +60,7 @@ snapshot. Some choices and their limits:
 - **The whole snapshot is sent again** at each SYNC. That is right also when a policy changed, but costs
   the size of what the user may read. Sending only the records after the last SYNC, filtered by the
   policies, is the next step; a new snapshot is then needed only after a `Q`.
-- **The copy's log grows** by a snapshot per SYNC until there is compaction (below).
+- **The copy's log grows** by a snapshot per SYNC; compaction (below) keeps only the last snapshot and the pending work.
 - **A copy belongs to one place.** The server knows a transaction by copy and number. Two devices that
   work on duplicates of one copy file would use the same numbers, and the server would take the second
   one's transactions for the first one's. Each device must make its own copy with SYNC.
@@ -72,11 +72,19 @@ snapshot. Some choices and their limits:
 ## Compaction and size
 
 The log grows with every change, also when the same row is updated again and
-again. The next format step is a **checkpoint**: the writer writes the whole
-database as one record (`Q` statements and `+` rows) to a new file, flushes it and
-renames it over the old one; the header line gets a generation number, and a reader
-whose generation is old reads the new file from the start. Checkpoint when the log is,
-say, twice the size of the data.
+again. `VACUUM` (round 9, [the rules](rounds/9-vacuum.md)) writes the whole database as
+one record (`Q` statements and `+` rows, and on a server the copies it knows and what it
+decided for each pushed transaction) to `<file>.vacuum`, flushes it and renames it over
+the file. The header line becomes `taulu 1 <generation> <size>`; a process that takes the
+lock and finds another generation at the path reads the new file from the start. A commit
+that leaves the file over 1 MiB and over twice the size in its header runs VACUUM by itself,
+so the file stays within about twice the data. *Tried* with the Rust build: 1,000,000 rows
+make a 24 MB file; after five `UPDATE t SET v = v + 1` it is still 24 MB (329 MB before
+compaction), and opening it to count the rows takes 1.5 s.
+
+In the browser (`wasm/opfs.mjs`) a file with an open access handle cannot be renamed, so the
+host copies the compact file over the database file and empties the `.vacuum` file; unlike
+the rename on a disk, a tab closed in the middle of that copy can leave a broken file.
 
 When the database no longer fits in memory the log becomes the write-ahead log of
 a page file: tables and indexes as B-trees in fixed-size pages, the log replayed

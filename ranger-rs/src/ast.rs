@@ -177,6 +177,7 @@ pub enum Statement {
     DropPolicy(DropPolicy),
     SetUser(string),
     Sync(string),
+    Vacuum,
     Insert(Insert),
     Update(Update),
     Delete(Delete),

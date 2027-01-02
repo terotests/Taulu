@@ -118,6 +118,11 @@ fn a_token_knows_its_byte_offsets() {
 }
 
 #[test]
+fn vacuum_is_a_keyword() {
+    assert_eq!(show("VACUUM vacuum"), "Keyword:vacuum Keyword:vacuum");
+}
+
+#[test]
 fn the_words_of_users_policies_and_sync_are_keywords() {
     assert_eq!(show("ROLE User policy FOR to USING sync CURRENT_USER"), "Keyword:role Keyword:user Keyword:policy Keyword:for Keyword:to Keyword:using Keyword:sync Keyword:current_user");
 }

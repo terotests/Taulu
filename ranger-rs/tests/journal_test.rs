@@ -451,3 +451,138 @@ fn integers_of_64_bits_read_back_exactly() {
     let f = file(vec!["+ t I9223372036854775807 I-9223372036854775808 I9007199254740993 I-2147483649\n"]);
     assert_eq!(read_all(&f), "+ t 9223372036854775807 -9223372036854775808 9007199254740993 -2147483649");
 }
+
+// ---- the first line and compact files
+
+fn header_of(line: &str) -> (int, int) {
+    let h = read_header(line);
+    (h.generation, h.size)
+}
+
+#[test]
+fn the_first_line_alone_is_generation_0_and_size_0() {
+    assert_eq!(header_of("taulu 1"), (0, 0));
+}
+
+#[test]
+fn the_first_line_may_have_a_generation_and_a_size() {
+    assert_eq!(header_of("taulu 1 3 1234"), (3, 1234));
+}
+
+#[test]
+fn any_other_first_line_is_no_database() {
+    let bad = ["taulu 2", "taulu 1 ", "taulu 1 3", "taulu 1 3 ", "taulu 1  3 4", "taulu 1 3  4", "taulu 1 -3 4", "taulu 1 3 4 5", "taulu 1 x 4", "taulu 10", "", "taulu"];
+    let mut out: Vec<int> = Vec::new();
+    for b in bad.iter() {
+        out.push(read_header(b).generation);
+    }
+    assert_eq!(out, vec![-1; 12]);
+}
+
+#[test]
+fn the_reader_takes_the_generation_and_size_of_the_first_line() {
+    let data = format!("taulu 1 2 40\n{}", record("+ k I1 N\n"));
+    let mut r = Reader::new(&data, 0);
+    assert_eq!((r.header(), r.generation, r.size, r.end, r.next().is_some()), (true, 2, 40, 13, true));
+}
+
+#[test]
+fn a_file_with_another_first_line_is_not_read() {
+    assert_eq!((read_all("taulu 1 1\n"), read_all("taulu 1 1 5"), read_all("taulu 11\n")), ("not a database".to_string(), "not a database".to_string(), "not a database".to_string()));
+}
+
+#[test]
+fn a_compact_file_has_the_generation_and_its_own_size_in_the_first_line() {
+    let rec = record("+ k I1 N\n");
+    let f = compact_file(4, &rec);
+    let h = read_header(&f[0..f.find('\n').unwrap()]);
+    assert_eq!((h.generation, h.size, f.as_bytes().len() as int, f.ends_with(&rec)), (4, f.as_bytes().len() as int, f.as_bytes().len() as int, true));
+}
+
+#[test]
+fn the_size_counts_a_digit_that_the_size_itself_adds() {
+    // 986 bytes of records and 14 of the first line make 1000, with one digit more
+    let rest = "x".repeat(986);
+    let f = compact_file(1, &rest);
+    assert_eq!(f[0..f.find('\n').unwrap() + 1].to_string(), format!("taulu 1 1 {}\n", f.as_bytes().len()));
+}
+
+#[test]
+fn an_empty_database_is_a_compact_file_without_a_record() {
+    assert_eq!(compact_file(1, &compact_records("")), "taulu 1 1 13\n");
+}
+
+#[test]
+fn the_contents_are_the_definitions_and_then_the_rows_of_each_table() {
+    let mut c = Catalog::new();
+    c.create_table("k", vec![column("id", Ty::Int, true), column("s", Ty::Text, false)]);
+    c.define("CREATE TABLE k");
+    c.end_statement(true);
+    let k = c.table("k");
+    c.load(k, &pair(Value::Int(1), text("a")));
+    c.load(k, &pair(Value::Int(2), Value::Null));
+    c.unload(k, 0);
+    assert_eq!(contents(&c), "Q T14:CREATE TABLE k\n+ k I2 N\n");
+}
+
+#[test]
+fn applying_the_contents_gives_the_same_tables() {
+    let mut c = Catalog::new();
+    c.create_table("k", vec![column("id", Ty::Int, true), column("s", Ty::Text, false)]);
+    c.define("CREATE TABLE k (id INT PRIMARY KEY, s TEXT)");
+    c.end_statement(true);
+    let k = c.table("k");
+    c.load(k, &pair(Value::Int(1), text("a b")));
+    c.load(k, &pair(Value::Int(2), Value::Null));
+    let mut r = Reader::new(&compact_records(&contents(&c)), 0);
+    let ops = r.next().unwrap();
+    let mut other = catalog();
+    let mut a = Applier::new();
+    for op in ops.iter() {
+        if op.kind == ADD {
+            a.apply(&mut other, op);
+        }
+    }
+    a.finish(&mut other);
+    assert_eq!(table(&other, 0), table(&c, 0));
+}
+
+#[test]
+fn an_outcome_op_has_a_copy_a_seq_and_a_reason() {
+    let op = value_op(OUTCOME, &row(vec![Value::Int(2), Value::Int(7), text("")]));
+    let mut r = Reader::new(&record(&op), 0);
+    let ops = r.next().unwrap();
+    assert_eq!((op, ops[0].kind, show(&ops[0].row.v[1])), ("O I2 I7 T0:\n".to_string(), OUTCOME, "7".to_string()));
+}
+
+#[test]
+fn an_outcome_op_without_its_reason_is_torn() {
+    assert!(Reader::new(&record("O I2 I7\n"), 0).next().is_none());
+}
+
+#[test]
+fn replace_puts_the_text_at_the_path_and_leaves_the_vacuum_file() {
+    let path = crate::vfs_test::scratch("journal-replace");
+    let _ = std::fs::write(&path, "old");
+    let _ = std::fs::write(format!("{}.vacuum", path), "left from before, and longer");
+    let ok = replace(&path, "new");
+    assert_eq!((ok, std::fs::read_to_string(&path).unwrap_or_default(), std::path::Path::new(&format!("{}.vacuum", path)).exists()), (true, "new".to_string(), false));
+}
+
+#[test]
+fn replace_that_cannot_write_leaves_the_file_as_it_was() {
+    let path = crate::vfs_test::scratch("journal-replace-fail");
+    let _ = std::fs::write(&path, "old");
+    // the place of the vacuum file is a folder
+    let _ = std::fs::create_dir_all(format!("{}.vacuum", path));
+    let ok = replace(&path, "new");
+    let _ = std::fs::remove_dir(format!("{}.vacuum", path));
+    assert_eq!((ok, std::fs::read_to_string(&path).unwrap_or_default()), (false, "old".to_string()));
+}
+
+#[test]
+fn generation_at_reads_the_first_line_of_the_path() {
+    let path = crate::vfs_test::scratch("journal-generation");
+    let _ = std::fs::write(&path, "taulu 1 5 99\nR");
+    assert_eq!((generation_at(&path), generation_at(&crate::vfs_test::scratch("journal-generation-none"))), (5, -1));
+}

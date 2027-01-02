@@ -2,8 +2,11 @@
 //! records after an offset (a torn last one left out), and applying a record to
 //! the catalog.
 //!
-//!     taulu 1\n
+//!     taulu 1\n  or  taulu 1 <generation> <size>\n
 //!     R <length> <check>\n<payload>     one per committed transaction
+//!
+//! A compact file (VACUUM) has the next generation, its own size in bytes, and one
+//! record of the whole database (none when it is empty).
 //!
 //! The payload is ops, each ending with `\n`: `Q <text>` (a CREATE or DROP as
 //! written), `+ <table> <value> ...` (add a row), `- <table> <value> ...` (remove
@@ -11,7 +14,7 @@
 
 use crate::catalog::Catalog;
 use crate::value::{Error, FastBuild, Row, Value};
-use crate::vfs::{Lock, Vfs};
+use crate::vfs::{first_line, rename, Lock, Vfs, LINE};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -36,6 +39,9 @@ pub enum Op {
     Returned(i64, String, String),
     /// `L`: the statements of a pending transaction.
     Statements(String),
+    /// `O`: what the server decided for the transaction of a copy with a number: an
+    /// empty reason when it was accepted.
+    Outcome(i64, i64, String),
 }
 
 /// Carries out an op that is not about a row.
@@ -68,6 +74,7 @@ fn fields(op: &Op) -> (u8, Vec<Value>) {
         Op::Snapshot(copy, user, seq) => (b'B', vec![Value::Int(*copy), text(user), Value::Int(*seq)]),
         Op::Returned(n, reason, sql) => (b'X', vec![Value::Int(*n), text(reason), text(sql)]),
         Op::Statements(sql) => (b'L', vec![text(sql)]),
+        Op::Outcome(copy, seq, reason) => (b'O', vec![Value::Int(*copy), Value::Int(*seq), text(reason)]),
         Op::Add(..) | Op::Remove(..) => (b'?', Vec::new()),
     }
 }
@@ -83,6 +90,7 @@ fn from_fields(kind: u8, values: &[Value]) -> Option<Op> {
         (b'B', [Int(copy), Text(user), Int(seq)]) => Op::Snapshot(*copy, user.to_string(), *seq),
         (b'X', [Int(n), Text(reason), Text(sql)]) => Op::Returned(*n, reason.to_string(), sql.to_string()),
         (b'L', [Text(sql)]) => Op::Statements(sql.to_string()),
+        (b'O', [Int(copy), Int(seq), Text(reason)]) => Op::Outcome(*copy, *seq, reason.to_string()),
         _ => return None,
     })
 }
@@ -269,11 +277,57 @@ fn flush(catalog: &mut Catalog, tables: &mut Vec<(String, TableChanges)>, find: 
     find.clear();
 }
 
+/// The first line of the file, read: its generation, the size of the file when it
+/// was written compact, and the length of the line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Header {
+    pub generation: u64,
+    pub size: u64,
+    pub length: usize,
+}
+
+/// The header at the start of `bytes`: `taulu 1\n` (generation 0, size 0) or
+/// `taulu 1 <generation> <size>\n`; None when they do not start with one.
+pub fn header(bytes: &[u8]) -> Option<Header> {
+    let rest = bytes.strip_prefix(b"taulu 1")?;
+    let mut at = 0;
+    let (mut generation, mut size) = (0, 0);
+    if expect(rest, &mut at, b' ').is_some() {
+        generation = number(rest, &mut at)?;
+        expect(rest, &mut at, b' ')?;
+        size = number(rest, &mut at)?;
+    }
+    expect(rest, &mut at, b'\n')?;
+    Some(Header { generation, size, length: b"taulu 1".len() + at })
+}
+
+/// The header line of a compact file of the generation whose records are `body`:
+/// its size counts the line itself.
+pub fn compact_header(generation: u64, body: usize) -> Vec<u8> {
+    let mut size = body as u64;
+    loop {
+        let line = format!("taulu 1 {} {}\n", generation, size);
+        let total = (line.len() + body) as u64;
+        if total == size {
+            return line.into_bytes();
+        }
+        size = total;
+    }
+}
+
+/// A file larger than this, and than twice its size when it was written compact, is
+/// made compact after a commit.
+pub const LARGE: u64 = 1 << 20;
+
 /// The database file: where the records this process has read end, and the lock.
 pub struct Journal {
     vfs: Vfs,
     end: u64,
-    /// Where the last snapshot of a local copy ends; its pending records follow.
+    /// The header of the file that is open.
+    header: Header,
+    /// Where the last snapshot record of a local copy starts and ends; its pending
+    /// records follow.
+    snapshot_start: u64,
     snapshot: u64,
     path: String,
 }
@@ -286,32 +340,48 @@ impl Journal {
         vfs.take(Lock::Exclusive)?;
         let checked = Journal::check(&mut vfs);
         vfs.release()?;
-        checked?;
-        Ok(Journal::at_start(vfs, path))
+        Ok(Journal::at_start(vfs, path, checked?))
     }
 
     /// Opens the file of another database, which must exist, with its exclusive lock.
     pub fn open_existing(path: &str) -> Result<Journal, Error> {
-        let mut vfs = Vfs::open_existing(path)?;
-        vfs.take(Lock::Exclusive)?;
-        if vfs.read(0, HEADER.len())? != HEADER {
-            return Err(Error::Storage);
-        }
-        Ok(Journal::at_start(vfs, path))
+        let vfs = Vfs::open_existing(path)?;
+        let unread = Header { generation: 0, size: 0, length: 0 };
+        let mut journal = Journal::at_start(vfs, path, unread);
+        journal.lock(Lock::Exclusive, true)?;
+        Ok(journal)
     }
 
-    fn at_start(vfs: Vfs, path: &str) -> Journal {
-        let end = HEADER.len() as u64;
-        Journal { vfs, end, snapshot: end, path: path.to_string() }
+    fn at_start(vfs: Vfs, path: &str, header: Header) -> Journal {
+        let end = header.length as u64;
+        Journal { vfs, end, header, snapshot_start: end, snapshot: end, path: path.to_string() }
     }
 
-    /// Whether nothing was ever committed to the file.
+    /// Nothing of the open file, whose header this is, has been read.
+    fn start_at(&mut self, header: Header) {
+        self.header = header;
+        self.end = header.length as u64;
+        (self.snapshot_start, self.snapshot) = (self.end, self.end);
+    }
+
+    /// The header of the file that is open, read again.
+    fn read_header(vfs: &mut Vfs) -> Result<Header, Error> {
+        header(&vfs.read(0, LINE)?).ok_or(Error::Storage)
+    }
+
+    /// Whether nothing was ever committed to the file, or it was made compact when the
+    /// database was empty.
     pub fn is_empty(&self) -> bool {
-        self.end == HEADER.len() as u64
+        self.end == self.header.length as u64
     }
 
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn generation(&self) -> u64 {
+        self.header.generation
     }
 
     /// The records after the last snapshot, as they are in the file.
@@ -319,18 +389,61 @@ impl Journal {
         self.vfs.read(self.snapshot, (self.end - self.snapshot) as usize)
     }
 
-    fn check(vfs: &mut Vfs) -> Result<(), Error> {
+    /// The last snapshot record and the records after it, as they are in the file.
+    pub fn from_snapshot(&mut self) -> Result<Vec<u8>, Error> {
+        self.vfs.read(self.snapshot_start, (self.end - self.snapshot_start) as usize)
+    }
+
+    fn check(vfs: &mut Vfs) -> Result<Header, Error> {
         if vfs.len()? == 0 {
             vfs.append(HEADER)?;
             vfs.flush()?;
         }
-        if vfs.read(0, HEADER.len())? == HEADER { Ok(()) } else { Err(Error::Storage) }
+        Journal::read_header(vfs)
+    }
+
+    /// Takes the lock of the file at the path, and gives whether that is another file
+    /// than the one that was open (its generation differs): then the file at the path
+    /// is open instead, nothing of it has been read, and the lock is held on it. With
+    /// `reread` the header of the open file is read first. On failure no lock is held.
+    pub fn lock(&mut self, lock: Lock, reread: bool) -> Result<bool, Error> {
+        let mut replaced = false;
+        loop {
+            self.vfs.take(lock)?;
+            match self.same_generation(reread || replaced) {
+                Ok(true) => return Ok(replaced),
+                Ok(false) => {}
+                Err(kind) => {
+                    let _ = self.vfs.release();
+                    return Err(kind);
+                }
+            }
+            self.vfs.release()?;
+            self.vfs = Vfs::open_existing(&self.path)?;
+            replaced = true;
+        }
+    }
+
+    /// Whether the file at the path has the generation of the open one.
+    fn same_generation(&mut self, reread: bool) -> Result<bool, Error> {
+        if reread {
+            let header = Journal::read_header(&mut self.vfs)?;
+            self.start_at(header);
+        }
+        let at_path = header(&first_line(&self.path)?).ok_or(Error::Storage)?;
+        Ok(at_path.generation == self.header.generation)
     }
 
     /// Takes the lock and applies what other processes committed since the last
-    /// read. On failure no lock is held.
+    /// read; when the file was replaced, the catalog is emptied (its user stays) and
+    /// the new file read from its start. On failure no lock is held.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn take(&mut self, lock: Lock, catalog: &mut Catalog, run_op: &mut RunOp) -> Result<(), Error> {
-        self.vfs.take(lock)?;
+        if self.lock(lock, false)? {
+            let user = catalog.user().to_string();
+            catalog.clear();
+            catalog.set_user(&user);
+        }
         let caught = self.catch_up(catalog, run_op);
         if caught.is_err() {
             let _ = self.vfs.release();
@@ -343,11 +456,12 @@ impl Journal {
     pub fn catch_up(&mut self, catalog: &mut Catalog, run_op: &mut RunOp) -> Result<(), Error> {
         let bytes = self.vfs.read_from(self.end)?;
         let (mut found, length) = records(&bytes);
-        let mut snapshot = self.snapshot;
+        let (mut snapshot_start, mut snapshot) = (self.snapshot_start, self.snapshot);
+        let end_of = |payload: &[u8]| (payload.as_ptr() as usize + payload.len() - bytes.as_ptr() as usize) as u64;
         if let Some(last) = found.iter().rposition(|payload| payload.starts_with(b"B ")) {
+            snapshot_start = self.end + if last == 0 { 0 } else { end_of(found[last - 1]) };
             found.drain(..last);
-            let end = found[0].as_ptr() as usize + found[0].len() - bytes.as_ptr() as usize;
-            snapshot = self.end + end as u64;
+            snapshot = self.end + end_of(found[0]);
         }
         let mut all = Vec::with_capacity(found.len());
         for payload in &found {
@@ -359,7 +473,7 @@ impl Journal {
             }
             catalog.end_apply();
         }
-        self.snapshot = snapshot;
+        (self.snapshot_start, self.snapshot) = (snapshot_start, snapshot);
         self.end += length as u64;
         Ok(())
     }
@@ -370,9 +484,10 @@ impl Journal {
         if ops.is_empty() {
             return Ok(());
         }
+        let start = self.end;
         self.append(&record(ops))?;
         if matches!(ops[0], Op::Snapshot(..)) {
-            self.snapshot = self.end;
+            (self.snapshot_start, self.snapshot) = (start, self.end);
         }
         Ok(())
     }
@@ -392,6 +507,44 @@ impl Journal {
             return written;
         }
         self.end += records.len() as u64;
+        Ok(())
+    }
+
+    /// Whether the file has grown large enough to be made compact: past `LARGE` and
+    /// past twice its size when it was.
+    pub fn is_large(&self) -> bool {
+        self.end > LARGE && self.end > self.header.size.saturating_mul(2)
+    }
+
+    /// Replaces the file, whose exclusive lock is held and all of it read, with a
+    /// compact file of the next generation made of `body` (whole records): written to
+    /// `<path>.vacuum`, flushed, and renamed over the path. On failure the file is as
+    /// it was. A local copy's `body` is its last snapshot and the records after it.
+    pub fn replace(&mut self, body: &[u8]) -> Result<(), Error> {
+        let line = compact_header(self.header.generation + 1, body.len());
+        let temporary = format!("{}.vacuum", self.path);
+        let mut vfs = Vfs::open(&temporary)?;
+        // Who opens the path after the rename waits until this process is done.
+        vfs.take(Lock::Exclusive)?;
+        vfs.cut(0)?;
+        vfs.append(&line)?;
+        vfs.append(body)?;
+        vfs.flush()?;
+        let header = Journal::read_header(&mut vfs)?;
+        rename(&temporary, &self.path)?;
+        // The lock that was held on the old file is held on the new one.
+        vfs.take(self.vfs.lock())?;
+        let snapshot = self.snapshot - self.snapshot_start;
+        // The old file and its lock are let go.
+        self.vfs = vfs;
+        self.start_at(header);
+        if snapshot > 0 {
+            self.snapshot = self.end + snapshot;
+        } else {
+            self.snapshot_start = header.size;
+            self.snapshot = header.size;
+        }
+        self.end = header.size;
         Ok(())
     }
 

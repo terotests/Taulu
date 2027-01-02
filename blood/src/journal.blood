@@ -1,8 +1,9 @@
-/// The format of the database file: the line `taulu 1`, then one record per committed
-/// transaction, `R <length> <check>\n` and a payload of ops, each ending with `\n`:
+/// The format of the database file: the line `taulu 1` (or `taulu 1 <generation> <size>` when a
+/// VACUUM made it compact), then one record per committed transaction, `R <length> <check>\n` and a payload of ops, each ending with `\n`:
 /// `Q <text>` (a CREATE or DROP as written), `+ <table> <value> ...` and `- <table> <value> ...`,
 /// and those of local copies: `C <id> <user>`, `W <copy> <seq>`, `E <reason>`,
-/// `B <copy> <user> <seq>`, `X <n> <reason> <sql>` and `L <sql>`.
+/// `B <copy> <user> <seq>`, `X <n> <reason> <sql>` and `L <sql>`, and `O <copy> <seq> <reason>`
+/// of a compact file.
 /// A value is `N`, `I<decimal>` or `T<n>:<n bytes>`.
 namespace taulu
 
@@ -13,10 +14,77 @@ pub struct Records { records: Vec<Vec<Change>>, ends: Vec<u64> }
 
 priv fn storage_error() -> SqlError { SqlError { kind: .Storage } }
 
-/// Whether a file that starts with `head` is a database.
-pub fn is_database(head: [u8]) -> bool {
+/// What the first line of a database file says: how many times the file has been replaced by a
+/// compact one, the size of the file when it was made (0 for one that never was), and the length of
+/// the line.
+@derive(Copy, Eq, Show)
+pub struct Header { generation: u64, size: u64, len: u64 }
+
+/// The header of a file that starts with `head`: `taulu 1` alone or with two decimal numbers, one space
+/// between the items; `None` when it is not a database.
+pub fn read_header(head: [u8]) -> Option<Header> {
     let h: [u8] = HEADER
-    head.len() >= h.len() && same_bytes(head[0..h.len()], h)
+    let start = h.len() - 1
+    if head.len() < h.len() || !same_bytes(head[0..start], h[0..start]) { return .None }
+    let r = Reader { at: start }
+    if r.takes(head, '\n') { return .Some(Header { generation: 0, size: 0, len: r.at }) }
+    if !r.takes(head, ' ') { return .None }
+    let .Some(generation) = r.number(head) else { return .None }
+    if !r.takes(head, ' ') { return .None }
+    let .Some(size) = r.number(head) else { return .None }
+    if !r.takes(head, '\n') { return .None }
+    .Some(Header { generation, size, len: r.at })
+}
+
+/// Whether a file that starts with `head` is a database.
+pub fn is_database(head: [u8]) -> bool { read_header(head).is_some() }
+
+/// The record of a compact file of an ordinary database: the ops `first` (the copies and the
+/// outcomes of their transactions), a `Q` for everything that exists in the order it was made, and
+/// a `+` for every row, table by table in that order. Nothing when there is nothing to hold.
+pub fn compact_record(db: Catalog, first: [Change]) -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.new()
+    for c in first { put_change(c, mut payload) }
+    for text in db.all_definitions() { put_change(.Define(text.clone()), mut payload) }
+    let tables = db.live_tables()
+    tables.sort_by { a, b => compare_u32(db.tables[a].text, db.tables[b].text) }
+    for id in tables {
+        let t = db.tables[id]
+        for row in t.rows { put_row('+', t.name, row, mut payload) }
+    }
+    if payload.is_empty() { return payload }
+    seal(payload.view_of())
+}
+
+priv fn compare_u32(a: u32, b: u32) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// A compact file of generation `generation` holding `body`: its header line says the generation
+/// and the size of the whole file, the header included.
+pub fn compact_file(generation: u64, body: [u8]) -> std.bytes.Bytes {
+    let fixed = "taulu 1 ${generation} ".len() + 1 + body.len()
+    // The size counts its own digits.
+    let digits: u64 = 1
+    while digit_count(fixed + digits) != digits { digits += 1 }
+    let out = std.bytes.Bytes.with_capacity(fixed + digits)
+    out.push_str("taulu 1 ")
+    out.push_u64(generation)
+    out.push_byte(' ')
+    out.push_u64(fixed + digits)
+    out.push_byte('\n')
+    out.push_bytes(body)
+    out
+}
+
+priv fn digit_count(n: u64) -> u64 {
+    let d: u64 = 1
+    let rest = n
+    while rest >= 10 {
+        rest = rest / 10
+        d += 1
+    }
+    d
 }
 
 priv fn same_bytes(a: [u8], b: [u8]) -> bool {
@@ -83,6 +151,7 @@ pub fn put_change(c: Change, mut out: std.bytes.Bytes) {
         .Snapshot { copy, user, seq } => put_op('B', [.Int(copy), .Text(user.clone()), .Int(seq)], mut out)
         .Rejected { n, reason, sql } => put_op('X', [.Int(n), .Text(reason.clone()), .Text(sql.clone())], mut out)
         .Sql(text) => put_op('L', [.Text(text.clone())], mut out)
+        .Outcome { copy, seq, reason } => put_op('O', [.Int(copy), .Int(seq), .Text(reason.clone())], mut out)
     }
 }
 
@@ -177,10 +246,15 @@ priv fn Reader.record_op(mut r: Reader, b: [u8], letter: u8) -> Change fails { S
         'Q' => .Define(r.text(b)?)
         'E' => .Refused(r.text(b)?)
         'L' => .Sql(r.text(b)?)
-        'C' | 'W' | 'B' | 'X' => {
+        'C' | 'W' | 'B' | 'X' | 'O' => {
             let first = r.int(b)?
             r.expect(b, ' ')?
             if letter == 'W' { return .Work { copy: first, seq: r.int(b)? } }
+            if letter == 'O' {
+                let seq = r.int(b)?
+                r.expect(b, ' ')?
+                return .Outcome { copy: first, seq, reason: r.text(b)? }
+            }
             let text = r.text(b)?
             if letter == 'C' { return .Copy { copy: first, user: text } }
             r.expect(b, ' ')?

@@ -254,3 +254,113 @@ case!(a_file_with_only_the_header_is_empty, { let mut j = Journal::open(&path("e
 case!(the_ends_of_the_int_range_are_written_exactly, payload_text(&[add(&[int(i64::MIN), int(i64::MAX)])]), "+ t I-9223372036854775808 I9223372036854775807\n");
 case!(the_ends_of_the_int_range_read_back, round_trip(vec![add(&[int(i64::MIN), int(i64::MAX), int(9007199254740993), int(-2147483649)])]), true);
 case!(an_int_outside_the_range_is_storage, (ops(b"+ t I9223372036854775808\n"), ops(b"+ t I-9223372036854775809\n")), (Err(Error::Storage), Err(Error::Storage)));
+
+// VACUUM: the header line
+fn head(generation: u64, size: u64, length: usize) -> Option<Header> {
+    Some(Header { generation, size, length })
+}
+case!(the_old_header_is_generation_and_size_zero, header(b"taulu 1\nR"), head(0, 0, 8));
+case!(a_header_with_generation_and_size, header(b"taulu 1 3 1234\nR"), head(3, 1234, 15));
+case!(headers_that_are_not_one, [&b"taulu 1"[..], b"taulu 2\n", b"taulu 1 3\n", b"taulu 1  3 4\n", b"taulu 1 3 4 \n", b"taulu 1 x 4\n", b"taulu 1 3 -4\n", b"taulu 1 3 4 5\n", b"Taulu 1\n", b""].map(header), [None; 10]);
+case!(a_header_number_too_big_is_not_one, header(b"taulu 1 99999999999999999999999 1\n"), None);
+case!(a_compact_header_counts_its_own_size, [(1, 0), (7, 90), (2, 985), (2, 986)].map(|(g, body)| String::from_utf8(compact_header(g, body)).unwrap()),
+    ["taulu 1 1 13\n", "taulu 1 7 104\n", "taulu 1 2 999\n", "taulu 1 2 1001\n"].map(String::from));
+case!(a_file_with_a_generation_is_a_database, { let p = path("generation"); std::fs::write(&p, b"taulu 1 4 13\n").unwrap(); Journal::open(&p).map(|j| (j.generation(), j.is_empty())) }, Ok((4, true)));
+case!(a_file_with_a_broken_header_is_no_database, { let p = path("broken"); std::fs::write(&p, b"taulu 1 4\n").unwrap(); Journal::open(&p).err() }, Some(Error::Storage));
+
+// VACUUM: the O op
+case!(an_outcome_is_o_copy_seq_and_reason, payload_text(&[Op::Outcome(1, 2, String::new()), Op::Outcome(2, 5, "conflict".into())]), "O I1 I2 T0:\nO I2 I5 T8:conflict\n");
+case!(outcomes_read_back, round_trip(vec![Op::Outcome(1, 2, String::new()), Op::Outcome(3, 9, "permission".into())]), true);
+case!(outcomes_with_other_values_are_storage, (ops(b"O I1 I2\n"), ops(b"O I1 T1:a T0:\n")), (Err(Error::Storage), Err(Error::Storage)));
+
+// VACUUM: replacing the file
+/// A file with a table and three records; the journal has read it all.
+fn three_records(name: &str) -> (String, Journal) {
+    let p = path(name);
+    let mut j = Journal::open(&p).unwrap();
+    for i in 0..3 {
+        j.commit(&[add(&[int(i), Value::Null])]).unwrap();
+    }
+    (p, j)
+}
+
+case!(replace_writes_the_next_generation_and_its_size, {
+    let (p, mut j) = three_records("replace");
+    j.take(Lock::Exclusive, &mut catalog(&[]), &mut no_sql).unwrap();
+    let body = record(&[add(&[int(7), Value::Null])]);
+    j.replace(&body).unwrap();
+    let mut want = compact_header(1, body.len());
+    want.extend(&body);
+    (std::fs::read(&p).unwrap() == want, header(&want).map(|h| h.size) == Some(want.len() as u64), j.generation())
+}, (true, true, 1));
+case!(replace_leaves_no_vacuum_file, {
+    let (p, mut j) = three_records("novacuum");
+    j.replace(b"").unwrap();
+    (std::path::Path::new(&format!("{}.vacuum", p)).exists(), std::fs::read(&p).unwrap(), j.is_empty())
+}, (false, b"taulu 1 1 13\n".to_vec(), true));
+case!(replace_overwrites_a_vacuum_file_left_behind, {
+    let (p, mut j) = three_records("leftover");
+    std::fs::write(format!("{}.vacuum", p), vec![b'x'; 5000]).unwrap();
+    j.replace(b"").unwrap();
+    std::fs::read(&p).unwrap()
+}, b"taulu 1 1 13\n".to_vec());
+case!(a_vacuum_file_left_behind_is_never_read, {
+    let (p, _) = three_records("ignored");
+    std::fs::write(format!("{}.vacuum", p), b"taulu 1 5 13\n").unwrap();
+    let mut c = catalog(&[]);
+    let mut j = Journal::open(&p).unwrap();
+    j.take(Lock::Shared, &mut c, &mut no_sql).unwrap();
+    (j.generation(), sorted(&c, "t").len())
+}, (0, 3));
+case!(a_failed_replace_leaves_the_file_as_it_was, {
+    let (p, mut j) = three_records("failed");
+    let before = std::fs::read(&p).unwrap();
+    std::fs::create_dir(format!("{}.vacuum", p)).unwrap();
+    (j.replace(b"").err(), std::fs::read(&p).unwrap() == before, j.generation())
+}, (Some(Error::Storage), true, 0));
+case!(commits_after_replace_go_into_the_new_file, {
+    let (p, mut j) = three_records("after");
+    let body = record(&[add(&[int(7), Value::Null])]);
+    j.replace(&body).unwrap();
+    j.commit(&[add(&[int(8), Value::Null])]).unwrap();
+    let mut c = catalog(&[]);
+    Journal::open(&p).unwrap().take(Lock::Shared, &mut c, &mut no_sql).unwrap();
+    sorted(&c, "t")
+}, vec![row(&[int(7), Value::Null]), row(&[int(8), Value::Null])]);
+case!(another_process_reads_a_replaced_file_from_its_start, {
+    let (p, mut j) = three_records("reopen");
+    let mut other = Journal::open(&p).unwrap();
+    let mut c = catalog(&[]);
+    c.set_user("ann");
+    other.take(Lock::Shared, &mut c, &mut no_sql).unwrap();
+    other.release().unwrap();
+    j.replace(&record(&[Op::Sql("new".into())])).unwrap();
+    j.commit(&[Op::Sql("after".into())]).unwrap();
+    j.release().unwrap();
+    let mut seen = Vec::new();
+    other.take(Lock::Shared, &mut c, &mut |_: &mut Catalog, op: &Op| seen.push(op.clone())).unwrap();
+    // The database was emptied first; the user stays.
+    (seen, other.generation(), c.table("t").is_err(), c.user().to_string())
+}, (vec![Op::Sql("new".into()), Op::Sql("after".into())], 1, true, "ann".to_string()));
+case!(a_file_is_large_past_a_mib_and_twice_its_compact_size, {
+    let (_, mut j) = three_records("large");
+    let small = j.is_large();
+    j.commit(&[add(&[text(&"x".repeat(LARGE as usize))])]).unwrap();
+    let large = j.is_large();
+    j.replace(b"").unwrap();
+    (small, large, j.is_large())
+}, (false, true, false));
+case!(a_local_copy_keeps_its_last_snapshot_and_what_follows, {
+    let p = path("local");
+    let mut j = Journal::open(&p).unwrap();
+    for op in [Op::Snapshot(1, "a".into(), 0), Op::Push(1, 1), Op::Snapshot(1, "a".into(), 1), Op::Push(1, 2)] {
+        j.commit(&[op]).unwrap();
+    }
+    let mut reader = Journal::open(&p).unwrap();
+    reader.take(Lock::Exclusive, &mut catalog(&[]), &mut no_sql).unwrap();
+    let body = reader.from_snapshot().unwrap();
+    let want = [record(&[Op::Snapshot(1, "a".into(), 1)]), record(&[Op::Push(1, 2)])].concat();
+    reader.replace(&body).unwrap();
+    reader.release().unwrap();
+    (body == want, j.from_snapshot().unwrap() == want, records(&reader.after_snapshot().unwrap()).0.len(), read_file(&p))
+}, (true, true, 1, (vec![Op::Snapshot(1, "a".into(), 1), Op::Push(1, 2)], 1)));

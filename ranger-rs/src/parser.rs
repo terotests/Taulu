@@ -200,6 +200,9 @@ impl Parser {
             self.pos += 1;
             return Ok(Statement::Sync(path));
         }
+        if self.word("vacuum") {
+            return Ok(Statement::Vacuum);
+        }
         if self.word("drop") {
             if self.word("view") {
                 let view = self.name()?;

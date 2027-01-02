@@ -10,6 +10,7 @@
 ;   B <copy> <user> <seq>         copy: a new snapshot
 ;   X <n> <reason> <sql>          copy: after B, a row of taulu_rejected
 ;   L <sql>                       copy: after W, the sql of a pending transaction
+;   O <copy> <seq> <reason>       server, compact file: an outcome decided before
 Import "value.rgr"
 Import "catalog.rgr"
 Import "plan.rgr"
@@ -24,10 +25,12 @@ class Copies {
   def outcomes:[string:string]
   def lastKey:string ""
   ; a local copy: its id (0: this is not one), its user, its last seq, the
-  ; offset after its last snapshot and how many transactions are pending
+  ; offsets of its last snapshot and after it, and how many transactions are
+  ; pending
   def id:int 0
   def user:string ""
   def seq:int 0
+  def snap:int 0
   def start:int 0
   def pending:int 0
 
@@ -51,6 +54,14 @@ class Database {
     copies = (new Copies)
     checks = (new CheckMap)
   }
+}
+
+; What a server decided for transaction `seq` of copy `copy`: "" accepted,
+; else the reason it was rejected with.
+class Outcome {
+  def copy:int 0
+  def seq:int 0
+  def reason:string ""
 }
 
 ; What the server did with the pending records of a copy.
@@ -82,8 +93,9 @@ class Sync {
     return (first.letter == "B")
   }
 
-  ; Takes in an op about local copies; `end` is the offset after its record.
-  sfn read:void (db:Database op:JournalOp end:int) {
+  ; Takes in an op about local copies; `begin` and `end` are the offsets of
+  ; its record and after it.
+  sfn read:void (db:Database op:JournalOp begin:int end:int) {
     def c:Copies (unwrap db.copies)
     def a:Value (itemAt op.vals 0)
     def b:Value a
@@ -105,10 +117,15 @@ class Sync {
         c.id = a.i
         c.user = b.s
         c.seq = seq.i
+        c.snap = begin
         c.start = end
       }
       case "X" { Sync.addRow(db "taulu_rejected" op.vals) }
       case "L" { Sync.addPending(db a.s) }
+      case "O" {
+        def why:Value (itemAt op.vals 2)
+        set c.outcomes (Copies.key(Ints.small(a.i) Ints.small(b.i))) why.s
+      }
     }
   }
 
@@ -346,5 +363,80 @@ class Sync {
     out.serverRecords = (join records "")
     out.snapshot = (Sync.snapshot(server who id mine.seq p.notes))
     return out
+  }
+
+  ; ---- VACUUM ----
+
+  ; The payload of the one record of a compact file of an ordinary database:
+  ; the copies, the outcomes decided, everything made in the order it was made
+  ; and the rows of the tables in that order. "" when the database is empty.
+  sfn compact:string (db:Database) {
+    def ops:[string]
+    def c:Copies (unwrap db.copies)
+    for c.users who:string i {
+      def vals:[Value]
+      push vals (Val.int((i + 1)))
+      push vals (Val.text(who))
+      push ops (Journal.note("C" vals))
+    }
+    def decided:[Outcome] (Sync.outcomes(c))
+    for decided o:Outcome i2 {
+      def ovals:[Value]
+      push ovals (Val.int(o.copy))
+      push ovals (Val.int(o.seq))
+      push ovals (Val.text(o.reason))
+      push ops (Journal.note("O" ovals))
+    }
+    def cat:Catalog (unwrap db.cat)
+    def sec:Security (unwrap db.sec)
+    def made:[Definition] (cat.definitions())
+    def rights:[Definition] (sec.everything())
+    for rights d:Definition i3 {
+      push made d
+    }
+    def inOrder:[Definition] (sort made (fn:int (a:Definition b:Definition) {
+      return (a.seq - b.seq)
+    }))
+    for inOrder d2:Definition i4 {
+      push ops (Journal.query(d2.text))
+    }
+    def tables:[Table] (cat.tables())
+    for tables t:Table i5 {
+      for t.rows r:Row i6 {
+        if r.live { push ops (Journal.row("+" t.name r.v)) }
+      }
+    }
+    return (join ops "")
+  }
+
+  ; The outcomes a server has decided, by copy and then by seq.
+  sfn outcomes:[Outcome] (c:Copies) {
+    def found:[Outcome]
+    def names:[string] (keys c.outcomes)
+    for names k:string i {
+      def parts:[string] (strsplit k ":")
+      def o:Outcome (new Outcome)
+      o.copy = (Sync.small((itemAt parts 0)))
+      o.seq = (Sync.small((itemAt parts 1)))
+      o.reason = (unwrap (get c.outcomes k))
+      push found o
+    }
+    def sorted:[Outcome] (sort found (fn:int (a:Outcome b:Outcome) {
+      if (a.copy != b.copy) { return (a.copy - b.copy) }
+      return (a.seq - b.seq)
+    }))
+    return sorted
+  }
+
+  ; The value of the digits of a key.
+  sfn small:int (digits:string) {
+    def v:int 0
+    def n:int (strlen digits)
+    def i:int 0
+    while (i < n) {
+      v = ((v * 10) + ((charAt digits i) - 48))
+      i = (i + 1)
+    }
+    return v
   }
 }

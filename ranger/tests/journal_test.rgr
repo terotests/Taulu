@@ -85,6 +85,68 @@ class JournalTest {
     JournalTest.indexes(t)
     JournalTest.copies(t)
     JournalTest.passes(t)
+    JournalTest.headers(t)
+    JournalTest.compact(t)
+  }
+
+  ; What a first line says: "generation size length", or "bad".
+  sfn header:string (line:string) {
+    def h:JournalHeader (Journal.parseHeader(line))
+    if (false == h.ok) { return "bad" }
+    return ((to_string h.generation) + " " + (to_string h.size) + " " + (to_string h.length))
+  }
+
+  sfn headers:void (t:Check) {
+    t.equal("taulu 1 alone is generation 0 and size 0" JournalTest.header("taulu 1\n") "0 0 8")
+    t.equal("a compact file says its generation and size" JournalTest.header("taulu 1 3 1024\n") "3 1024 15")
+    t.equal("the numbers are decimal and may have leading zeros" JournalTest.header("taulu 1 007 0\n") "7 0 14")
+    t.equal("a generation without a size is not a database" JournalTest.header("taulu 1 3\n") "bad")
+    t.equal("two spaces are not a database" JournalTest.header("taulu 1  3 4\n") "bad")
+    t.equal("a space at the end is not a database" JournalTest.header("taulu 1 3 4 \n") "bad")
+    t.equal("a negative number is not a database" JournalTest.header("taulu 1 -3 4\n") "bad")
+    t.equal("a word for a number is not a database" JournalTest.header("taulu 1 x 4\n") "bad")
+    t.equal("three numbers are not a database" JournalTest.header("taulu 1 3 4 5\n") "bad")
+    t.equal("another version is not a database" JournalTest.header("taulu 2\n") "bad")
+    t.equal("a line without its newline is not a database" JournalTest.header("taulu 1") "bad")
+    t.equal("nothing is not a database" JournalTest.header("") "bad")
+    t.equal("the header of an empty compact file counts itself" Journal.compactHeader(1 0) "taulu 1 1 13\n")
+    t.equal("the header counts the records after it" Journal.compactHeader(2 100) "taulu 1 2 114\n")
+    t.equal("a size that gains a digit by its own header is counted with it" Journal.compactHeader(5 87) "taulu 1 5 101\n")
+    t.equal("a size just below that is not" Journal.compactHeader(5 86) "taulu 1 5 99\n")
+  }
+
+  sfn compact:void (t:Check) {
+    t.equal("an outcome is O with the copy, the seq and the reason" JournalTest.read(Journal.record("O I2 I7 T0:\nO I1 I3 T8:conflict\n")) "O:2,7,|O:1,3,conflict")
+    t.equal("an outcome without its reason is not an op" JournalTest.read(Journal.record("O I2 I7\n")) "")
+    def one:string (Journal.record("+ q I1\n"))
+    def jr:JournalRead (Journal.read((one + one) 8))
+    def second:JournalRecord (itemAt jr.records 1)
+    t.int("a record knows the offset where it begins" second.begin (8 + (strlen one)))
+    def path:string "bin/journal-compact.taulu"
+    def f:Vfs (new Vfs)
+    if ((false == f.open(path)) || (false == (f.cut(0) && f.writeAt(0 ("taulu 1\n" + one + one))))) { print ("cannot write " + path) }
+    f.close()
+    def h:JournalHeader (Journal.replace(path 1 one))
+    t.yes("replacing a file succeeds" h.ok)
+    t.equal("the new file is the header and the records" JournalTest.whole(path) ("taulu 1 1 30\n" + one))
+    t.int("the header of the new file says its size" h.size (13 + (strlen one)))
+    t.int("the new file is the size its header says" (Journal.bytes(JournalTest.whole(path))) h.size)
+    def leftover:Vfs (new Vfs)
+    if (leftover.open((path + ".vacuum"))) { leftover.writeAt(0 "junk junk junk junk junk junk junk junk junk") }
+    leftover.close()
+    def empty:JournalHeader (Journal.replace(path 2 ""))
+    t.equal("a file left behind is overwritten, and an empty database has no record" JournalTest.whole(path) "taulu 1 2 13\n")
+    t.int("an empty compact file is its header" empty.size 13)
+    def failed:JournalHeader (Journal.replace("bin/no-such-folder/x.taulu" 1 one))
+    t.no("replacing a file in a folder that does not exist fails" failed.ok)
+  }
+
+  sfn whole:string (path:string) {
+    def f:Vfs (new Vfs)
+    if (false == f.open(path)) { return "" }
+    def text:string (f.readFrom(0))
+    f.close()
+    return text
   }
 
   ; The ops about local copies.

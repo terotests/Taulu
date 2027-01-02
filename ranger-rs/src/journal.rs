@@ -2,7 +2,8 @@
 //! records after an offset (a torn last one left out), applying a record to
 //! the catalog.
 //!
-//! The file is `taulu 1` and a line break, then one record per committed
+//! The file is `taulu 1` (or `taulu 1 <generation> <size>` when it was made
+//! compact) and a line break, then one record per committed
 //! transaction: `R <length> <check>`, a line break and `length` bytes of ops,
 //! each ending with a line break. An op is `Q <text>` (a CREATE or DROP as
 //! written), `+ <table> <value> ...` (a row added) or `- <table> <value> ...`
@@ -27,6 +28,9 @@ pub const REMOVE: int = 45;
 /// Of a server: a new local copy (id, user); a rejected transaction (reason).
 pub const COPY: int = 67;
 pub const REJECTED: int = 69;
+/// Of a compact server file: the last outcome of a transaction (copy, seq,
+/// reason), "" when it was accepted.
+pub const OUTCOME: int = 79;
 /// First in a record that a copy made: the transaction (copy, seq).
 pub const TRANSACTION: int = 87;
 /// Of a local copy: a new snapshot (copy, user, seq), a row of taulu_rejected
@@ -45,6 +49,8 @@ fn shape(kind: int) -> string {
         "II"
     } else if kind == SNAPSHOT {
         "ITI"
+    } else if kind == OUTCOME {
+        "IIT"
     } else if kind == RETURNED {
         "ITT"
     } else {
@@ -149,6 +155,135 @@ pub fn append_records(d: &Disk, end: int, rec: &str) -> int {
     end + rec.as_bytes().len() as int
 }
 
+// ---- the first line
+
+/// What the first line of a file says: the generation of the file (how many
+/// times it was made compact) and its size when it was made. `generation`
+/// is -1 when the line is not the first line of a database.
+pub struct Header {
+    pub generation: int,
+    pub size: int,
+}
+
+/// The digits of `b` from `from` up to `to`, or -1 when there are none or
+/// other bytes.
+fn digits(b: &[u8], from: usize, to: usize) -> int {
+    if to <= from || to - from > 15 {
+        return -1;
+    }
+    let mut n: int = 0;
+    for i in from..to {
+        if b[i] < 48 || b[i] > 57 {
+            return -1;
+        }
+        n = n * 10 + (b[i] as int - 48);
+    }
+    n
+}
+
+/// Reads a first line without its line break: `taulu 1` (generation 0,
+/// size 0) or `taulu 1 <generation> <size>`.
+pub fn read_header(line: &str) -> Header {
+    let b = line.as_bytes();
+    let start = "taulu 1".as_bytes();
+    let mut out = Header { generation: -1, size: -1 };
+    if b.len() < start.len() {
+        return out;
+    }
+    for i in 0..start.len() {
+        if b[i] != start[i] {
+            return out;
+        }
+    }
+    if b.len() == start.len() {
+        out.generation = 0;
+        out.size = 0;
+        return out;
+    }
+    if b[start.len()] != 32 {
+        return out;
+    }
+    let from = start.len() + 1;
+    let mut space = from;
+    while space < b.len() && b[space] != 32 {
+        space += 1;
+    }
+    if space >= b.len() {
+        return out;
+    }
+    let generation = digits(b, from, space);
+    let size = digits(b, space + 1, b.len());
+    if generation >= 0 && size >= 0 {
+        out.generation = generation;
+        out.size = size;
+    }
+    out
+}
+
+/// The generation of the file at `path` as its first line says, or -1 when
+/// it has none.
+pub fn generation_at(path: &str) -> int {
+    read_header(&vfs::first_line(path)).generation
+}
+
+// ---- a compact file
+
+/// A whole compact file: the first line with `generation` and the size of
+/// the file, then `records`.
+pub fn compact_file(generation: int, records: &str) -> string {
+    let rest = records.as_bytes().len() as int;
+    let mut size = rest;
+    // the size counts its own digits: two rounds settle it, a third is sure
+    for _ in 0..3 {
+        size = format!("taulu 1 {} {}\n", generation, size).as_bytes().len() as int + rest;
+    }
+    let mut out = format!("taulu 1 {} {}\n", generation, size);
+    out.push_str(records);
+    out
+}
+
+/// The record that holds a whole database, whose ops are `payload`: none
+/// when the database is empty.
+pub fn compact_records(payload: &str) -> string {
+    if payload == "" {
+        return String::new();
+    }
+    record(payload)
+}
+
+/// The ops that make the catalog again: a `Q` for every table, index, view,
+/// role, user and policy that exists, in the order they were made, then a
+/// `+` for every row of every table, table by table in that order.
+pub fn contents(cat: &Catalog) -> string {
+    let mut out = String::new();
+    for text in cat.every_definition().iter() {
+        out.push_str(&schema_op(text));
+    }
+    for name in cat.table_names().iter() {
+        let t = &cat.tables[cat.table(name) as usize];
+        for i in 0..t.rows.len() {
+            if t.alive[i] {
+                out.push_str(&row_op(ADD, name, &t.rows[i]));
+            }
+        }
+    }
+    out
+}
+
+/// Puts `text` in the place of the file at `path` safely: it is written to
+/// `<path>.vacuum` (made or emptied first) and on the disk before that file
+/// is renamed to `path`. When it fails, the file at `path` is as it was.
+pub fn replace(path: &str, text: &str) -> bool {
+    let temp = format!("{}.vacuum", path);
+    let d = vfs::open(&temp);
+    if d.fd < 0 {
+        return false;
+    }
+    let written = vfs::cut(&d, 0) && vfs::append(&d, text) && vfs::flush(&d);
+    vfs::close(&d);
+    written && vfs::rename(&temp, path)
+}
+
 // ---- reading
 
 /// NULL, also where a value is broken.
@@ -182,25 +317,32 @@ pub struct Reader {
     pos: usize,
     base: int,
     pub end: int,
+    pub generation: int,
+    pub size: int,
 }
 
 impl Reader {
     pub fn new(data: &str, base: int) -> Reader {
-        Reader { b: data.as_bytes().to_vec(), pos: 0, base: base, end: base }
+        Reader { b: data.as_bytes().to_vec(), pos: 0, base: base, end: base, generation: 0, size: 0 }
     }
 
-    /// Reads the first line of the file; false when it is not a database.
+    /// Reads the first line of the file, with its generation and size;
+    /// false when it is not a database.
     pub fn header(&mut self) -> bool {
-        let h = HEADER.as_bytes();
-        if self.b.len() < h.len() {
+        let mut n: usize = 0;
+        while n < self.b.len() && self.b[n] != 10 && n < 255 {
+            n += 1;
+        }
+        if n >= self.b.len() || self.b[n] != 10 {
             return false;
         }
-        for i in 0..h.len() {
-            if self.b[i] != h[i] {
-                return false;
-            }
+        let h = read_header(&crate::lexer::utf8(&self.b, 0, n));
+        if h.generation < 0 {
+            return false;
         }
-        self.pos = h.len();
+        self.generation = h.generation;
+        self.size = h.size;
+        self.pos = n + 1;
         self.end = self.base + self.pos as int;
         true
     }

@@ -328,6 +328,11 @@ case!(broken_security_statements, accepted(&["CREATE ROLE", "CREATE ROLE a, b", 
     "CREATE POLICY p ON t FOR UPDATE TO r USING (a)", "CREATE POLICY p TO r USING (a)", "CREATE POLICY p ON t TO r USING (a) x",
     "DROP POLICY p", "DROP ROLE r", "DROP USER u", "SYNC", "SYNC path", "SYNC 1", "SYNC 'a' 'b'", "SELECT 1 AS role", "CREATE TABLE user (a INT)"]), none());
 
+// VACUUM
+case!(vacuum, parse("VACUUM"), Ok(Statement::Vacuum));
+case!(vacuum_in_lower_case, parse("vacuum"), Ok(Statement::Vacuum));
+case!(broken_vacuum_statements, accepted(&["VACUUM t", "VACUUM 'x'", "VACUUM VACUUM", "SELECT vacuum", "CREATE TABLE vacuum (a INT)"]), none());
+
 #[test]
 fn the_source_of_a_statement_ends_at_its_semicolon() {
     let mut parser = Parser::new("-- c\n INSERT INTO t\n VALUES (';') -- d\n ; DELETE FROM t \n");

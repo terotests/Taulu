@@ -139,6 +139,7 @@ fn statement_tree(s: &Statement) -> string {
         Statement::DropPolicy(p) => format!("drop policy {} on {}", p.name, p.table),
         Statement::SetUser(u) => format!("set user {}", u),
         Statement::Sync(path) => format!("sync {}", path),
+        Statement::Vacuum => "vacuum".to_string(),
         Statement::Insert(i) => {
             let mut out = format!("insert {}[{}]", i.table, i.cols.join(","));
             for r in i.rows.iter() {
@@ -963,6 +964,16 @@ fn set_user_parses() {
 #[test]
 fn sync_takes_a_text() {
     assert_eq!((st("SYNC 'a b.taulu';"), st("SYNC x;"), st("SYNC 5;")), ("sync a b.taulu".to_string(), "syntax".to_string(), "syntax".to_string()));
+}
+
+#[test]
+fn vacuum_stands_alone() {
+    assert_eq!((st("vacuum;"), st("VACUUM t;"), st("VACUUM 'x';")), ("vacuum".to_string(), "syntax".to_string(), "syntax".to_string()));
+}
+
+#[test]
+fn vacuum_is_not_a_name() {
+    assert_eq!((st("CREATE TABLE vacuum (a INT);"), st("SELECT vacuum FROM t;")), ("syntax".to_string(), "syntax".to_string()));
 }
 
 #[test]

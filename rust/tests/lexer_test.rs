@@ -38,6 +38,7 @@ case!(a_character_beyond_ascii_outside_a_text_is_bad, tokenize("ä").iter().all(
 case!(tokens_know_where_they_are, located("ab 'ä' <=").1, vec![(0, 2), (3, 7), (8, 10)]);
 case!(index_is_a_keyword, tokenize("index Index"), vec![Key("INDEX"); 2]);
 case!(the_words_of_security_and_sync_are_keywords, tokenize("role user policy for to using sync current_user"), ["ROLE", "USER", "POLICY", "FOR", "TO", "USING", "SYNC", "CURRENT_USER"].map(Key).to_vec());
+case!(vacuum_is_a_keyword, tokenize("vacuum Vacuum"), vec![Key("VACUUM"), Key("VACUUM")]);
 
 // 64-bit integers
 case!(integers_past_32_and_53_bits_are_exact, tokenize("2147483648 9007199254740993"), vec![Int(2147483648), Int(9007199254740993)]);

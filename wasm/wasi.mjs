@@ -43,7 +43,7 @@ export function program(bytes) {
         const path = where(dir, p, n);
         const f = path === 'input.sql' ? { data: input } : { file: disk.open(path, (flags & 1) !== 0) };
         if (!f.data && f.file == null) return NOENT;
-        f.pos = 0; files.set(next, f); view().setUint32(result, next++, true); return OK;
+        f.pos = 0; f.append = (fdflags & 1) !== 0; files.set(next, f); view().setUint32(result, next++, true); return OK;
       },
       path_rename(dir, p, n, dir2, p2, n2) { return disk.rename ? (disk.rename(where(dir, p, n), where(dir2, p2, n2)) === false ? NOENT : OK) : NOSYS; },
       fd_fdstat_get(fd, p) { at(p, 24).fill(0xff); view().setUint8(p, files.has(fd) ? 4 : fd < 3 ? 2 : 3); view().setUint16(p + 2, 0, true); return OK; },
@@ -56,7 +56,7 @@ export function program(bytes) {
       },
       fd_write(fd, p, n, done) {
         const f = files.get(fd); if (!f && fd > 2) return BADF;
-        return buffers(p, n, done, (b) => { if (f) { disk.write(f.file, f.pos, b); f.pos += b.length; } else if (fd === 1) out.push(b.slice()); return b.length; });
+        return buffers(p, n, done, (b) => { if (f) { if (f.append) f.pos = size(f); disk.write(f.file, f.pos, b); f.pos += b.length; } else if (fd === 1) out.push(b.slice()); return b.length; });
       },
       fd_sync(fd) { const f = files.get(fd); if (!f) return BADF; disk.flush(f.file); return OK; },
       fd_close(fd) { const f = files.get(fd); if (!f) return BADF; files.delete(fd); if (!f.data) disk.close(f.file); return OK; },

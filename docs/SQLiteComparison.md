@@ -16,7 +16,7 @@ Checked against `main` on 2027-01-02 (after round 6). The findings marked *tried
 | Access | Library API, `?` parameters | Every use starts a process and parses a script; values go into SQL as text | Blocks embedding |
 | Access | Server and network | Row-level security protects nothing from someone who can open the file | Blocks multi-user use |
 | Access | Authentication | `--user` and `SET USER` take any name | Blocks multi-user use |
-| Storage | Compaction | The file and the opening time grow with every change | Blocks long-lived databases |
+| Storage | ~~Compaction~~ (done) | `VACUUM`, and by itself when the file is twice the data | — |
 | Storage | Page file | The whole database is read into memory at every start | Limits size |
 | Storage | SYNC of changes only | Every SYNC sends the user's whole visible data again | Limits size of offline copies |
 | SQL | REAL, decimals, dates, BLOB | Money, measurements, times and files need workarounds | Limits applications |
@@ -77,12 +77,15 @@ The file is a log of every committed change, and an UPDATE writes the old and th
 ever removed from it. *Tried* with the Rust build: loading 1,000,000 rows makes a 29 MB file; after
 five `UPDATE t SET v = v + 1` it is 329 MB, and opening it to count the rows takes 7.8 s. SQLite
 updates pages in place, so its file stays near the size of the data and opening takes milliseconds
-whatever the history. The checkpoint that fixes this is designed in
-[STORAGE.md](STORAGE.md#compaction-and-size) but not built. An offline copy also grows by a whole
-snapshot on every SYNC.
+whatever the history.
 
-In practice: a database that is changed every day gets slower to open every day, until it is rebuilt
-by hand (dump and load).
+*Fixed in round 9* ([VACUUM](rounds/9-vacuum.md)): `VACUUM` rewrites the file as one record of the
+data, and a commit runs it by itself when the file is over 1 MiB and twice the data. The same test
+now ends with a 24 MB file, and opening it takes 1.5 s (the time of reading 24 MB of log, not of
+its history). An offline copy keeps only its last snapshot and its pending work.
+
+In practice (before round 9): a database that is changed every day got slower to open every day, until
+it was rebuilt by hand (dump and load). The 7.8 s and 1.5 s are from different machines; the sizes compare.
 
 ### The whole database in memory
 
@@ -233,14 +236,14 @@ What that comparison leaves out, from the sections above:
 - The measured queries are written in a good join order and use `=` lookups; ranges, `ORDER BY` on a
   large table and badly ordered joins are where SQLite's planner and B-trees win.
 - Everything is in memory in both. With a file, SQLite opens in milliseconds whatever the size, while
-  Taulu reads the whole log, and that gets slower with every change until compaction exists.
+  Taulu reads the whole file (kept within about twice the data by compaction).
 - Taulu keeps rows as plain arrays; that is part of why it is fast and why it takes several times
   SQLite's memory.
 
 ## What would make it usable, in order
 
 1. A library API with `?` parameters and typed rows, in native code and WebAssembly.
-2. Compaction (checkpoint), so the file and the opening time follow the size of the data.
+2. ~~Compaction~~, so the file and the opening time follow the size of the data (done: `VACUUM`).
 3. Errors with a position, and an interrupt. (One integer rule and a nesting limit are done.)
 4. A server process with authentication, so that row-level security and SYNC work across a network.
 5. `REAL`, dates, ordered indexes and `ALTER TABLE`. (Foreign keys and `CHECK` are done.)

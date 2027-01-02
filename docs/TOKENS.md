@@ -210,6 +210,33 @@ changes is taken by reference), not in the source.
 | Lines added, with unit tests | 796 | 1,166 | 1,336 | 919 |
 | Unit tests | 955 | 1,466 | 830 | 977 |
 
+## Round 9: VACUUM, a file that stays small
+
+One agent per language ([the task](rounds/9-vacuum.md)), starting from round 8: `VACUUM` writes the
+database as one record to `<file>.vacuum` and renames it over the file; a header line carries a
+generation number so that other processes notice the new file; a file compacts itself after a commit
+when it is over 1 MiB and twice its compact size; a server keeps which copies it has and what it
+decided for each pushed transaction, and a local copy keeps its pending work. The new tests
+(`tests/vacuum.py`) were kept out of the agents' folders.
+
+| | Blood | Ranger .rgr | Ranger .rs | Rust |
+| --- | --- | --- | --- | --- |
+| Hidden tests wrong, first run | 0 | 0 | 0 | 0 |
+
+Every build passed the first time, after one fix in the WebAssembly host (`wasm/wasi.mjs` ignored the
+append flag of a file opened again after the rename, so the WASI builds wrote over the header). All
+four agents read the two open points the same way: VACUUM in a transaction is `transaction` also
+without a file, and a foreign key whose parent table is missing when a compact file is read is left out.
+
+| | Blood | Ranger .rgr | Ranger .rs | Rust |
+| --- | --- | --- | --- | --- |
+| Net tokens | 152,000 | 141,000 | 137,000 | 132,000 |
+| Time | 9 min | 9 min | 8 min | 11 min |
+| Tool calls | 57 | 57 | 53 | 48 |
+| Lines added, engine | 273 | 509 | 428 | 313 |
+| Lines added, with unit tests | 590 | 737 | 826 | 598 |
+| Unit tests | 996 | 1,545 | 874 | 1,031 |
+
 ## All rounds
 
 Net tokens with Rust as 1. Round 0 is the mean of five agents, the others one agent each, so
@@ -226,3 +253,4 @@ small differences can be chance.
 | 6: row-level security, offline copies | 1.1 | 1.2 | 1.2 | 1 |
 | 7: 64-bit integers, overflow, depth | 1.4 | 1.6 | 1.9 | 1 |
 | 8: CHECK, foreign keys | 0.9 | 1.0 | 1.0 | 1 |
+| 9: VACUUM, compact file | 1.2 | 1.1 | 1.0 | 1 |

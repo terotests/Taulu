@@ -309,3 +309,13 @@ fn foreign_of(sql: &str) -> Bound<Vec<(Vec<usize>, String, Vec<usize>, ast::Acti
 
 case!(a_foreign_key_without_parent_columns_refers_to_the_primary_key, foreign_of("CREATE TABLE n (p INT, q INT, x INT, FOREIGN KEY (x) REFERENCES t ON UPDATE SET NULL)"), Ok(vec![(vec![2], "t".to_string(), vec![0], ast::Action::NoAction, ast::Action::SetNull)]));
 case!(a_foreign_key_may_refer_to_its_own_table, foreign_of("CREATE TABLE n (id INT PRIMARY KEY, up INT REFERENCES n ON DELETE CASCADE)"), Ok(vec![(vec![1], "n".to_string(), vec![0], ast::Action::Cascade, ast::Action::NoAction)]));
+
+// VACUUM: a CREATE TABLE of the file
+fn from_file(sql: &str) -> Bound<Vec<String>> {
+    let Ok(Statement::CreateTable { name, columns, checks, foreign }) = Parser::new(sql).next_statement().unwrap() else { panic!("not a CREATE TABLE") };
+    let (_, constraints) = bind_table_from_file(&catalog(), &name, &columns, &checks, &foreign)?;
+    Ok(constraints.foreign.into_iter().map(|k| k.parent).collect())
+}
+case!(a_table_of_the_file_keeps_the_foreign_keys_that_fit, from_file("CREATE TABLE n (id INT PRIMARY KEY, x INT REFERENCES t, up INT REFERENCES n)"), Ok(vec!["t".to_string(), "n".to_string()]));
+case!(a_table_of_the_file_leaves_out_a_parent_that_is_not_there, from_file("CREATE TABLE n (x INT REFERENCES later, y INT REFERENCES t, z INT REFERENCES v)"), Ok(vec!["t".to_string()]));
+case!(a_table_of_the_file_still_needs_a_free_name, from_file("CREATE TABLE t (x INT REFERENCES later)"), Err(Error::Table));

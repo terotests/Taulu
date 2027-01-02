@@ -79,6 +79,9 @@ pub enum Change {
     Rejected { n: i64, reason: str, sql: str }
     /// Local copy: after `Work`, the statements of the pending transaction.
     Sql(str)
+    /// Server, in a compact file: the last outcome of transaction `seq` of a copy, the empty text
+    /// when it was accepted, else the reason it was rejected with.
+    Outcome { copy: i64, seq: i64, reason: str }
 }
 
 /// The rows of a WITH query, a view or a subquery in FROM, for one statement.
@@ -315,7 +318,12 @@ pub fn Catalog.live_tables(c: Catalog) -> Vec<u32> {
 
 /// The CREATE statements of every table, index, view, role and policy that exists, and of the
 /// user `user` if it does, in the order they ran.
-pub fn Catalog.definitions(c: Catalog, user: str) -> Vec<str> {
+pub fn Catalog.definitions(c: Catalog, user: str) -> Vec<str> { texts_of(c, false, user) }
+
+/// The CREATE statements of everything that exists, every user too, in the order they ran.
+pub fn Catalog.all_definitions(c: Catalog) -> Vec<str> { texts_of(c, true, "") }
+
+priv fn texts_of(c: Catalog, everyone: bool, user: str) -> Vec<str> {
     let at: Vec<u32> = []
     for name in c.names.keys_view() {
         if is_system(name) { continue }
@@ -330,7 +338,11 @@ pub fn Catalog.definitions(c: Catalog, user: str) -> Vec<str> {
         for p in c.tables[id].policies { at.push(p.text) }
     }
     for text in c.roles.values_view() { at.push(text) }
-    if c.users.get_view(user) is .Some(u) { at.push(u.text) }
+    if everyone {
+        for u in c.users.values_view() { at.push(u.text) }
+    } else if c.users.get_view(user) is .Some(u) {
+        at.push(u.text)
+    }
     at.sort()
     at.map { i => c.texts[i].clone() }
 }

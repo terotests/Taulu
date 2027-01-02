@@ -405,6 +405,21 @@ away before it appends. A file that does not start with `taulu 1` is not a
 database: the program prints `error: storage` and stops with exit code 1, without
 running the script.
 
+### Compaction
+
+The first line may also be `taulu 1 <generation> <size>` (`taulu 1` alone is generation 0).
+`VACUUM` prints `ok` (inside a transaction `transaction`; without a file it does nothing). It
+takes the exclusive lock, writes the whole database as one record after the line
+`taulu 1 <generation + 1> <size of the new file>` to `<path>.vacuum`, flushes it and renames
+it over the file; if that fails it prints `error: storage` and the file is as before. The
+record holds, on a server, a `C` op per registered copy and an `O <int copy> <int seq> <text
+reason>` op per decided transaction (`''` when accepted), then a `Q` per existing object in the
+order they were made, then a `+` per row. A local copy is compacted to its last snapshot record
+and the records after it. After taking any lock, a process whose generation differs from the
+one at the path opens the path again and reads it from the start. After a commit, a file over
+1,048,576 bytes and over twice the size in its header is compacted by itself. Details:
+[rounds/9-vacuum.md](rounds/9-vacuum.md).
+
 ### Locking
 
 A process reads and writes the file only while it holds the lock of the file:
@@ -649,7 +664,7 @@ also when no row would reach the problem. A statement never has more than one ki
   DROP TABLE of a table another refers to; DROP INDEX of an index a foreign key uses.
 - `cardinality`: a subquery used as a value gave more than one row.
 - `overflow`: an integer literal or an evaluated INT result outside 64 bits ([Integers](#integers)).
-- `transaction`: BEGIN inside a transaction, COMMIT or ROLLBACK outside one.
+- `transaction`: BEGIN or VACUUM inside a transaction, COMMIT or ROLLBACK outside one.
 - `permission`: a statement the session's user may not run, or a new row that no policy allows
   ([Users and roles](#users-and-roles)).
 - `storage`: see [Database file](#database-file) and [SYNC](#local-copies-and-sync).

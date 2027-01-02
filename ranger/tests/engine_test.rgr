@@ -78,7 +78,88 @@ class EngineTest {
     t.yes("the constraints are in the CREATE TABLE of the file" ((indexOf (EngineTest.content(path)) "REFERENCES p ON DELETE CASCADE CHECK (a > 0)") > 0))
   }
 
+  sfn round9:void (t:Check) {
+    EngineTest.is(t "VACUUM without a file does nothing" "CREATE TABLE t (a INT); VACUUM; SELECT * FROM t;" "ok/ok/a/(0 rows)")
+    EngineTest.is(t "VACUUM in a transaction is an error" "BEGIN; VACUUM; ROLLBACK;" "ok/error: transaction/ok")
+
+    def path:string (EngineTest.emptied("engine-vacuum.taulu"))
+    def made:string (EngineTest.stored(path "CREATE TABLE t (id INT PRIMARY KEY, s TEXT); CREATE TABLE gone (a INT); INSERT INTO t VALUES (1, 'a'), (2, 'b'); UPDATE t SET s = 'c' WHERE id = 1; DELETE FROM t WHERE id = 2; DROP TABLE gone; CREATE INDEX ts ON t (s); CREATE ROLE r; CREATE USER bob ROLE r;"))
+    t.equal("VACUUM prints ok, also for any user" EngineTest.stored(path "SET USER bob; VACUUM;") "ok/ok")
+    def payload:string "Q T43:CREATE TABLE t (id INT PRIMARY KEY, s TEXT)\nQ T24:CREATE INDEX ts ON t (s)\nQ T13:CREATE ROLE r\nQ T22:CREATE USER bob ROLE r\n+ t I1 T1:c\n"
+    def body:string (Journal.record(payload))
+    t.equal("the file becomes its header and one record of the database" EngineTest.content(path) (Journal.compactHeader(1 (strlen body)) + body))
+    def before:string (EngineTest.content(path))
+    t.equal("VACUUM in a transaction leaves the file" EngineTest.stored(path "BEGIN; VACUUM; COMMIT;") "ok/error: transaction/ok")
+    t.equal("the file is as it was" EngineTest.content(path) before)
+    t.equal("the database is the same after it" EngineTest.stored(path "SELECT * FROM t; INSERT INTO t VALUES (1, 'x'); DROP INDEX ts; SET USER bob;") "id|s/1|c/(1 rows)/error: constraint/ok/ok")
+    def again:string (EngineTest.stored(path "VACUUM;"))
+    t.yes("each VACUUM makes the next generation" ((indexOf (EngineTest.content(path)) "taulu 1 2 ") == 0))
+    def empty:string (EngineTest.emptied("engine-vacuum-empty.taulu"))
+    t.equal("VACUUM of an empty database" EngineTest.stored(empty "VACUUM; SELECT 1 a;") "ok/a/1/(1 rows)")
+    t.equal("leaves only the header" EngineTest.content(empty) "taulu 1 1 13\n")
+
+    def whole:string "CREATE TABLE t (id INT PRIMARY KEY, g INT);# INSERT INTO t VALUES (1, 1), (2, 2);# VACUUM;# UPDATE t SET g = g + 1;# CREATE VIEW v AS SELECT id FROM t;# VACUUM;# BEGIN; DELETE FROM t WHERE id = 1; INSERT INTO t VALUES (3, 3); COMMIT;# SELECT * FROM v;# VACUUM; VACUUM;# SELECT * FROM t;"
+    def script:string (join (strsplit whole "#") "")
+    def inOne:string (EngineTest.stored(EngineTest.emptied("engine-vacuum-one.taulu") script))
+    def parts:string (EngineTest.emptied("engine-vacuum-parts.taulu"))
+    def outs:[string]
+    for (strsplit whole "#") part:string i {
+      push outs (EngineTest.stored(parts part))
+    }
+    t.equal("a script with VACUUM run in parts against one file gives what it gives in one run" (join outs "/") inOne)
+    t.equal("a script with VACUUM gives the same with a file as without" inOne (join (strsplit (Engine.run(script)) "\n") "/"))
+
+    def shared:string (EngineTest.emptied("engine-vacuum-shared.taulu"))
+    def first:string (EngineTest.stored(shared "CREATE TABLE t (a INT); INSERT INTO t VALUES (1);"))
+    def en:Engine (new Engine)
+    def started:string (en.start(shared ""))
+    def other:string (EngineTest.stored(shared "INSERT INTO t VALUES (2); VACUUM; INSERT INTO t VALUES (3);"))
+    t.equal("a process reads the file that replaced the one it had open" (join (strsplit (en.script("SELECT SUM(a) FROM t; INSERT INTO t VALUES (4);")) "\n") "/") "?/6/(1 rows)/inserted 1")
+    t.equal("and commits to it" EngineTest.stored(shared "SELECT SUM(a) FROM t;") "?/10/(1 rows)")
+
+    EngineTest.growing(t)
+    EngineTest.copying(t)
+  }
+
+  ; A file that grows past 1 MiB is made compact by itself.
+  sfn growing:void (t:Check) {
+    def path:string (EngineTest.emptied("engine-vacuum-grow.taulu"))
+    def long:string "x"
+    while ((strlen long) < 4000) {
+      long = (long + long)
+    }
+    def made:string (EngineTest.stored(path ("CREATE TABLE t (id INT PRIMARY KEY, s TEXT); INSERT INTO t VALUES (0, '" + long + "');")))
+    def updates:[string]
+    def i:int 0
+    while (i < 300) {
+      push updates "UPDATE t SET id = id + 1;"
+      i = (i + 1)
+    }
+    def out:string (EngineTest.stored(path (join updates " ")))
+    t.yes("a file stays small however often its rows change" ((EngineTest.bytes(path)) < 1048576))
+    def h:JournalHeader (Journal.parseHeader(Vfs.firstLine(path 64)))
+    t.yes("it was made compact" (h.generation > 0))
+    t.equal("with the same database" EngineTest.stored(path "SELECT id, LENGTH(s) FROM t;") "id|?/300|4096/(1 rows)")
+  }
+
+  ; VACUUM of a local copy keeps its last snapshot and what is pending.
+  sfn copying:void (t:Check) {
+    def s:string (EngineTest.emptied("engine-vacuum-server.taulu"))
+    def l:string (EngineTest.emptied("engine-vacuum-local.taulu"))
+    def made:string (EngineTest.stored(s "CREATE ROLE r; CREATE USER alice ROLE r; CREATE TABLE t (id INT PRIMARY KEY, o TEXT); CREATE POLICY p ON t TO r USING (o = CURRENT_USER); INSERT INTO t VALUES (1, 'alice'), (2, 'bob');"))
+    def sync:string ("SYNC '" + s + "';")
+    def first:string (join (strsplit (Engine.runAs((sync + " INSERT INTO t VALUES (3, 'alice');") l "alice")) "\n") "/")
+    def old:string (EngineTest.content(l))
+    def rest:string (substring old 8 (strlen old))
+    t.equal("VACUUM runs in a local copy as its user" EngineTest.stored(l "VACUUM; SELECT n FROM taulu_pending;") "ok/n/1/(1 rows)")
+    t.equal("a compact local copy is its header, its last snapshot and the pending records" EngineTest.content(l) (Journal.compactHeader(1 (Journal.bytes(rest))) + rest))
+    t.equal("the pending transactions of a compact copy are pushed" EngineTest.stored(l (sync + " INSERT INTO t VALUES (4, 'alice'); VACUUM; SELECT id FROM t ORDER BY id;")) "pushed 1 rejected 0/inserted 1/ok/id/1/3/4/(3 rows)")
+    t.equal("and the server has them" EngineTest.stored(s "VACUUM; SELECT id FROM t ORDER BY id;") "ok/id/1/2/3/(3 rows)")
+    t.equal("a compact server still knows the copy" EngineTest.stored(l (sync + " SELECT id FROM t ORDER BY id;")) "pushed 1 rejected 0/id/1/3/4/(3 rows)")
+  }
+
   sfn all:void (t:Check) {
+    EngineTest.round9(t)
     EngineTest.round8(t)
     EngineTest.round7(t)
     EngineTest.round4(t)

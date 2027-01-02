@@ -27,6 +27,9 @@ The full description is [docs/SPEC.md](docs/SPEC.md). In short:
 - **Database file:** `taulu db.taulu` keeps the database in a file; several processes can use it at
   the same time, and their transactions run one after another (`flock`). The file is the same for
   every version, and a crash in the middle of a commit leaves the file as it was before it
+- **Compaction:** `VACUUM` rewrites the file as one record of the data (written aside, then renamed
+  over it, so a crash leaves the old file), and a commit does it by itself when the file has grown
+  past 1 MiB and twice the data. Other processes notice the new file and read it.
 - **Users and row-level security:** `CREATE ROLE`, `CREATE USER`, and `CREATE POLICY … USING (cond)`,
   which says which rows a role sees and changes, everywhere the table is read or changed
 - **Offline copies:** `SYNC 'server.taulu'` makes a copy with only the rows its user may read. It works
@@ -53,9 +56,9 @@ WITH totals AS (SELECT city, SUM(price) AS s FROM orders GROUP BY city)
 SELECT city, s, RANK() OVER (ORDER BY s DESC) AS place FROM totals ORDER BY place;
 ```
 
-**Not there:** decimals and dates, ordered indexes (ranges and ORDER BY do not use an index), `ALTER TABLE`, foreign keys, `CHECK`,
+**Not there:** decimals and dates, ordered indexes (ranges and ORDER BY do not use an index), `ALTER TABLE`,
 `RIGHT` and `FULL JOIN`, `GROUP BY` an expression, parameters, and a library interface: one process runs one script. The file is read whole into memory
-when a process starts, and it grows with every change (no compaction yet); see [docs/STORAGE.md](docs/STORAGE.md). What each gap means in practice, next to SQLite: [docs/SQLiteComparison.md](docs/SQLiteComparison.md).
+when a process starts; `VACUUM` (also by itself, when the file is twice the data) keeps it near the size of the data; see [docs/STORAGE.md](docs/STORAGE.md). What each gap means in practice, next to SQLite: [docs/SQLiteComparison.md](docs/SQLiteComparison.md).
 
 ## Speed against SQLite
 
@@ -101,7 +104,8 @@ per statement, SQLite reads it again for every outer row.
 `taulu db.taulu` runs `input.sql` against the file. The file is a log of committed
 transactions: the rows each one added and removed, and its CREATE and DROP statements. Opening
 reads the log into memory; a commit appends one record and `fsync`s it, under the file's lock.
-Why it is built so, and the way to readers without a lock, compaction and the browser (OPFS and
+`VACUUM` rewrites the file as one record of the data, and a commit does that by itself when the
+file has grown to twice that. Why it is built so, and the way to readers without a lock, and the browser (OPFS and
 Web Locks): [docs/STORAGE.md](docs/STORAGE.md).
 
 Milliseconds for a whole process, 70,000 rows, SQLite 3.45 with its defaults (`bench/storage_speed.py`):
@@ -117,8 +121,8 @@ Milliseconds for a whole process, 70,000 rows, SQLite 3.45 with its defaults (`b
 
 A commit is one append and one `fsync`, where SQLite writes its journal and the pages and syncs
 several times, so small commits are faster. Opening reads the whole log, where SQLite reads only
-the pages a query needs, so opening a large database is slower, and it gets slower the more
-changes the file holds until compaction exists. An update writes the old and the new row.
+the pages a query needs, so opening a large database is slower. An update writes the old and the
+new row, so the log grows, until it is twice the data and compacts itself.
 
 ## Offline copies
 

@@ -32,10 +32,17 @@ pub fn run(script: &str, user: &str) -> string {
 /// `storage` when the file cannot be used or is not a database, `permission`
 /// when it is the local copy of another user; then nothing of the script has run.
 pub fn run_file(script: &str, path: &str, user: &str) -> Result<string, string> {
+    let mut engine = open(path, user)?;
+    Ok(engine.script(script))
+}
+
+/// A session on the database of a file, as one process has it, see
+/// `run_file`; `script` runs scripts on it one after the other.
+pub fn open(path: &str, user: &str) -> Result<Engine, string> {
     let mut engine = Engine::new();
     engine.start(user);
     engine.attach(path)?;
-    Ok(engine.script(script))
+    Ok(engine)
 }
 
 fn storage() -> string {
@@ -47,10 +54,12 @@ fn storage() -> string {
 /// changes of its schema (-1: not made yet).
 ///
 /// `file`: the database is in `disk` at `path`, whose records this process has
-/// read up to `end`, and `ledger` is what they say about copies. `pending` has
+/// read up to `end`, and `ledger` is what they say about copies. The first
+/// line of the file gave its `generation` and the size it had when it was
+/// made compact, `compacted`; its records start at `records_at`. `pending` has
 /// the ops of the open transaction and `written` the statements that made
 /// them; `locked` is true while the process holds the lock of the file.
-struct Engine {
+pub struct Engine {
     cat: Catalog,
     user: string,
     given: bool,
@@ -60,6 +69,9 @@ struct Engine {
     path: string,
     disk: Disk,
     end: int,
+    generation: int,
+    compacted: int,
+    records_at: int,
     ledger: Ledger,
     pending: string,
     written: Vec<string>,
@@ -104,7 +116,7 @@ fn context(b: &Binder) -> Ctx {
 
 impl Engine {
     fn new() -> Engine {
-        Engine { cat: sync::empty_catalog(), user: security::OWNER.to_string(), given: false, access: open_access(security::OWNER), access_at: -1, file: false, path: String::new(), disk: Disk { fd: -1 }, end: 0, ledger: Ledger::new(), pending: String::new(), written: vec![], locked: false, loading: false }
+        Engine { cat: sync::empty_catalog(), user: security::OWNER.to_string(), given: false, access: open_access(security::OWNER), access_at: -1, file: false, path: String::new(), disk: Disk { fd: -1 }, end: 0, generation: 0, compacted: 0, records_at: 0, ledger: Ledger::new(), pending: String::new(), written: vec![], locked: false, loading: false }
     }
 
     /// Names the user of the session, unless it is "".
@@ -131,7 +143,7 @@ impl Engine {
     }
 
     /// Everything the script prints.
-    fn script(&mut self, script: &str) -> string {
+    pub fn script(&mut self, script: &str) -> string {
         let mut parser = Parser::new(script);
         let mut out = String::new();
         while !parser.at_end() {
@@ -195,6 +207,7 @@ impl Engine {
         match s {
             // (not named `path`: a binding with the name of a field is taken for the field in JavaScript)
             Statement::Sync(server) => return self.sync(server),
+            Statement::Vacuum => return self.vacuum(),
             _ => {}
         }
         if !self.file {
@@ -276,21 +289,55 @@ impl Engine {
         }
         self.locked = true;
         let made = vfs::size(&self.disk) != 0 || (vfs::append(&self.disk, journal::HEADER) && vfs::flush(&self.disk));
-        let result = if made && self.load() { self.adopt() } else { Err(storage()) };
+        let result = if made && self.hold(true, true) { self.adopt() } else { Err(storage()) };
         self.release();
         result
     }
 
-    /// Reads the whole file, which is locked; false when it is not a database.
+    /// Reads the whole file, which is locked, into an empty database; false
+    /// when it is not a database.
     fn load(&mut self) -> bool {
+        self.cat = sync::empty_catalog();
+        self.ledger = Ledger::new();
+        self.access_at = -1;
+        self.end = 0;
         let mut reader = journal::read_after(&self.disk, 0);
         if !reader.header() {
             return false;
         }
         self.file = true;
+        self.generation = reader.generation;
+        self.compacted = reader.size;
         self.end = reader.end;
+        self.records_at = reader.end;
         self.apply(&mut reader);
         true
+    }
+
+    /// Takes the lock of the file at `path`. When the file there is no longer
+    /// the one this process has open (its generation differs: it was made
+    /// compact), lets the lock go, opens the path again, takes the lock and
+    /// reads the file from its start, until they are the same. `fresh`: the
+    /// file is open but not read yet. False when that fails.
+    fn hold(&mut self, exclusive: bool, fresh: bool) -> bool {
+        let mut unread = fresh;
+        loop {
+            if self.disk.fd < 0 || !vfs::lock(&self.disk, exclusive) {
+                return false;
+            }
+            self.locked = true;
+            if unread && !self.load() {
+                return false;
+            }
+            let now = journal::generation_at(&self.path);
+            if now < 0 || now == self.generation {
+                return true;
+            }
+            self.release();
+            vfs::close(&self.disk);
+            self.disk = vfs::open_existing(&self.path);
+            unread = true;
+        }
     }
 
     /// The session of a local copy runs as the user of the copy; `permission`
@@ -308,10 +355,9 @@ impl Engine {
 
     /// Takes the lock of the file and reads what other processes have appended.
     fn take(&mut self, exclusive: bool) -> Result<bool, string> {
-        if !vfs::lock(&self.disk, exclusive) {
+        if !self.hold(exclusive, false) {
             return Err(storage());
         }
-        self.locked = true;
         if vfs::size(&self.disk) > self.end {
             let mut reader = journal::read_after(&self.disk, self.end);
             self.apply(&mut reader);
@@ -330,6 +376,7 @@ impl Engine {
     fn apply(&mut self, reader: &mut journal::Reader) {
         let mut applier = journal::Applier::new();
         loop {
+            let start = reader.end;
             match reader.next() {
                 Some(ops) => {
                     for op in ops.iter() {
@@ -351,7 +398,7 @@ impl Engine {
                                 self.cat = sync::empty_catalog();
                                 self.access_at = -1;
                             }
-                            self.ledger.note(&mut self.cat, op, reader.end);
+                            self.ledger.note(&mut self.cat, op, start, reader.end);
                         }
                     }
                     self.end = reader.end;
@@ -379,6 +426,75 @@ impl Engine {
         if copy {
             self.ledger.committed(&mut self.cat, &sql);
         }
+        self.keep_small();
+        true
+    }
+
+    // ---- VACUUM
+
+    /// `VACUUM`: makes the file one record of the database as it is now.
+    fn vacuum(&mut self) -> Result<string, string> {
+        if self.cat.in_transaction() {
+            return Err(fail("transaction"));
+        }
+        if !self.file {
+            return Ok("ok\n".to_string());
+        }
+        let result: Result<string, string> = match self.take(true) {
+            Ok(_) => {
+                if self.compact() {
+                    Ok("ok\n".to_string())
+                } else {
+                    Err(storage())
+                }
+            }
+            Err(kind) => Err(kind),
+        };
+        self.release();
+        result
+    }
+
+    /// After a record was appended, under the exclusive lock: a file larger
+    /// than 1 MiB and than twice its size when it was made compact is made
+    /// compact again. If that fails, the file stays as it is.
+    fn keep_small(&mut self) {
+        if self.end > 1048576 && self.end > 2 * self.compacted {
+            self.compact();
+        }
+    }
+
+    /// Puts a compact file of the database in the place of the file, which
+    /// is locked exclusively and read to its end. Then the file at the path
+    /// is open, not locked. False when the file is as before.
+    fn compact(&mut self) -> bool {
+        let records = if self.ledger.copy > 0 {
+            // the last snapshot and the pending transactions, byte for byte
+            let tail = vfs::read(&self.disk, self.ledger.at);
+            let length = (self.end - self.ledger.at) as usize;
+            if tail.as_bytes().len() < length {
+                return false;
+            }
+            tail[0..length].to_string()
+        } else {
+            let mut payload = self.ledger.compact_ops();
+            payload.push_str(&journal::contents(&self.cat));
+            journal::compact_records(&payload)
+        };
+        let text = journal::compact_file(self.generation + 1, &records);
+        if !journal::replace(&self.path, &text) {
+            return false;
+        }
+        let size = text.as_bytes().len() as int;
+        let start = size - records.as_bytes().len() as int;
+        self.ledger.from = start + self.ledger.from - self.ledger.at;
+        self.ledger.at = start;
+        self.records_at = start;
+        self.generation += 1;
+        self.compacted = size;
+        self.end = size;
+        self.release();
+        vfs::close(&self.disk);
+        self.disk = vfs::open_existing(&self.path);
         true
     }
 
@@ -405,17 +521,17 @@ impl Engine {
     }
 
     fn sync_locked(&mut self, path: &str) -> Result<string, string> {
-        if self.ledger.copy == 0 && self.end != journal::HEADER.as_bytes().len() as int {
+        if self.ledger.copy == 0 && self.end != self.records_at {
             return Err(storage());
         }
         let mut server = Engine::new();
         server.start(&self.user);
+        server.path = path.to_string();
         server.disk = vfs::open_existing(path);
         if server.disk.fd < 0 {
             return Err(storage());
         }
-        server.locked = vfs::lock(&server.disk, true);
-        let result = if server.locked && server.load() && server.ledger.copy == 0 { self.sync_with(&mut server) } else { Err(storage()) };
+        let result = if server.hold(true, true) && server.ledger.copy == 0 { self.sync_with(&mut server) } else { Err(storage()) };
         server.release();
         vfs::close(&server.disk);
         result
@@ -432,6 +548,7 @@ impl Engine {
         }
         let mut reader = journal::Reader::new(&x.snapshot, self.end);
         self.apply(&mut reader);
+        self.keep_small();
         Ok(format!("pushed {} rejected {}\n", x.accepted, x.rejected))
     }
 
@@ -456,7 +573,16 @@ impl Engine {
                         self.cat.tables[t as usize].primary = i as int;
                     }
                 }
-                let foreign = Binder::new().constraints(&self.cat, t, c)?;
+                // in a compact file a foreign key may name a table that is not there
+                let foreign = match Binder::new().constraints(&self.cat, t, c) {
+                    Ok(list) => list,
+                    Err(kind) => {
+                        if !self.loading {
+                            return Err(kind);
+                        }
+                        vec![]
+                    }
+                };
                 for cond in c.checks.iter() {
                     self.cat.tables[t as usize].checks.push(Rc::clone(cond));
                 }
@@ -524,7 +650,10 @@ impl Engine {
             }
             Statement::CreatePolicy(c) => {
                 security::check_policy(&self.cat, c)?;
-                Binder::new().policy(&self.cat, &c.table, &c.cond)?;
+                // a table of its condition may have been dropped since
+                if !self.loading {
+                    Binder::new().policy(&self.cat, &c.table, &c.cond)?;
+                }
                 let table = self.cat.table(&c.table);
                 self.cat.create_policy(Policy { name: c.name.clone(), on: c.table.clone(), table: table, all: c.all, roles: c.roles.clone(), cond: Rc::clone(&c.cond) });
                 done(true)
@@ -543,6 +672,7 @@ impl Engine {
             }
             // only `statement` runs it
             Statement::Sync(_) => Err(storage()),
+            Statement::Vacuum => Err(storage()),
             Statement::Begin => done(self.cat.begin()),
             Statement::Commit => done(self.cat.commit()),
             Statement::Rollback => done(self.cat.rollback()),

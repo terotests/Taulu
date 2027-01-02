@@ -102,6 +102,9 @@ test "security: the schema and the user of a local copy are fixed, also for admi
 test "security: everyone runs queries, changes, transactions and SYNC" {
     for s in ["SELECT 1", "INSERT INTO t VALUES (1)", "UPDATE t SET a = 1", "DELETE FROM t", "BEGIN", "COMMIT", "ROLLBACK", "SYNC 'x'"] { assert allowed_word("bob", true, s)? == "ok" }
 }
+test "security: everyone may run VACUUM, also in a local copy" {
+    assert allowed_word("bob", true, "VACUUM")? == "ok" && allowed_word("bob", false, "VACUUM")? == "ok" && allowed_word("admin", true, "VACUUM")? == "ok"
+}
 
 test "security: a policy name that the table has is a table error" { assert policy_word("CREATE POLICY p ON t TO r USING (1)")? == "table" }
 test "security: two tables may have policies of one name" { assert policy_word("CREATE POLICY p ON free TO r USING (id)")? == "ok" }

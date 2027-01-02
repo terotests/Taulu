@@ -34,14 +34,20 @@ priv fn perform(s: Statement, mut db: Catalog, mut out: std.bytes.Bytes) -> bool
     done
 }
 
-/// The database file of a running script: where the records read so far end, whether the lock is
-/// held, what the file says about local copies, and, in a local copy, the statements of the open
-/// transaction that changed something.
-pub struct Store { file: DbFile, path: str, end: u64, locked: bool, links: Links, sql: Vec<str> }
+/// The database file of a running script: what its first line says, where the records read so far
+/// end, whether the lock is held, what the file says about local copies, and, in a local copy, the
+/// statements of the open transaction that changed something.
+pub struct Store { file: DbFile, path: str, header: Header, end: u64, locked: bool, links: Links, sql: Vec<str> }
 
 pub fn Store.new(file: DbFile, path: str) -> Store {
-    Store { file: DbFile { raw: file.raw }, path: path.clone(), end: 0, locked: false, links: Links.new(), sql: [] }
+    Store {
+        file: DbFile { raw: file.raw }, path: path.clone(), header: Header { generation: 0, size: 0, len: 0 }, end: 0, locked: false,
+        links: Links.new(), sql: [],
+    }
 }
+
+/// A file larger than this, and than twice the size in its header line, is made compact after a commit.
+pub const COMPACT_FROM: u64 = 1048576
 
 /// The output of `script`, run against the database in the file at `path`, which is created when
 /// it does not exist, by the user `user`, or without one by the user of the local copy or `admin`.
@@ -90,22 +96,101 @@ priv fn open_store(mut store: Store, mut db: Catalog) needs { std.sys.Fs } fails
         store.file.flush()?
     }
     load_store(mut store, mut db)?
+    keep_current(mut store, mut db, .Exclusive)?
 }
 
 /// Reads the whole file, which is locked.
 pub fn load_store(mut store: Store, mut db: Catalog) needs { std.sys.Fs } fails { SqlError } {
     let head = store.file.read_from(0)?
-    if !is_database(head.view_of()) { fail SqlError { kind: .Storage } }
-    store.end = HEADER.len()
-    catch_up(mut store, mut db, head.view_of()[HEADER.len()..head.len()])?
+    let .Some(header) = read_header(head.view_of()) else { fail SqlError { kind: .Storage } }
+    store.header = header
+    store.end = header.len
+    catch_up(mut store, mut db, head.view_of()[header.len..head.len()])?
 }
 
-/// Takes the lock and applies what other processes have committed since the file was last read.
+/// The generation of the file that is at `path` now.
+priv fn generation_at(path: str) -> u64 needs { std.sys.Fs } fails { SqlError } {
+    let .Some(header) = read_header(first_line(path)?.view_of()) else { fail SqlError { kind: .Storage } }
+    header.generation
+}
+
+/// Makes sure that the file the store has open, locked and read, is the one at its path. While a VACUUM
+/// has put another file there, it lets the lock go, opens the path again, takes the lock again and
+/// reads the new file from its start into an empty database.
+pub fn keep_current(mut store: Store, mut db: Catalog, kind: LockKind) needs { std.sys.Fs } fails { SqlError } {
+    while generation_at(store.path)? != store.header.generation {
+        unlock(mut store)?
+        store.file.close()
+        store.file = DbFile.open_existing(store.path)?
+        store.file.lock(kind)?
+        store.locked = true
+        store.links = Links.new()
+        let user = db.user.clone()
+        let recording = db.recording
+        db = Catalog.new()
+        db.recording = recording
+        db.user = user
+        add_system_tables(mut db)
+        load_store(mut store, mut db)?
+    }
+}
+
+/// Takes the lock and applies what other processes have committed since the file was last read, or
+/// reads the file that a VACUUM has put in its place.
 priv fn lock(mut store: Store, mut db: Catalog, kind: LockKind) needs { std.sys.Fs } fails { SqlError } {
     store.file.lock(kind)?
     store.locked = true
+    if generation_at(store.path)? != store.header.generation {
+        keep_current(mut store, mut db, kind)?
+        return
+    }
     let data = store.file.read_from(store.end)?
     catch_up(mut store, mut db, data.view_of())?
+}
+
+/// VACUUM of the database file, whose exclusive lock is held and which has been read: the compact
+/// file is written to `<path>.vacuum`, flushed and renamed over the file, and is then the one open and
+/// locked. When a step fails the file is as it was.
+pub fn vacuum(mut store: Store, db: Catalog) needs { std.sys.Fs } fails { SqlError } {
+    let body = std.bytes.Bytes.new()
+    if store.links.copy != 0 {
+        // The last snapshot and the pending records after it, without a torn record at the end.
+        let rest = store.file.read_from(store.links.snap)?
+        if rest.len() < store.end - store.links.snap { fail SqlError { kind: .Storage } }
+        body.push_bytes(rest.view_of()[0..store.end - store.links.snap])
+    } else {
+        body = compact_record(db, links_ops(store.links).view_of())
+    }
+    let bytes = compact_file(store.header.generation + 1, body.view_of())
+    let .Some(header) = read_header(bytes.view_of()) else { fail SqlError { kind: .Storage } }
+    let spare = "${store.path}.vacuum"
+    let next = DbFile.open(spare)?
+    let written = try {
+        next.lock(.Exclusive)?
+        next.cut(0)?
+        next.append(0, bytes.view_of())?
+        next.flush()?
+        rename_over(spare, store.path)?
+    }
+    if written is .Err(e) {
+        next.close()
+        fail e
+    }
+    // Closing the old file lets go of its lock; the new one is locked already.
+    store.file.close()
+    store.file = next
+    if store.links.copy != 0 {
+        store.links.from = header.len + store.links.from - store.links.snap
+        store.links.snap = header.len
+    }
+    store.header = header
+    store.end = bytes.len()
+}
+
+/// After a record was appended: a VACUUM when the file has grown past `COMPACT_FROM` and twice the size
+/// in its header line. Nothing is printed, and when it fails the file stays as it was.
+priv fn compact_when_large(mut store: Store, db: Catalog) needs { std.sys.Fs } {
+    if store.end > COMPACT_FROM && store.end > 2 * store.header.size { let _ = try vacuum(mut store, db) }
 }
 
 pub fn unlock(mut store: Store) needs { std.sys.Fs } fails { SqlError } {
@@ -119,12 +204,13 @@ pub fn catch_up(mut store: Store, mut db: Catalog, data: [u8]) fails { SqlError 
     let base = store.end
     for i in 0..found.records.len() {
         let changes = found.records[i]
+        let start = store.end
         let end = base + found.ends[i]
         let at: u64 = 0
         while at < changes.len() {
             at = apply_rows(mut db, changes, at)?
             if at == changes.len() { break }
-            if changes[at] is .Define(text) { load_definition(text, mut db) } else { note(mut store.links, mut db, changes[at], end) }
+            if changes[at] is .Define(text) { load_definition(text, mut db) } else { note(mut store.links, mut db, changes[at], start, end) }
             at += 1
         }
         store.end = end
@@ -149,21 +235,23 @@ pub fn append_records(mut store: Store, records: [u8]) needs { std.sys.Fs } fail
     store.end += records.len()
 }
 
-/// Appends the record of what the transaction changed, if anything. In a local copy it is one more
-/// pending transaction.
-priv fn write_changes(mut store: Store, mut db: Catalog) needs { std.sys.Fs } fails { SqlError } {
+/// Appends the record of what the transaction changed, if anything, and tells whether it did. In a
+/// local copy it is one more pending transaction.
+priv fn write_changes(mut store: Store, mut db: Catalog) -> bool needs { std.sys.Fs } fails { SqlError } {
     let changes = std.mem.take(mut db.changes)
     let sql = std.mem.take(mut store.sql)
-    if changes.is_empty() { return }
+    if changes.is_empty() { return false }
     if store.links.copy == 0 {
         append_records(mut store, encode(changes.view_of()).view_of())?
-        return
+        return true
     }
     let all = pending_head(store.links, std.text.join(sql, "; "))
     let head = all.clone()
     all.append_move(move changes)
+    let start = store.end
     append_records(mut store, encode(all.view_of()).view_of())?
-    for c in head { note(mut store.links, mut db, c, store.end) }
+    for c in head { note(mut store.links, mut db, c, start, store.end) }
+    true
 }
 
 /// Runs one statement of a transaction of the database file, and keeps what its commit writes.
@@ -189,7 +277,10 @@ priv fn perform_stored(s: Statement, p: Parser, mut store: Store, mut db: Catalo
         match s {
             .Commit => {
                 match try write_changes(mut store, mut db) {
-                    .Ok(_) => { let _ = perform(s, mut db, mut out) }
+                    .Ok(wrote) => {
+                        let _ = perform(s, mut db, mut out)
+                        if wrote { compact_when_large(mut store, db) }
+                    }
                     .Err(e) => {
                         let _ = try db.rollback()
                         print_error(e, mut out)
@@ -220,7 +311,14 @@ priv fn perform_stored(s: Statement, p: Parser, mut store: Store, mut db: Catalo
             if perform(s, mut db, mut out) { return }
         }
         .Sync(path) => match try sync_with(mut store, mut db, path) {
-            .Ok(n) => out.push_str("pushed ${n.accepted} rejected ${n.rejected}\n")
+            .Ok(n) => {
+                out.push_str("pushed ${n.accepted} rejected ${n.rejected}\n")
+                compact_when_large(mut store, db)
+            }
+            .Err(e) => print_error(e, mut out)
+        }
+        .Vacuum => match try vacuum(mut store, db) {
+            .Ok(_) => out.push_str("ok\n")
             .Err(e) => print_error(e, mut out)
         }
         .Select(_) | .Commit | .Rollback | .SetUser(_) => { let _ = perform(s, mut db, mut out) }
@@ -229,9 +327,10 @@ priv fn perform_stored(s: Statement, p: Parser, mut store: Store, mut db: Catalo
             let result = std.bytes.Bytes.new()
             if perform_logged(s, p, mut store, mut db, mut result) {
                 match try write_changes(mut store, mut db) {
-                    .Ok(_) => {
+                    .Ok(wrote) => {
                         let _ = try db.commit()
                         out.push_bytes(result.view_of())
+                        if wrote { compact_when_large(mut store, db) }
                     }
                     .Err(e) => {
                         let _ = try db.rollback()
@@ -265,7 +364,9 @@ priv fn run_definition(s: Statement, mut db: Catalog, checked: bool) fails { Sql
         .CreateTable { name, cols, checks, keys } => {
             check_columns(cols)?
             if db.entry(name).is_some() { fail SqlError { kind: .Table } }
-            let refs = bind_constraints(db, name, cols, checks, keys)?
+            // In a compact file a foreign key may name a table that is made later or no longer there.
+            let known = if checked { keys.clone() } else { keys.filter { k => k.parent == name || db.entry(k.parent) is .Some(.Table(_)) } }
+            let refs = bind_constraints(db, name, cols, checks, known)?
             db.create_table(name, cols)?
             db.constrain(db.tables.len().to_u32() - 1, checks, refs)
         }
@@ -306,6 +407,8 @@ priv fn execute(s: Statement, mut db: Catalog, mut out: std.bytes.Bytes) fails {
         }
         // It runs with a database file outside a transaction only, and not here.
         .Sync(_) => fail SqlError { kind: if db.recording { .Transaction } else { .Storage } }
+        // Without a database file there is nothing to do; with one it runs here inside a transaction only.
+        .Vacuum => if db.open { fail SqlError { kind: .Transaction } }
         .Insert { table, cols, rows, q } => {
             let plan = bind_insert(mut b, db, table, cols, rows, q)?
             let fresh = inserted_rows(plan, b.common, mut db)?

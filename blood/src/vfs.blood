@@ -1,5 +1,6 @@
 /// The database file as the operating system gives it: open or create, read from an offset,
-/// append, cut at a length, flush to disk, and the advisory whole-file lock. Nothing else in
+/// append, cut at a length, flush to disk, the advisory whole-file lock, renaming a file over
+/// another and reading the first line of the file at a path. Nothing else in
 /// the program touches files; every failure here is `storage`.
 namespace taulu
 
@@ -97,4 +98,31 @@ pub fn DbFile.try_lock(f: DbFile, kind: LockKind) -> bool needs { std.sys.Fs } {
     let got = (try std.sys.Fs.lock(fd, how)).is_ok()
     let _ = std.os.into_raw(move fd)
     got
+}
+
+/// Puts the file at `from` in the place of the file at `to`, in one step: whoever opens `to` gets
+/// one or the other, never a mix.
+pub fn rename_over(from: str, to: str) needs { std.sys.Fs } fails { SqlError } {
+    std.sys.Fs.rename(from, to) catch { std.sys.IoError { .. } => fail storage() }
+}
+
+/// The longest first line `first_line` reads; a database's is much shorter.
+pub const LINE_LIMIT: u64 = 4096
+
+/// The first line of the file at `path`, with its newline, as the file there is now (which need not
+/// be the one a process has open); without a newline, the first `LINE_LIMIT` bytes or the whole file.
+pub fn first_line(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { SqlError } {
+    let file = open_as(path, .Read)?
+    let out = std.bytes.Bytes.new()
+    let fd = std.os.from_raw(file.raw)
+    let r = try std.sys.Fs.read_at(fd, 0, LINE_LIMIT, mut out)
+    let got = try give_back(move fd, move r)
+    file.close()
+    let _ = got?
+    let line = std.bytes.Bytes.new()
+    for x in out.view_of() {
+        line.push_byte(x)
+        if x == '\n' { break }
+    }
+    line
 }

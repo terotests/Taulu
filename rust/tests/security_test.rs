@@ -78,3 +78,4 @@ case!(checks_are_judged_for_every_user, {
     c.set_user("zed");
     (check_constraints(&c, "k", &vec![Value::Int(1)].into()), check_constraints(&c, "k", &vec![Value::Int(0)].into()))
 }, (Ok(()), Err(Error::Constraint)));
+case!(anybody_may_vacuum_also_in_a_local_copy, [("admin", false), ("ann", false), ("ann", true)].map(|(u, copy)| runs(u, copy, &["VACUUM"]).len()), [1; 3]);

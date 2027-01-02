@@ -208,6 +208,23 @@ pub fn bind_table(
     Ok((columns, constraints))
 }
 
+/// A CREATE TABLE of the database file, which was checked when it was committed: a
+/// foreign key whose parent is not there as it was (gone, or made later) is left out
+/// instead of failing.
+pub fn bind_table_from_file(
+    catalog: &Catalog,
+    name: &str,
+    defs: &[ast::ColumnDef],
+    checks: &[ast::Expr],
+    foreign: &[ast::ForeignKey],
+) -> Bound<(Vec<Column>, Constraints)> {
+    bind_table(catalog, name, defs, checks, foreign).or_else(|_| {
+        let fits = |key: &&ast::ForeignKey| bind_table(catalog, name, defs, checks, std::slice::from_ref(*key)).is_ok();
+        let kept: Vec<ast::ForeignKey> = foreign.iter().filter(fits).cloned().collect();
+        bind_table(catalog, name, defs, checks, &kept)
+    })
+}
+
 pub fn bind_insert(
     catalog: &Catalog,
     table: &str,

@@ -1,5 +1,6 @@
 ; The database file: the line `taulu 1`, then one record per committed
-; transaction. Encoding a transaction's changes as a record, reading the records
+; transaction; or a compact file, which holds the database as it is in one
+; record after the line `taulu 1 <generation> <size>`. Encoding a transaction's changes as a record, reading the records
 ; after an offset (a torn last one left out) and applying a record to the
 ; catalog.
 ;
@@ -7,7 +8,7 @@
 ;   Q <text>                 CREATE or DROP, as written
 ;   + <table> <value> ...    a row added
 ;   - <table> <value> ...    a row removed
-;   C W E B X L <value> ...  local copies, see sync
+;   C W E B X L O <value>... local copies, see sync
 ;   value: N | I<decimal> | T<bytes>:<text>
 Import "value.rgr"
 Import "catalog.rgr"
@@ -25,7 +26,8 @@ class JournalOp {
 
 class JournalRecord {
   def ops:[JournalOp]
-  ; the offset after the record
+  ; the offsets of the record and after it
+  def begin:int 0
   def end:int 0
   ; the payload is not ops
   def bad:boolean false
@@ -46,9 +48,62 @@ class JournalPos {
   def sum:int 0
 }
 
+; The first line of a file: `taulu 1`, or `taulu 1 <generation> <size>` when
+; the file is a compact one (the size is of the whole file, in bytes).
+class JournalHeader {
+  def ok:boolean false
+  def generation:int 0
+  def size:int 0
+  ; the bytes of the line, its newline included
+  def length:int 0
+}
+
 class Journal {
   sfn header:string () {
     return "taulu 1\n"
+  }
+
+  ; The header line of a compact file of this generation whose records have
+  ; `body` bytes: the size it says is of the file with the line itself.
+  sfn compactHeader:string (generation:int body:int) {
+    def head:string ""
+    def size:int body
+    def done:boolean false
+    while (false == done) {
+      head = ("taulu 1 " + (to_string generation) + " " + (to_string size) + "\n")
+      def whole:int (body + (strlen head))
+      if (whole == size) { done = true } { size = whole }
+    }
+    return head
+  }
+
+  ; What a first line says; not ok when it is not one of a database.
+  sfn parseHeader:JournalHeader (line:string) {
+    def h:JournalHeader (new JournalHeader)
+    def n:int (strlen line)
+    if ((n < 8) || ((substring line 0 7) != "taulu 1")) { return h }
+    if (Journal.code(line (n - 1)) != 10) { return h }
+    h.length = n
+    if (n == 8) {
+      h.ok = true
+      return h
+    }
+    if (Journal.code(line 7) != 32) { return h }
+    def pos:JournalPos (new JournalPos)
+    pos.at = 8
+    h.generation = (Journal.digits(line pos 32))
+    h.size = (Journal.digits(line pos 10))
+    h.ok = ((false == pos.bad) && (pos.at == n))
+    return h
+  }
+
+  ; A number without a sign, ending with the character `stop`, which is passed.
+  sfn digits:int (s:string pos:JournalPos stop:int) {
+    if (Journal.code(s pos.at) == 45) {
+      pos.bad = true
+      return 0
+    }
+    return Journal.number(s pos stop)
   }
 
   ; ---- bytes ----
@@ -203,6 +258,7 @@ class Journal {
       case "B" { return "121" }
       case "X" { return "122" }
       case "L" { return "2" }
+      case "O" { return "112" }
     }
     return ""
   }
@@ -248,6 +304,7 @@ class Journal {
         return out
       }
       push out.records rec
+      rec.begin = out.end
       out.end = (out.end + ((start - at) + len))
       rec.end = out.end
       at = stop
@@ -514,5 +571,23 @@ class Journal {
     if (false == f.writeAt(end records)) { return -1 }
     if (false == f.flush()) { return -1 }
     return (end + Journal.bytes(records))
+  }
+
+  ; Replaces the file at `path` with a compact file of this generation that
+  ; holds `records`: written to `<path>.vacuum` (made or emptied first), put
+  ; on the disk and renamed over `path`, so that a process stopped meanwhile
+  ; leaves the old file or the new one. The header of the new file, not ok
+  ; when a step failed; then the file at the path is as it was.
+  sfn replace:JournalHeader (path:string generation:int records:string) {
+    def head:string (Journal.compactHeader(generation Journal.bytes(records)))
+    def out:JournalHeader (Journal.parseHeader(head))
+    def done:JournalHeader (new JournalHeader)
+    def tmp:string (path + ".vacuum")
+    def f:Vfs (new Vfs)
+    if (false == f.open(tmp)) { return done }
+    def ok:boolean (f.cut(0) && (f.writeAt(0 (head + records)) && f.flush()))
+    f.close()
+    if ((false == ok) || (false == Vfs.rename(tmp path))) { return done }
+    return out
   }
 }

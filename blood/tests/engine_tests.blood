@@ -339,3 +339,128 @@ test "engine: constraints are kept in the file and hold when it is read again" {
     ]
     provide { std.sys.Host } { assert stored(parts) == "ok/ok/inserted 2/inserted 2 | error: constraint/error: constraint/deleted 1 | id|pid/2|2/(1 rows)/error: constraint" }
 }
+
+test "engine: VACUUM without a database file prints ok" { assert printed("VACUUM; vacuum;") == "ok/ok" }
+test "engine: VACUUM inside a transaction" { assert printed("BEGIN; VACUUM; ROLLBACK;") == "ok/error: transaction/ok" }
+test "engine: VACUUM inside a transaction of a file changes nothing" {
+    provide { std.sys.Host } {
+        let before = file_after([SETUP])
+        assert stored([SETUP, "BEGIN; VACUUM; COMMIT;"]) == "ok/inserted 2 | ok/error: transaction/ok" && file_after([SETUP, "BEGIN; VACUUM; COMMIT;"]) == before
+    }
+}
+test "engine: VACUUM makes the file one record of the database as it is" {
+    let payload = "Q T22:CREATE TABLE t (a INT)\nQ T23:CREATE INDEX i ON t (a)\n+ t I3\n+ t I2\n"
+    let body = record_of(payload)
+    let size = "taulu 1 1 ".len() + 3 + body.len()
+    provide { std.sys.Host } {
+        assert file_after(["CREATE TABLE t (a INT); INSERT INTO t VALUES (1), (2); CREATE INDEX i ON t (a); UPDATE t SET a = 3 WHERE a = 1; DELETE FROM t WHERE a = 9; VACUUM;"]) == "taulu 1 1 $size\n$body"
+    }
+}
+test "engine: VACUUM of an empty database leaves the header line alone" {
+    provide { std.sys.Host } { assert file_after(["CREATE TABLE t (a INT); DROP TABLE t; VACUUM;"]) == "taulu 1 1 13\n" }
+}
+test "engine: each VACUUM makes the next generation" {
+    provide { std.sys.Host } { assert file_after(["VACUUM;", "VACUUM; VACUUM;"]) == "taulu 1 3 13\n" }
+}
+test "engine: a script with VACUUM run in parts gives what it gives without it" {
+    let parts: Vec<str> = [
+        SETUP, "CREATE ROLE r; CREATE USER bob ROLE r; CREATE POLICY p ON t TO r USING (a = 10); CREATE VIEW v AS SELECT b FROM t; VACUUM;",
+        "UPDATE t SET a = 10; DROP VIEW v; CREATE VIEW v AS SELECT id FROM t; VACUUM; INSERT INTO t VALUES (9, NULL, 'q'); VACUUM;",
+        "CREATE INDEX ia ON t (a); VACUUM;", "INSERT INTO t VALUES (9, 1, 'x'); SELECT * FROM v ORDER BY id; SET USER bob; DELETE FROM t WHERE id = 9; $DUMP",
+    ]
+    let whole = printed(std.text.join(parts, " "))
+    provide { std.sys.Host } { assert stored(parts).replace(" | ", "/") == whole }
+}
+test "engine: a foreign key is kept through VACUUM" {
+    let parts: Vec<str> = ["CREATE TABLE p (id INT PRIMARY KEY); CREATE TABLE c (pid INT REFERENCES p ON DELETE CASCADE); INSERT INTO p VALUES (1), (2); INSERT INTO c VALUES (1), (2); VACUUM;", "INSERT INTO c VALUES (3); DELETE FROM p WHERE id = 1; SELECT * FROM c;"]
+    provide { std.sys.Host } { assert stored(parts) == "ok/ok/inserted 2/inserted 2/ok | error: constraint/deleted 1/pid/2/(1 rows)" }
+}
+test "engine: a file whose header gives a generation and a size is read" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("db.taulu")?
+        std.sys.write_text(path, "taulu 1 7 3\n${record_of("Q T22:CREATE TABLE t (a INT)\n+ t I4\n")}")?
+        assert run_file("SELECT a FROM t;", path)? == "a\n4\n(1 rows)\n"
+    }
+}
+test "engine: a VACUUM that cannot write its file is a storage error and leaves the file" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("db.taulu")?
+        std.sys.Fs.make_dir_all("$path.vacuum")?
+        let _ = run_file(SETUP, path)?
+        let before = std.sys.Fs.read_text(path)?
+        assert run_file("VACUUM; SELECT COUNT(*) FROM t;", path)? == "error: storage\n?\n2\n(1 rows)\n" && std.sys.Fs.read_text(path)? == before
+    }
+}
+test "engine: a VACUUM left behind is overwritten and never read" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("db.taulu")?
+        std.sys.write_text("$path.vacuum", "taulu 1 9 99\nrubbish that is longer than the compact file")?
+        let _ = run_file(SETUP, path)?
+        assert run_file("SELECT COUNT(*) FROM t; VACUUM; SELECT COUNT(*) FROM t;", path)? == "?\n2\n(1 rows)\nok\n?\n2\n(1 rows)\n"
+        assert std.sys.Fs.read_text(path)?.starts_with("taulu 1 1 ") && !std.sys.Fs.exists("$path.vacuum")?
+    }
+}
+test "engine: a process whose file was replaced reads the new one" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("db.taulu")?
+        let _ = run_file("CREATE TABLE t (a INT); INSERT INTO t VALUES (1);", path)?
+        let db = Catalog.new()
+        db.recording = true
+        let store = Store.new(DbFile.open(path)?, path)
+        open_store(mut store, mut db)?
+        unlock(mut store)?
+        let _ = run_file("INSERT INTO t VALUES (2); VACUUM; INSERT INTO t VALUES (3);", path)?
+        lock(mut store, mut db, .Shared)?
+        unlock(mut store)?
+        let rows = show_rows(db.tables[db.table_id("t")?].rows)
+        let generation = store.header.generation
+        store.file.close()
+        assert rows == "1;2;3" && generation == 1
+    }
+}
+test "engine: a commit into a replaced file goes into the new one" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("db.taulu")?
+        let _ = run_file("CREATE TABLE t (a INT);", path)?
+        let db = Catalog.new()
+        add_system_tables(mut db)
+        db.recording = true
+        let store = Store.new(DbFile.open(path)?, path)
+        open_store(mut store, mut db)?
+        unlock(mut store)?
+        let _ = run_file("INSERT INTO t VALUES (2); VACUUM;", path)?
+        let out = std.bytes.Bytes.new()
+        let p = Parser.new("INSERT INTO t VALUES (5);")
+        let .Some(s) = next_statement(mut p)? else { fail SqlError { kind: .Syntax } }
+        perform_stored(s, p, mut store, mut db, mut out)
+        store.file.close()
+        assert out.into_str_lossy() == "inserted 1\n" && run_file("SELECT a FROM t ORDER BY a;", path)? == "a\n2\n5\n(2 rows)\n"
+    }
+}
+test "engine: a file that grows past 1 MiB and twice its compact size is made compact" {
+    let text = "'"
+    for _ in 0..600 { text.push("0123456789") }
+    text.push("'")
+    // Each UPDATE writes about 12 kB: the log would grow to 3.6 MB, the data stays at 6 kB.
+    let script = "CREATE TABLE t (id INT, s TEXT); INSERT INTO t VALUES (1, $text);"
+    for i in 0..300 { script.push(" UPDATE t SET id = $i, s = $text;") }
+    provide { std.sys.Host } {
+        let after = file_after([script])
+        assert after.len() < COMPACT_FROM + 20000 && after.starts_with("taulu 1 3 ")
+    }
+}
+test "engine: a file is not made compact before it passes 1 MiB" {
+    let script = "CREATE TABLE t (a INT);"
+    for _ in 0..100 { script.push("INSERT INTO t VALUES (1); DELETE FROM t;") }
+    provide { std.sys.Host } { assert file_after([script]).starts_with("taulu 1\n") }
+}

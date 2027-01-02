@@ -115,6 +115,8 @@ pub enum Statement {
     SetUser(str)
     /// The path of the server's database file.
     Sync(str)
+    /// `VACUUM`: the database file becomes one record of the database as it is.
+    Vacuum
     Insert { table: str, cols: Vec<str>, rows: Vec<Vec<Ex>>, q: Vec<Query> }
     Update { table: str, sets: Vec<SetClause>, filter: Vec<Ex> }
     Delete { table: str, filter: Vec<Ex> }

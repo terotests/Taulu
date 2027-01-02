@@ -687,6 +687,19 @@ fn definitions_are_what_exists_in_the_order_of_creation_with_one_user() {
 }
 
 #[test]
+fn every_definition_has_every_user_in_the_order_of_creation() {
+    let mut c = Catalog::new();
+    c.create_user("u", vec![]);
+    c.define("USER u");
+    c.create_table("x", vec![]);
+    c.define("TABLE x");
+    c.create_user("w", vec![]);
+    c.define("USER w");
+    c.drop_name("x");
+    assert_eq!(c.every_definition().join(","), "USER u,USER w");
+}
+
+#[test]
 fn a_table_made_again_has_only_its_new_definition() {
     let mut c = Catalog::new();
     c.create_table("t", vec![]);

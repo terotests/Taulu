@@ -11,6 +11,9 @@ class Binder {
   def error:string ""
   ; the tables whose policies limit the user, from Security
   def rules:AccessMap
+  ; CREATE TABLE from the database file: a foreign key that names a table not
+  ; there (dropped, or made later in a compact file) is left out, not an error
+  def trusted:boolean false
 
   Constructor (c:Catalog) {
     cat = c
@@ -719,7 +722,12 @@ class Binder {
   ; before those of the next kind: table, column, type, constraint.
   fn foreignKeys:void (st:Stmt t:Table) {
     def parents:[Table]
-    for st.foreign fd:ForeignDef i {
+    def defs:[ForeignDef]
+    for st.foreign any:ForeignDef i0 {
+      def home:Entry (cat.find(any.parent))
+      if ((false == trusted) || ((any.parent == t.name) || (!null? home.table))) { push defs any }
+    }
+    for defs fd:ForeignDef i {
       if (fd.parent == t.name) {
         push parents t
       } {
@@ -734,7 +742,7 @@ class Binder {
       }
     }
     if (error != "") { return }
-    for st.foreign fd2:ForeignDef i2 {
+    for defs fd2:ForeignDef i2 {
       def p2:Table (itemAt parents i2)
       def fk:ForeignKey (this.foreignKey(fd2 t p2))
       push t.foreign fk

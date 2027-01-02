@@ -177,7 +177,7 @@ class ExprList {
   }
 }
 
-Enum SK ( Bad End CreateTable DropTable CreateView DropView CreateIndex DropIndex Insert Update Delete Begin Commit Rollback Select CreateRole CreateUser CreatePolicy DropPolicy SetUser Sync )
+Enum SK ( Bad End CreateTable DropTable CreateView DropView CreateIndex DropIndex Insert Update Delete Begin Commit Rollback Select CreateRole CreateUser CreatePolicy DropPolicy SetUser Sync Vacuum )
 
 ; cols: the column list of INSERT, CREATE VIEW and CREATE INDEX, the assigned
 ; columns of UPDATE. CREATE INDEX: name is the index, table its table; policies

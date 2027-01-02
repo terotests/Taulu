@@ -56,47 +56,59 @@ fn key_of(copy: int, seq: int) -> string {
     format!("{}:{}", copy, seq)
 }
 
-/// Of a server: `copies` has the user of copy i + 1, and `decided` what became
-/// of each transaction by `key_of`, "" when it was accepted or else the reason.
+/// Of a server: `copies` has the user of copy i + 1, `decided` what became
+/// of each transaction by `key_of`, "" when it was accepted or else the
+/// reason, and `seqs` the decided transactions of copy i + 1 in order.
 ///
 /// Of a local copy: its id `copy` (0 when the file is no local copy), its
-/// user, the last `seq` it has given, the number of `pending` transactions and
-/// the offset `from` where their records start.
+/// user, the last `seq` it has given, the number of `pending` transactions,
+/// the offset `at` where its last snapshot record starts and the offset
+/// `from` where the records of the pending transactions start.
 pub struct Ledger {
     pub copies: Vec<string>,
     decided: HashMap<String, string>,
-    last: string,
+    seqs: Vec<Vec<int>>,
+    last_copy: int,
+    last_seq: int,
     pub copy: int,
     pub user: string,
     pub seq: int,
     pub pending: int,
+    pub at: int,
     pub from: int,
 }
 
 impl Ledger {
     pub fn new() -> Ledger {
-        Ledger { copies: vec![], decided: HashMap::new(), last: String::new(), copy: 0, user: String::new(), seq: 0, pending: 0, from: 0 }
+        Ledger { copies: vec![], decided: HashMap::new(), seqs: vec![], last_copy: 0, last_seq: 0, copy: 0, user: String::new(), seq: 0, pending: 0, at: 0, from: 0 }
     }
 
-    /// Takes note of an op without a table, from a record that ends at offset
-    /// `end`. At a snapshot the caller has emptied the catalog.
-    pub fn note(&mut self, cat: &mut Catalog, op: &Op, end: int) {
+    /// Takes note of an op without a table, from a record that starts at
+    /// offset `start` and ends at `end`. At a snapshot the caller has emptied
+    /// the catalog.
+    pub fn note(&mut self, cat: &mut Catalog, op: &Op, start: int, end: int) {
         if op.kind == journal::COPY {
             self.copies.push(text_at(&op.row, 1));
         } else if op.kind == journal::TRANSACTION {
             if self.copy > 0 {
                 self.seq = int_at(&op.row, 1);
             } else {
-                self.last = key_of(int_at(&op.row, 0), int_at(&op.row, 1));
+                self.last_copy = int_at(&op.row, 0);
+                self.last_seq = int_at(&op.row, 1);
                 self.decide("");
             }
         } else if op.kind == journal::REJECTED {
             self.decide(&text_at(&op.row, 0));
+        } else if op.kind == journal::OUTCOME {
+            self.last_copy = int_at(&op.row, 0);
+            self.last_seq = int_at(&op.row, 1);
+            self.decide(&text_at(&op.row, 2));
         } else if op.kind == journal::SNAPSHOT {
             self.copy = int_at(&op.row, 0);
             self.user = text_at(&op.row, 1);
             self.seq = int_at(&op.row, 2);
             self.pending = 0;
+            self.at = start;
             self.from = end;
         } else if op.kind == journal::RETURNED {
             cat.load(cat.table(REJECTED_TABLE), &op.row);
@@ -105,8 +117,45 @@ impl Ledger {
         }
     }
 
+    /// The last transaction noted was decided so; a new one takes its place
+    /// among the decided ones of its copy, by seq.
     fn decide(&mut self, reason: &str) {
-        self.decided.insert(self.last.clone(), reason.to_string());
+        let key = key_of(self.last_copy, self.last_seq);
+        if !self.decided.contains_key(&key) && self.last_copy > 0 {
+            while self.seqs.len() < self.last_copy as usize {
+                self.seqs.push(vec![]);
+            }
+            let c = self.last_copy as usize - 1;
+            self.seqs[c].push(self.last_seq);
+            let mut i = self.seqs[c].len() - 1;
+            while i > 0 && self.seqs[c][i - 1] > self.last_seq {
+                self.seqs[c][i] = self.seqs[c][i - 1];
+                i -= 1;
+            }
+            self.seqs[c][i] = self.last_seq;
+        }
+        self.decided.insert(key, reason.to_string());
+    }
+
+    /// What a compact file of the server says about copies: a `C` for every
+    /// copy by id, then an `O` with the last outcome of every transaction
+    /// decided, by copy and then by seq.
+    pub fn compact_ops(&self) -> string {
+        let mut out = String::new();
+        for i in 0..self.copies.len() {
+            out.push_str(&journal::value_op(journal::COPY, &value::row(vec![Value::Int(i as int + 1), value::text(&self.copies[i])])));
+        }
+        for i in 0..self.seqs.len() {
+            let copy = i as int + 1;
+            for seq in self.seqs[i].iter() {
+                let reason = match self.decided.get(&key_of(copy, *seq)) {
+                    Some(r) => r.clone(),
+                    None => String::new(),
+                };
+                out.push_str(&journal::value_op(journal::OUTCOME, &value::row(vec![Value::Int(copy), Value::Int(*seq), value::text(&reason)])));
+            }
+        }
+        out
     }
 
     /// What became of a transaction: "" or the reason; None when it is new.
@@ -288,7 +337,7 @@ pub fn push(cat: &mut Catalog, ledger: &mut Ledger, access: &Access, checks: &Ve
             Some(before) => before,
             None => {
                 let now = trial.transaction(cat, access, checks, &ops);
-                ledger.note(cat, &ops[0], 0);
+                ledger.note(cat, &ops[0], 0, 0);
                 let mut payload = transaction_op(copy, seq);
                 if now == "" {
                     for op in ops.iter() {

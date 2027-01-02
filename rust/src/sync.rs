@@ -62,6 +62,10 @@ impl Copies {
             Op::Reject(reason) => {
                 self.decided.insert(self.current, Some(reason.clone()));
             }
+            Op::Outcome(copy, seq, reason) => {
+                let outcome = (!reason.is_empty()).then(|| reason.clone());
+                self.decided.insert((*copy, *seq), outcome);
+            }
             Op::Snapshot(id, user, seq) => {
                 let local = Local { id: *id, user: user.clone(), seq: *seq, pending: 0 };
                 *self = Copies { local: Some(local), ..Copies::default() };
@@ -79,6 +83,30 @@ impl Copies {
             }
             Op::Add(..) | Op::Remove(..) => {}
         }
+    }
+
+    /// Whether the file is a local copy.
+    pub fn is_local(&self) -> bool {
+        self.local.is_some()
+    }
+
+    /// The ops of the one record of a compact file of an ordinary database (not a
+    /// local copy): the copies, what became of their transactions, how everything
+    /// that exists was defined, in that order, and every row. None when it is empty.
+    pub fn compact(&self, catalog: &Catalog) -> Vec<Op> {
+        let mut out: Vec<Op> = self.users.iter().enumerate().map(|(i, user)| Op::Register(i as i64 + 1, user.clone())).collect();
+        let mut decided: Vec<(&(i64, i64), &Outcome)> = self.decided.iter().collect();
+        decided.sort_by_key(|(key, _)| **key);
+        for (&(copy, seq), outcome) in decided {
+            out.push(Op::Outcome(copy, seq, outcome.clone().unwrap_or_default()));
+        }
+        out.extend(catalog.definitions().map(|(_, sql)| Op::Sql(sql.to_string())));
+        for (object, _) in catalog.definitions() {
+            let Object::Relation(name) = object else { continue };
+            let Ok(table) = catalog.table(name) else { continue };
+            out.extend(table.rows().map(|(_, row)| Op::Add(name.clone(), row.clone())));
+        }
+        out
     }
 
     /// The ops before the changes of the next transaction in the file of a local

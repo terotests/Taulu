@@ -204,6 +204,7 @@ priv fn statement(mut p: Parser) -> Statement fails { SqlError } {
         p.at += 1
         return .Sync(path)
     }
+    if eat_word(mut p, "vacuum") { return .Vacuum }
     if eat_word(mut p, "begin") { return .Begin }
     if eat_word(mut p, "commit") { return .Commit }
     need_word(mut p, "rollback")?

@@ -118,3 +118,50 @@ fn a_closed_file_lets_go_of_its_lock() {
     let b = open(&path);
     assert_eq!((closed, lock(&b, true), unlock(&b)), (true, true, true));
 }
+
+#[test]
+fn rename_puts_a_file_in_the_place_of_another() {
+    let from = scratch("vfs-rename-from");
+    let to = scratch("vfs-rename-to");
+    append(&open(&from), "new");
+    append(&open(&to), "old");
+    let ok = rename(&from, &to);
+    assert_eq!((ok, read(&open(&to), 0), std::path::Path::new(&from).exists()), (true, "new".to_string(), false));
+}
+
+#[test]
+fn rename_of_a_missing_file_fails_and_leaves_the_other() {
+    let to = scratch("vfs-rename-keep");
+    append(&open(&to), "old");
+    assert_eq!((rename(&scratch("vfs-rename-none"), &to), read(&open(&to), 0)), (false, "old".to_string()));
+}
+
+#[test]
+fn a_file_open_before_a_rename_still_reads_the_old_one() {
+    let from = scratch("vfs-rename-open-from");
+    let to = scratch("vfs-rename-open-to");
+    let old = open(&to);
+    append(&old, "old");
+    append(&open(&from), "new");
+    rename(&from, &to);
+    assert_eq!((read(&old, 0), read(&open(&to), 0)), ("old".to_string(), "new".to_string()));
+}
+
+#[test]
+fn first_line_reads_the_file_at_a_path_up_to_its_line_break() {
+    let path = scratch("vfs-first");
+    append(&open(&path), "taulu 1 2 30\nR 1 2\n");
+    assert_eq!(first_line(&path), "taulu 1 2 30");
+}
+
+#[test]
+fn first_line_of_a_file_without_a_line_break_is_all_of_it() {
+    let path = scratch("vfs-first-all");
+    append(&open(&path), "taulu");
+    assert_eq!(first_line(&path), "taulu");
+}
+
+#[test]
+fn first_line_of_a_missing_file_is_empty() {
+    assert_eq!(first_line(&scratch("vfs-first-none")), "");
+}

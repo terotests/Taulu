@@ -55,6 +55,8 @@ pub enum Statement {
     SetUser(String),
     /// `SYNC 'path'`: the path of the server's database file.
     Sync(String),
+    /// `VACUUM`: the database file becomes one record of the database as it is.
+    Vacuum,
     Insert { table: String, columns: Option<Vec<String>>, source: InsertSource },
     Update { table: String, set: Vec<(String, Expr)>, filter: Option<Expr> },
     Delete { table: String, filter: Option<Expr> },

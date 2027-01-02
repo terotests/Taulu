@@ -309,6 +309,7 @@ impl Parser {
                 Some(Value::Text(path)) => Ok(Statement::Sync(path.to_string())),
                 _ => Err(Error::Syntax),
             },
+            "VACUUM" => Ok(Statement::Vacuum),
             "BEGIN" => Ok(Statement::Begin),
             "COMMIT" => Ok(Statement::Commit),
             "ROLLBACK" => Ok(Statement::Rollback),

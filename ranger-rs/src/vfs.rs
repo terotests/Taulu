@@ -1,6 +1,7 @@
 //! The database file as the operating system gives it: open or create, read
 //! from an offset, append, cut at a length, flush to disk, take and let go of
-//! the shared or exclusive lock, close. Nothing else in the program touches files.
+//! the shared or exclusive lock, close; put a file in the place of another
+//! and read the first line of the file at a path. Nothing else in the program touches files.
 //!
 //! Each operation is written for every target. Rust, Go, C++, Python and PHP
 //! keep the file open and lock it with `flock`; JavaScript and Java have no
@@ -43,7 +44,7 @@ pub fn open(path: &str) -> Disk {
         php: "taulu_open({path})",
         php_polyfill: "function taulu_open($p) { $h = @fopen($p, 'a+'); if ($h === false) { return -1; } $GLOBALS['taulu_files'][] = $h; return count($GLOBALS['taulu_files']) - 1; }",
         java7: "TauluFile.open({path})",
-        java7_polyfill: "static class TauluFile { static java.util.ArrayList<String> paths = new java.util.ArrayList<String>(); static Integer open(String p) { try { new java.io.RandomAccessFile(p, \"rw\").close(); paths.add(p); return paths.size() - 1; } catch (java.io.IOException e) { return -1; } } static Integer size(Integer fd) { java.io.File f = new java.io.File(paths.get(fd)); return f.exists() ? (int) f.length() : -1; } static String read(Integer fd, Integer from) { try (java.io.RandomAccessFile f = new java.io.RandomAccessFile(paths.get(fd), \"r\")) { byte[] b = new byte[(int) Math.max(0, f.length() - from)]; f.seek(from); f.readFully(b); return new String(b, java.nio.charset.StandardCharsets.UTF_8); } catch (java.io.IOException e) { return \"\"; } } static Boolean append(Integer fd, String t) { try (java.io.FileOutputStream f = new java.io.FileOutputStream(paths.get(fd), true)) { f.write(t.getBytes(java.nio.charset.StandardCharsets.UTF_8)); f.getFD().sync(); return true; } catch (java.io.IOException e) { return false; } } static Boolean cut(Integer fd, Integer n) { try (java.io.RandomAccessFile f = new java.io.RandomAccessFile(paths.get(fd), \"rw\")) { f.setLength(n); return true; } catch (java.io.IOException e) { return false; } } }",
+        java7_polyfill: "static class TauluFile { static java.util.ArrayList<String> paths = new java.util.ArrayList<String>(); static Integer open(String p) { try { new java.io.RandomAccessFile(p, \"rw\").close(); paths.add(p); return paths.size() - 1; } catch (java.io.IOException e) { return -1; } } static Integer size(Integer fd) { java.io.File f = new java.io.File(paths.get(fd)); return f.exists() ? (int) f.length() : -1; } static String read(Integer fd, Integer from) { try (java.io.RandomAccessFile f = new java.io.RandomAccessFile(paths.get(fd), \"r\")) { byte[] b = new byte[(int) Math.max(0, f.length() - from)]; f.seek(from); f.readFully(b); return new String(b, java.nio.charset.StandardCharsets.UTF_8); } catch (java.io.IOException e) { return \"\"; } } static Boolean append(Integer fd, String t) { try (java.io.FileOutputStream f = new java.io.FileOutputStream(paths.get(fd), true)) { f.write(t.getBytes(java.nio.charset.StandardCharsets.UTF_8)); f.getFD().sync(); return true; } catch (java.io.IOException e) { return false; } } static Boolean cut(Integer fd, Integer n) { try (java.io.RandomAccessFile f = new java.io.RandomAccessFile(paths.get(fd), \"rw\")) { f.setLength(n); return true; } catch (java.io.IOException e) { return false; } } static Boolean rename(String a, String b) { try { java.nio.file.Files.move(java.nio.file.Paths.get(a), java.nio.file.Paths.get(b), java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE); return true; } catch (Exception e) { return false; } } static String firstLine(String p) { try (java.io.FileInputStream f = new java.io.FileInputStream(p)) { byte[] b = new byte[255]; int got = 0; while (got < 255) { int k = f.read(b, got, 255 - got); if (k <= 0) { break; } got += k; } int n = 0; while (n < got && b[n] != 10) { n++; } return new String(b, 0, n, java.nio.charset.StandardCharsets.UTF_8); } catch (java.io.IOException e) { return \"\"; } } }",
     );
     Disk { fd: fd }
 }
@@ -253,4 +254,55 @@ pub fn unlock(d: &Disk) -> bool {
         java7: "(({fd}) >= 0)",
     );
     ok
+}
+
+/// Puts the file at `from` in the place of the file at `to`, in one step:
+/// whoever opens `to` gets the one or the other, never a mix.
+pub fn rename(from: &str, to: &str) -> bool {
+    let ok: bool = ranger::native!(
+        rust: { std::fs::rename(from, to).is_ok() },
+        es6: "taulu_rename({from}, {to})",
+        es6_polyfill: "function taulu_rename(a, b) { try { require('fs').renameSync(a, b); return true; } catch (e) { return false; } }",
+        go: "(os.Rename({from}, {to}) == nil)",
+        go_import: "os",
+        cpp: "(std::rename(({from}).c_str(), ({to}).c_str()) == 0)",
+        cpp_import: "<cstdio>",
+        python: "taulu_rename({from}, {to})",
+        python_polyfill: "def taulu_rename(a, b):\n    try:\n        os.replace(a, b)\n        return True\n    except OSError:\n        return False\n",
+        php: "@rename({from}, {to})",
+        java7: "TauluFile.rename({from}, {to})",
+    );
+    ok
+}
+
+/// The first line of the file at `path` (at most 255 bytes of it), without
+/// its line break; "" when there is no such file.
+pub fn first_line(path: &str) -> string {
+    let s: string = ranger::native!(
+        rust: {
+            use std::io::Read;
+            let mut b: Vec<u8> = Vec::new();
+            match std::fs::File::open(path) {
+                Ok(f) => {
+                    let _ = f.take(255).read_to_end(&mut b);
+                }
+                Err(_) => {}
+            }
+            let n = b.iter().position(|c| *c == 10).unwrap_or(b.len());
+            String::from_utf8_lossy(&b[..n]).into_owned()
+        },
+        es6: "taulu_first_line({path})",
+        es6_polyfill: "function taulu_first_line(p) { try { const fs = require('fs'); const fd = fs.openSync(p, 'r'); const b = Buffer.alloc(255); let got = 0; try { while (got < 255) { const k = fs.readSync(fd, b, got, 255 - got, got); if (k <= 0) { break; } got += k; } } finally { fs.closeSync(fd); } let n = b.indexOf(10); if (n < 0 || n > got) { n = got; } return b.toString('utf8', 0, n); } catch (e) { return ''; } }",
+        go: "taulu_first_line({path})",
+        go_import: "os",
+        go_polyfill: "func taulu_first_line(p string) string { f, err := os.Open(p); if err != nil { return \"\" }; defer f.Close(); b := make([]byte, 255); got := 0; for got < 255 { k, err := f.Read(b[got:]); got += k; if err != nil || k == 0 { break } }; for i := 0; i < got; i++ { if b[i] == 10 { return string(b[:i]) } }; return string(b[:got]) }",
+        cpp: "taulu_first_line({path})",
+        cpp_polyfill: "static std::string taulu_first_line(const std::string& p) { int fd = ::open(p.c_str(), O_RDONLY); if (fd < 0) { return \"\"; } std::string out; char buf[255]; long got = 0; while (got < 255) { ssize_t k = pread(fd, buf + got, 255 - got, got); if (k <= 0) { break; } got += k; } ::close(fd); for (long i = 0; i < got; i++) { if (buf[i] == 10) { return std::string(buf, i); } } return std::string(buf, got); }",
+        python: "taulu_first_line({path})",
+        python_polyfill: "def taulu_first_line(p):\n    try:\n        with open(p, 'rb') as f:\n            b = f.read(255)\n    except OSError:\n        return ''\n    n = b.find(b'\\n')\n    return (b if n < 0 else b[:n]).decode('utf-8', 'replace')\n",
+        php: "taulu_first_line({path})",
+        php_polyfill: "function taulu_first_line($p) { $h = @fopen($p, 'rb'); if ($h === false) { return ''; } $b = fread($h, 255); fclose($h); if ($b === false) { return ''; } $n = strpos($b, \"\\n\"); return $n === false ? $b : substr($b, 0, $n); }",
+        java7: "TauluFile.firstLine({path})",
+    );
+    s
 }

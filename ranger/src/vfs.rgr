@@ -1,6 +1,7 @@
 ; The database file as the operating system gives it: open or create, read from
-; an offset, write at an offset, cut at a length, flush to disk, and the shared
-; or exclusive advisory lock (flock). Nothing else in the program touches files.
+; an offset, write at an offset, cut at a length, flush to disk, the shared or
+; exclusive advisory lock (flock), the first line of the file at a path and
+; renaming a file over another. Nothing else in the program touches files.
 ;
 ; A file is a handle number. Each operator has a form per target; where the
 ; target's standard library has no flock (JavaScript, Java) the lock does
@@ -506,6 +507,169 @@ fn rg_vfs_lock(fd: i64, mode: i64) -> bool {
     }
   }
 
+  ; Up to `len` bytes from the start of the file at the path, opened apart
+  ; from any handle (it may be another file than an open handle of that path
+  ; has, after a rename); "" when it cannot be read.
+  vfs_head _:string (path:string len:int) {
+    templates {
+      es6 ("rg_vfs_head(" (e 1) ", " (e 2) ")"
+(create_polyfill "
+function rg_vfs_head(p, len) {
+  const fs = require('fs');
+  let fd = -1;
+  try {
+    fd = fs.openSync(p, 'r');
+    const buf = Buffer.alloc(len);
+    let got = 0;
+    while (got < len) {
+      const n = fs.readSync(fd, buf, got, len - got, got);
+      if (n <= 0) { break; }
+      got += n;
+    }
+    fs.closeSync(fd);
+    return buf.toString('utf8', 0, got);
+  } catch (e) {
+    if (fd >= 0) { try { fs.closeSync(fd); } catch (e2) { } }
+    return '';
+  }
+}
+"))
+      go ("rg_vfs_head(" (e 1) ", " (e 2) ")" (imp "os")
+(create_polyfill "
+func rg_vfs_head(p string, n int64) string {
+	f, err := os.Open(p)
+	if err != nil {
+		return \"\"
+	}
+	defer f.Close()
+	buf := make([]byte, n)
+	got, _ := f.ReadAt(buf, 0)
+	return string(buf[:got])
+}
+"))
+      python ("rg_vfs_head(" (e 1) ", " (e 2) ")" (imp "os")
+(create_polyfill "
+def rg_vfs_head(p, n):
+    try:
+        with open(p, 'rb') as f:
+            return f.read(n).decode('utf-8', errors='replace')
+    except OSError:
+        return ''
+"))
+      cpp ("rg_vfs_head(" (e 1) ", " (e 2) ")" (imp "<fcntl.h>") (imp "<unistd.h>") (imp "<string>")
+(create_polyfill "
+std::string rg_vfs_head(const std::string& p, long long n) {
+  int fd = ::open(p.c_str(), O_RDONLY);
+  if (fd < 0) { return std::string(); }
+  std::string out((size_t)n, '\\0');
+  long long got = 0;
+  while (got < n) {
+    ssize_t r = pread(fd, &out[(size_t)got], (size_t)(n - got), (off_t)got);
+    if (r <= 0) { break; }
+    got += r;
+  }
+  ::close(fd);
+  out.resize((size_t)got);
+  return out;
+}
+"))
+      php ("rg_vfs_head(" (e 1) ", " (e 2) ")"
+(create_polyfill "
+function rg_vfs_head($p, $n) {
+  $f = @fopen($p, 'rb');
+  if ($f === false) { return ''; }
+  $s = '';
+  while (strlen($s) < $n) {
+    $c = fread($f, $n - strlen($s));
+    if ($c === false || $c === '') { break; }
+    $s .= $c;
+  }
+  fclose($f);
+  return $s;
+}
+"))
+      java7 ("rg_vfs_head(" (e 1) ", " (e 2) ")" (imp "java.io.RandomAccessFile")
+(create_polyfill "
+static String rg_vfs_head(String p, int n) {
+  RandomAccessFile f = null;
+  try {
+    f = new RandomAccessFile(p, \"r\");
+    byte[] buf = new byte[n];
+    int got = 0;
+    while (got < n) {
+      int r = f.read(buf, got, n - got);
+      if (r <= 0) { break; }
+      got += r;
+    }
+    return new String(buf, 0, got, java.nio.charset.StandardCharsets.UTF_8);
+  } catch (Exception e) {
+    return \"\";
+  } finally {
+    try { if (f != null) { f.close(); } } catch (Exception e) { }
+  }
+}
+"))
+      rust ("rg_vfs_head(&(" (e 1) "), " (e 2) ")"
+(create_polyfill "
+fn rg_vfs_head(p: &str, n: i64) -> String {
+    use std::io::Read;
+    let mut f = match std::fs::File::open(p) {
+        Ok(f) => f,
+        Err(_) => return String::new(),
+    };
+    let mut buf = vec![0u8; n as usize];
+    let mut got: usize = 0;
+    while got < buf.len() {
+        match f.read(&mut buf[got..]) {
+            Ok(0) => break,
+            Ok(k) => got += k,
+            Err(_) => break,
+        }
+    }
+    buf.truncate(got);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+"))
+    }
+  }
+
+  ; Puts the file at `from` in place of the one at `to`, in one step: a
+  ; process stopped meanwhile leaves one or the other at `to`.
+  vfs_rename _:boolean (from:string to:string) {
+    templates {
+      es6 ("rg_vfs_rename(" (e 1) ", " (e 2) ")"
+(create_polyfill "
+function rg_vfs_rename(a, b) {
+  try { require('fs').renameSync(a, b); return true; } catch (e) { return false; }
+}
+"))
+      go ("(os.Rename(" (e 1) ", " (e 2) ") == nil)" (imp "os"))
+      python ("rg_vfs_rename(" (e 1) ", " (e 2) ")" (imp "os")
+(create_polyfill "
+def rg_vfs_rename(a, b):
+    try:
+        os.replace(a, b)
+        return True
+    except OSError:
+        return False
+"))
+      cpp ("(std::rename((" (e 1) ").c_str(), (" (e 2) ").c_str()) == 0)" (imp "<cstdio>") (imp "<string>"))
+      php ("@rename(" (e 1) ", " (e 2) ")")
+      java7 ("rg_vfs_rename(" (e 1) ", " (e 2) ")"
+(create_polyfill "
+static boolean rg_vfs_rename(String a, String b) {
+  try {
+    java.nio.file.Files.move(java.nio.file.Paths.get(a), java.nio.file.Paths.get(b), java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+    return true;
+  } catch (Exception e) {
+    return false;
+  }
+}
+"))
+      rust ("std::fs::rename(&(" (e 1) "), &(" (e 2) ")).is_ok()")
+    }
+  }
+
   vfs_close _:void (fd:int) {
     templates {
       es6 ("rg_vfs_close(" (e 1) ")"
@@ -557,6 +721,27 @@ class Vfs {
     def folder:string "."
     if (cut > 0) { folder = (substring path 0 cut) }
     return (file_exists folder (substring path cut n))
+  }
+  ; The first line of the file at the path, its newline included, as it is
+  ; there now (the file may have been replaced since it was opened); what the
+  ; first `most` bytes are when they have no newline, "" when it cannot be read.
+  sfn firstLine:string (path:string most:int) {
+    return Vfs.lineOf((vfs_head path most))
+  }
+  ; The same of this open file.
+  fn firstLineHere:string (most:int) {
+    def n:int (this.size())
+    if (n > most) { n = most }
+    return Vfs.lineOf(this.readAt(0 n))
+  }
+  sfn lineOf:string (text:string) {
+    def at:int (indexOf text "\n")
+    if (at < 0) { return text }
+    return (substring text 0 (at + 1))
+  }
+  ; Puts the file at `from` in place of the one at `to`.
+  sfn rename:boolean (from:string to:string) {
+    return (vfs_rename from to)
   }
   fn size:int () {
     if (fd < 0) { return -1 }

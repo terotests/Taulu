@@ -24,12 +24,14 @@ pub struct Links {
     /// Local copy: its last transaction, and the last one before its snapshot.
     seq: i64
     base: i64
-    /// Local copy: where the pending records start in the file.
+    /// Local copy: where its last snapshot record starts in the file, and where the pending records
+    /// after it start.
+    snap: u64
     from: u64
 }
 
 pub fn Links.new() -> Links {
-    Links { copies: [], outcomes: Map.new(), latest: Pushed { copy: 0, seq: 0 }, copy: 0, seq: 0, base: 0, from: 0 }
+    Links { copies: [], outcomes: Map.new(), latest: Pushed { copy: 0, seq: 0 }, copy: 0, seq: 0, base: 0, snap: 0, from: 0 }
 }
 
 priv fn storage_failure() -> SqlError { SqlError { kind: .Storage } }
@@ -44,8 +46,9 @@ priv fn plain_column(name: str, ty: Ty) -> ColumnDef {
     ColumnDef { name: name.clone(), ty, primary: false, not_null: false, unique: false, default: .Null }
 }
 
-/// Applies an op that is not a change of the tables or the schema; its record ends at `end` in the file.
-pub fn note(mut links: Links, mut db: Catalog, c: Change, end: u64) {
+/// Applies an op that is not a change of the tables or the schema; its record starts at `start` and
+/// ends at `end` in the file.
+pub fn note(mut links: Links, mut db: Catalog, c: Change, start: u64, end: u64) {
     match c {
         .Copy { user, .. } => links.copies.push(user.clone())
         .Work { copy, seq } => if links.copy != 0 { links.seq = seq } else {
@@ -53,10 +56,12 @@ pub fn note(mut links: Links, mut db: Catalog, c: Change, end: u64) {
             links.outcomes.insert(links.latest, "")
         }
         .Refused(reason) => links.outcomes.insert(links.latest, reason.clone())
+        .Outcome { copy, seq, reason } => links.outcomes.insert(Pushed { copy, seq }, reason.clone())
         .Snapshot { copy, user, seq } => {
             links.copy = copy
             links.seq = seq
             links.base = seq
+            links.snap = start
             links.from = end
             let recording = db.recording
             db = Catalog.new()
@@ -69,6 +74,17 @@ pub fn note(mut links: Links, mut db: Catalog, c: Change, end: u64) {
         .Sql(text) => db.load_rows(PENDING, [], [[.Int(links.seq - links.base), .Text(text.clone())]])
         .Define(_) | .Add { .. } | .Remove { .. } => {}
     }
+}
+
+/// What a server's compact file keeps of its copies: a `C` for every copy, by id, then the last
+/// outcome of every transaction it has decided, by copy and then by seq.
+pub fn links_ops(links: Links) -> Vec<Change> {
+    let out: Vec<Change> = []
+    for i in 0..links.copies.len() { out.push(.Copy { copy: i.to_i64() + 1, user: links.copies[i].clone() }) }
+    let decided: Vec<Pushed> = links.outcomes.keys_view().to_vec()
+    decided.sort_by { a, b => if a.copy != b.copy { compare(.Int(a.copy), .Int(b.copy)) } else { compare(.Int(a.seq), .Int(b.seq)) } }
+    for p in decided { out.push(.Outcome { copy: p.copy, seq: p.seq, reason: links.outcomes.lookup(p) ?? "" }) }
+    out
 }
 
 /// The ops that a local copy writes before those of its next transaction.
@@ -209,7 +225,7 @@ pub struct Synced { accepted: u64, rejected: u64 }
 
 /// SYNC with the server database at `path`. The session's own file is locked and has been read.
 pub fn sync_with(mut store: Store, mut db: Catalog, path: str) -> Synced needs { std.sys.Fs } fails { SqlError } {
-    let fresh = store.end == HEADER.len()
+    let fresh = store.end == store.header.len
     if path == store.path || store.links.copy == 0 && !fresh { fail storage_failure() }
     let server = Store.new(DbFile.open_existing(path)?, path)
     let done = try push_and_pull(mut store, mut db, mut server)
@@ -226,6 +242,7 @@ priv fn push_and_pull(mut store: Store, mut db: Catalog, mut server: Store) -> S
     server.file.lock(.Exclusive)?
     server.locked = true
     load_store(mut server, mut there)?
+    keep_current(mut server, mut there, .Exclusive)?
     if server.links.copy != 0 { fail storage_failure() }
     there.user = db.user.clone()
     let copy = store.links.copy

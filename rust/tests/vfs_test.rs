@@ -50,3 +50,29 @@ case!(one_file_may_be_written_in_two_ways, {
     Vfs::open(&p).unwrap();
     (same_file(&p, &p.replace("/db", "/./db")), same_file("nowhere", "nowhere"), same_file(&p, "nowhere"))
 }, (true, true, false));
+
+// VACUUM: the first line at a path, and renaming over a file
+case!(first_line_gives_the_line_with_its_newline, { let p = path("line"); std::fs::write(&p, b"taulu 1 2 3\nR 1 2\n").unwrap(); first_line(&p) }, Ok(b"taulu 1 2 3\n".to_vec()));
+case!(first_line_without_a_newline_gives_what_is_there, { let p = path("noline"); std::fs::write(&p, b"taulu").unwrap(); first_line(&p) }, Ok(b"taulu".to_vec()));
+case!(first_line_reads_at_most_line_bytes, { let p = path("longline"); std::fs::write(&p, vec![b'x'; LINE * 2]).unwrap(); first_line(&p).map(|l| l.len()) }, Ok(LINE));
+case!(first_line_of_no_file_is_storage, first_line("/nonexistent-taulu/db").err(), Some(Error::Storage));
+case!(first_line_reads_the_file_now_at_the_path, {
+    let p = path("moved");
+    let mut old = Vfs::open(&p).unwrap();
+    old.append(b"old\n").unwrap();
+    std::fs::write(format!("{}.new", p), b"new\n").unwrap();
+    rename(&format!("{}.new", p), &p).unwrap();
+    (first_line(&p), old.read_from(0))
+}, (Ok(b"new\n".to_vec()), Ok(b"old\n".to_vec())));
+case!(rename_puts_the_file_in_the_place_of_the_other, {
+    let p = path("rename");
+    std::fs::write(&p, b"a").unwrap();
+    std::fs::write(format!("{}.vacuum", p), b"b").unwrap();
+    rename(&format!("{}.vacuum", p), &p).unwrap();
+    (std::fs::read(&p).unwrap(), std::path::Path::new(&format!("{}.vacuum", p)).exists())
+}, (b"b".to_vec(), false));
+case!(rename_of_no_file_is_storage_and_keeps_the_other, {
+    let p = path("norename");
+    std::fs::write(&p, b"a").unwrap();
+    (rename(&format!("{}.vacuum", p), &p).err(), std::fs::read(&p).unwrap())
+}, (Some(Error::Storage), b"a".to_vec()));

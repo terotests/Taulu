@@ -94,6 +94,10 @@ class Engine {
   def file@(optional):Vfs
   def path:string ""
   def end:int 0
+  ; what the first line of the open file says, and its length in bytes
+  def generation:int 0
+  def sized:int 0
+  def headLength:int 0
   ; the ops of the statement that is running and of the open transaction
   def stmtOps:[string]
   def txOps:[string]
@@ -176,16 +180,53 @@ class Engine {
     file = f
     path = name
     if (false == f.lock(true)) { return false }
-    def head:string (Journal.header())
-    def size:int (f.size())
-    end = (Journal.bytes(head))
-    if (make && (size == 0)) {
-      if (false == (f.writeAt(0 head) && f.flush())) { return false }
-    } {
-      if ((size < end) || (f.readAt(0 end) != head)) { return false }
+    if (make && (f.size() == 0)) {
+      if (false == (f.writeAt(0 Journal.header()) && f.flush())) { return false }
     }
-    if (false == this.catchUp()) { return false }
-    if make { f.unlock() }
+    if (false == this.readHeader()) { return false }
+    if (false == this.lockAndRead(true)) { return false }
+    if make { this.release() }
+    return true
+  }
+
+  ; The longest first line of a database file, in bytes, and then some.
+  sfn headMost:int () {
+    return 64
+  }
+
+  ; Reads the first line of the open file, after which its records begin.
+  fn readHeader:boolean () {
+    def f:Vfs (unwrap file)
+    def h:JournalHeader (Journal.parseHeader(f.firstLineHere(Engine.headMost())))
+    if (false == h.ok) { return false }
+    generation = h.generation
+    sized = h.size
+    headLength = h.length
+    end = h.length
+    return true
+  }
+
+  ; After a lock is taken: when the file at the path is of another generation
+  ; than the one open, a VACUUM has replaced it. Then the open one is let go
+  ; of and the new one opened, locked and checked again, and the database is
+  ; read from its start. False when the file at the path is not a database.
+  fn current:boolean (exclusive:boolean) {
+    def same:boolean false
+    while (false == same) {
+      def h:JournalHeader (Journal.parseHeader(Vfs.firstLine(path Engine.headMost())))
+      if (false == h.ok) { return false }
+      if (h.generation == generation) {
+        same = true
+      } {
+        def old:Vfs (unwrap file)
+        old.close()
+        def f:Vfs (new Vfs)
+        file = f
+        if (false == (f.open(path) && f.lock(exclusive))) { return false }
+        this.clear()
+        if (false == this.readHeader()) { return false }
+      }
+    }
     return true
   }
 
@@ -201,6 +242,7 @@ class Engine {
   fn lockAndRead:boolean (exclusive:boolean) {
     def f:Vfs (unwrap file)
     if (false == f.lock(exclusive)) { return false }
+    if (false == this.current(exclusive)) { return false }
     return this.catchUp()
   }
 
@@ -234,7 +276,7 @@ class Engine {
       i = (Journal.apply((unwrap cat) rec i))
       if (i < n) {
         def op:JournalOp (itemAt rec.ops i)
-        if (op.kind == 0) { this.replayQuery(op.text) } { Sync.read((unwrap db) op rec.end) }
+        if (op.kind == 0) { this.replayQuery(op.text) } { Sync.read((unwrap db) op rec.begin rec.end) }
         i = (i + 1)
       }
     }
@@ -315,6 +357,11 @@ class Engine {
       this.release()
       return done
     }
+    if (own && (st.kind == SK.Vacuum)) {
+      if (false == this.vacuum()) { error = "storage" }
+      this.release()
+      return "ok"
+    }
     if (own && writes) { this.begin() }
     def text:string (this.execute(st))
     if (false == own) {
@@ -331,6 +378,7 @@ class Engine {
       if (error == "") {
         cat.commit()
         this.committed(stmtOps st.source)
+        this.tidy()
       } {
         this.rollback()
       }
@@ -357,7 +405,10 @@ class Engine {
       if own { this.release() }
       return text
     }
-    if commits { this.committed(txOps sql) }
+    if commits {
+      this.committed(txOps sql)
+      this.tidy()
+    }
     clear txOps
     clear txSql
     if (st.kind != SK.Begin) { this.release() }
@@ -370,7 +421,7 @@ class Engine {
   fn sync:string (st:Stmt) {
     def server:Engine (new Engine)
     def mine:Copies (unwrap db.copies)
-    def empty:boolean (end == Journal.bytes(Journal.header()))
+    def empty:boolean (end == headLength)
     def text:string ""
     error = "storage"
     if ((st.path == path) || ((mine.id == 0) && (false == empty))) { return "" }
@@ -409,8 +460,57 @@ class Engine {
       error = "storage"
       return ""
     }
+    this.tidy()
     error = ""
     return ("pushed " + (to_string x.accepted) + " rejected " + (to_string x.rejected))
+  }
+
+  ; ---- VACUUM ----
+
+  ; Replaces the file, held with the exclusive lock and read to its end, with
+  ; a compact file that holds the same database: for a local copy its last
+  ; snapshot and the pending records after it, as they are, else one record of
+  ; everything. False when the file is as it was.
+  fn vacuum:boolean () {
+    def f:Vfs (unwrap file)
+    def c:Copies (unwrap db.copies)
+    def records:string ""
+    if (c.id > 0) {
+      records = (f.readAt(c.snap (end - c.snap)))
+      if (records == "") { return false }
+    } {
+      def payload:string (Sync.compact((unwrap db)))
+      if (payload != "") { records = (Journal.record(payload)) }
+    }
+    def h:JournalHeader (Journal.replace(path (generation + 1) records))
+    if (false == h.ok) { return false }
+    ; the new file is read again only when it cannot be opened now: then the
+    ; next lock finds the generation changed
+    def fresh:Vfs (new Vfs)
+    if (false == (fresh.open(path) && fresh.lock(true))) {
+      fresh.close()
+      return true
+    }
+    if (c.id > 0) {
+      c.start = ((c.start - c.snap) + h.length)
+      c.snap = h.length
+    }
+    f.close()
+    file = fresh
+    generation = h.generation
+    sized = h.size
+    headLength = h.length
+    end = h.size
+    return true
+  }
+
+  ; After a record was appended, with the exclusive lock still held: a file
+  ; that has grown past 1 MiB and twice the size its first line says is made
+  ; compact. If that fails the file stays as it is.
+  fn tidy:void () {
+    if ((end > 1048576) && (end > (2 * sized))) {
+      if (this.vacuum()) { return }
+    }
   }
 
   ; ---- transactions of the catalog and the rights together ----
@@ -562,6 +662,7 @@ class Engine {
       case SK.Update { return this.change(st b) }
       case SK.Delete { return this.change(st b) }
       case SK.CreateTable {
+        b.trusted = replaying
         def t:Table (b.createTable(st))
         error = b.error
         if (error == "") {
@@ -588,6 +689,11 @@ class Engine {
       case SK.CreatePolicy { return this.declare(st b) }
       case SK.DropPolicy { return this.declare(st b) }
       case SK.SetUser { return this.setUser(st) }
+      case SK.Vacuum {
+        ; with a file and outside a transaction it does not come here
+        if cat.inTransaction { error = "transaction" }
+        return "ok"
+      }
       case SK.Sync {
         ; with a file and outside a transaction it does not come here
         error = "transaction"

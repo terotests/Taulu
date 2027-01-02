@@ -420,7 +420,21 @@ class BinderTest {
     t.equal((sql + " gives " + expected) BinderTest.inFamily(sql) expected)
   }
 
+  ; CREATE TABLE from the database file, whose foreign keys may name a table
+  ; that is not there: "ok" and the number of its foreign keys, or the error.
+  sfn trusted:string (sql:string) {
+    def f:Fixture (BinderTest.family())
+    def b:Binder (new Binder((unwrap f.cat)))
+    b.trusted = true
+    def tb:Table (b.createTable(Fixture.parse(sql)))
+    if (b.error != "") { return b.error }
+    return ("ok " + (to_string (array_length tb.foreign)))
+  }
+
   sfn foreignKeys:void (t:Check) {
+    t.equal("from the file a foreign key to a table not there is left out" BinderTest.trusted("CREATE TABLE c (a INT REFERENCES nope, b INT REFERENCES t)") "ok 1")
+    t.equal("from the file a foreign key to itself stays" BinderTest.trusted("CREATE TABLE c (id INT PRIMARY KEY, up INT REFERENCES c)") "ok 1")
+    BinderTest.is(t "CREATE TABLE c (a INT REFERENCES nope)" "table")
     BinderTest.is(t "CREATE TABLE c (a INT REFERENCES t)" "ok")
     BinderTest.is(t "CREATE TABLE c (a INT REFERENCES t (id) ON DELETE CASCADE)" "ok")
     BinderTest.is(t "CREATE TABLE c (id INT PRIMARY KEY, up INT REFERENCES c)" "ok")

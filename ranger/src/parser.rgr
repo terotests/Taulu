@@ -261,6 +261,10 @@ class Parser {
       st.name = (this.name())
       return st
     }
+    if (this.takeKw("vacuum")) {
+      st.kind = SK.Vacuum
+      return st
+    }
     if (this.takeKw("sync")) {
       st.kind = SK.Sync
       def t:Token (this.peekAt(0))

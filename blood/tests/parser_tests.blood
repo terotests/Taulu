@@ -284,6 +284,8 @@ test "parser: there is no DROP ROLE" { assert parse_word("DROP ROLE r") == "synt
 test "parser: SET USER" { assert parse_one("SET USER Bob")? is .SetUser(name) && name == "bob" }
 test "parser: SYNC takes a text" { assert parse_one("SYNC 'a b.taulu'")? is .Sync(path) && path == "a b.taulu" }
 test "parser: SYNC of a name" { assert parse_word("SYNC server") == "syntax" }
+test "parser: VACUUM" { assert parse_one("Vacuum")? is .Vacuum }
+test "parser: VACUUM takes nothing after it" { assert parse_word("VACUUM t") == "syntax" }
 test "parser: CURRENT_USER is an operand" { assert ex_text("a = Current_User || 'x'") == "(a = (user || 'x'))" }
 test "parser: a query is found anywhere in an expression" {
     for s in ["(SELECT 1)", "1 + EXISTS (SELECT 1)", "CASE WHEN a THEN 1 ELSE (SELECT 1) END", "a IN (SELECT 1)", "SUM((SELECT 1))", "a BETWEEN 1 AND (SELECT 1)", "ABS((SELECT 1))", "a IN (1, (SELECT 1))"] {

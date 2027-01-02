@@ -64,6 +64,36 @@ class SyncTest {
     SyncTest.pushing(t)
     SyncTest.reading(t)
     SyncTest.files(t)
+    SyncTest.compacting(t)
+  }
+
+  sfn compacting:void (t:Check) {
+    def d:Database (SyncTest.db(SyncTest.server()))
+    SyncTest.take(d "C I1 T5:alice\nC I2 T3:bob\nW I2 I10\nW I2 I9\nE T8:conflict\nW I1 I3\nE T10:permission\n")
+    def payload:string (Sync.compact(d))
+    def ops:[string] (strsplit payload "\n")
+    def heads:[string]
+    for ops op:string i {
+      if ((strlen op) > 0) { push heads (substring op 0 1) }
+    }
+    t.equal("a compact record has the copies, the outcomes, the definitions, then the rows" (join heads "") "CCOOOQQQQQQQQQQ++++++")
+    t.equal("the copies come by id" (substring payload 0 (indexOf payload "O ")) "C I1 T5:alice\nC I2 T3:bob\n")
+    t.yes("the outcomes come by copy and then by seq, with their last reason" ((indexOf payload "O I1 I3 T10:permission\nO I2 I9 T8:conflict\nO I2 I10 T0:\n") > 0))
+    def defs:string "Q T15:CREATE ROLE own\nQ T15:CREATE ROLE see\nQ T26:CREATE USER alice ROLE own\nQ T24:CREATE USER bob ROLE see\nQ T35:CREATE VIEW v AS SELECT a FROM gone\n"
+    t.yes("everything made comes in the order it was made, users and a view of a dropped table too" ((indexOf payload defs) > 0))
+    t.yes("the rows come table by table in that order" ((indexOf payload "+ t I1 T5:alice I10\n+ t I2 T3:bob I20\n+ t I3 T5:alice I30\n+ d I1 N\n+ d I1 N\n+ d I2 T1:x\n") > 0))
+    t.equal("an empty database has an empty record" Sync.compact((new Database)) "")
+    def again:Database (new Database)
+    SyncTest.take(again "O I2 I9 T8:conflict\nO I2 I10 T0:\n")
+    def c:Copies (unwrap again.copies)
+    t.equal("an outcome read is remembered as rejected" (unwrap (get c.outcomes "2:9")) "conflict")
+    t.equal("or as accepted" (unwrap (get c.outcomes "2:10")) "")
+    def copy:Database (new Database)
+    def rec:JournalRecord (Journal.ops("B I1 T5:alice I0\n" 0 17))
+    Sync.read(copy (itemAt rec.ops 0) 40 90)
+    def mine:Copies (unwrap copy.copies)
+    t.int("a copy knows where its last snapshot begins" mine.snap 40)
+    t.int("and where it ends" mine.start 90)
   }
 
   sfn trying:void (t:Check) {
@@ -158,7 +188,7 @@ class SyncTest {
   sfn take:void (d:Database payload:string) {
     def rec:JournalRecord (Journal.ops(payload 0 (strlen payload)))
     for rec.ops op:JournalOp i {
-      Sync.read(d op 99)
+      Sync.read(d op 0 99)
     }
   }
 

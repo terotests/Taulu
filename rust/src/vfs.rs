@@ -1,6 +1,7 @@
 //! The database file as the operating system gives it: open or create, read from
-//! an offset, append, cut at a length, flush to disk, and the advisory whole-file
-//! lock (shared to read, exclusive to change). Nothing else touches files.
+//! an offset, append, cut at a length, flush to disk, the advisory whole-file
+//! lock (shared to read, exclusive to change), the first line of the file at a path,
+//! and renaming a file over another. Nothing else touches files.
 
 use crate::value::Error;
 use std::fs::{File, OpenOptions};
@@ -33,6 +34,33 @@ pub fn same_file(a: &str, b: &str) -> bool {
     a == b || real(a).is_some_and(|file| real(b) == Some(file))
 }
 
+/// The longest first line that `first_line` reads.
+pub const LINE: usize = 256;
+
+/// The first line of the file at the path, with its `\n` when it has one within
+/// `LINE` bytes; at most `LINE` bytes.
+pub fn first_line(path: &str) -> Result<Vec<u8>, Error> {
+    let mut bytes = Vec::new();
+    let file = storage(File::open(path))?;
+    storage(file.take(LINE as u64).read_to_end(&mut bytes))?;
+    if let Some(end) = bytes.iter().position(|&b| b == b'\n') {
+        bytes.truncate(end + 1);
+    }
+    Ok(bytes)
+}
+
+/// Puts the file at `from` in the place of the one at `to`, in one step: the path
+/// `to` leads to one or the other, never to neither.
+pub fn rename(from: &str, to: &str) -> Result<(), Error> {
+    storage(std::fs::rename(from, to))?;
+    // That the new name stays after a crash is in the folder; best effort.
+    let folder = std::path::Path::new(to).parent().filter(|p| !p.as_os_str().is_empty());
+    if let Ok(dir) = File::open(folder.unwrap_or(std::path::Path::new("."))) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
 impl Vfs {
     /// Opens the file, or creates it empty when it does not exist.
     pub fn open(path: &str) -> Result<Vfs, Error> {
@@ -46,7 +74,6 @@ impl Vfs {
         Ok(Vfs { file: storage(file)?, lock: Lock::None })
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn lock(&self) -> Lock {
         self.lock
     }

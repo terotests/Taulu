@@ -130,6 +130,8 @@ class SecurityTest {
     t.yes("a user runs queries" Security.mayRun("alice" false SK.Select))
     t.yes("a user runs changes" Security.mayRun("alice" false SK.Update))
     t.yes("a user runs SYNC in a local copy" Security.mayRun("alice" true SK.Sync))
+    t.yes("any user runs VACUUM" Security.mayRun("alice" false SK.Vacuum))
+    t.yes("VACUUM runs in a local copy" Security.mayRun("alice" true SK.Vacuum))
   }
 
   sfn names:void (t:Check) {

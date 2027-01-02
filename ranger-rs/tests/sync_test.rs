@@ -231,7 +231,7 @@ fn note_all(l: &mut Ledger, c: &mut Catalog, records: &str) {
     let mut r = Reader::new(records, 0);
     while let Some(ops) = r.next() {
         for op in ops.iter() {
-            l.note(c, op, r.end);
+            l.note(c, op, 0, r.end);
         }
     }
 }
@@ -344,4 +344,55 @@ fn a_sync_is_written_to_the_server_and_to_the_copy() {
     vfs::append(&s, "ab");
     let x = Exchange { records: "cd".to_string(), snapshot: "xyz".to_string(), accepted: 0, rejected: 0 };
     assert_eq!((deliver(&x, &s, 2, &c, 0), vfs::read(&s, 0), vfs::read(&c, 0)), (3, "abcd".to_string(), "xyz".to_string()));
+}
+
+// ---- compact files
+
+#[test]
+fn a_compact_server_file_has_the_copies_and_then_the_outcomes_by_copy_and_seq() {
+    let mut l = Ledger::new();
+    let mut c = server();
+    note_all(&mut l, &mut c, &format!("{}{}{}{}{}{}", journal::record("C I1 T3:ann\n"), journal::record("C I2 T3:bob\n"), journal::record("W I2 I1\n"), journal::record("W I1 I2\nE T8:conflict\n"), journal::record("W I1 I1\n"), journal::record("W I1 I2\nE T10:permission\n")));
+    assert_eq!(l.compact_ops(), "C I1 T3:ann\nC I2 T3:bob\nO I1 I1 T0:\nO I1 I2 T10:permission\nO I2 I1 T0:\n");
+}
+
+#[test]
+fn an_outcome_read_from_a_compact_file_is_remembered() {
+    let mut l = Ledger::new();
+    let mut c = server();
+    note_all(&mut l, &mut c, &journal::record("C I1 T3:ann\nO I1 I1 T0:\nO I1 I2 T8:conflict\n"));
+    assert_eq!((l.outcome(1, 1), l.outcome(1, 2), l.outcome(1, 3), l.compact_ops()), (Some("".to_string()), Some("conflict".to_string()), None, "C I1 T3:ann\nO I1 I1 T0:\nO I1 I2 T8:conflict\n".to_string()));
+}
+
+#[test]
+fn an_outcome_changes_no_rows() {
+    let mut l = Ledger::new();
+    let mut c = server();
+    let before = rows(&c, "t");
+    note_all(&mut l, &mut c, &journal::record("O I1 I1 T0:\n"));
+    assert_eq!(rows(&c, "t"), before);
+}
+
+#[test]
+fn a_push_after_a_compact_file_gives_the_same_answer_and_changes_nothing() {
+    let mut c = server();
+    let a = access(&c, "ann");
+    let list = pending(&vec!["- t I1 T3:ann\n", "- t I1 T3:ann\n", "+ t I1 T3:ann\n"]);
+    let mut first_ledger = Ledger::new();
+    let first = push(&mut c, &mut first_ledger, &a, &vec![], &list);
+    // a server that has read its compact file
+    let mut l = Ledger::new();
+    let mut other = server();
+    note_all(&mut l, &mut other, &journal::record(&first_ledger.compact_ops()));
+    let again = push(&mut c, &mut l, &a, &vec![], &list);
+    assert_eq!((outcome(&again), again.records, rows(&c, "t")), (outcome(&first), "".to_string(), T.to_string()));
+}
+
+#[test]
+fn a_snapshot_notes_where_its_record_starts_and_ends() {
+    let mut l = Ledger::new();
+    let mut c = empty_catalog();
+    let op = &Reader::new(&journal::record("B I1 T3:ann I4\n"), 0).next().unwrap()[0];
+    l.note(&mut c, op, 30, 60);
+    assert_eq!((l.copy, l.seq, l.at, l.from), (1, 4, 30, 60));
 }

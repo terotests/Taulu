@@ -648,6 +648,17 @@ impl Catalog {
         out
     }
 
+    /// The CREATE statements of everything that exists, in the order it was made.
+    pub fn every_definition(&self) -> Vec<string> {
+        let mut out: Vec<string> = Vec::new();
+        for d in self.definitions.iter() {
+            if self.entry(&d.key) == d.object {
+                out.push(d.text.clone());
+            }
+        }
+        out
+    }
+
     pub fn create_table(&mut self, name: &str, cols: Vec<Column>) {
         let e = self.tables.len() as int * KINDS + TABLE;
         let mut t = Table::new(cols);

@@ -391,3 +391,85 @@ fn a_script_with_constraints_run_in_parts_against_one_file_gives_what_it_gives_i
     let whole = run(&FOREIGN_PARTS.join(""));
     assert!(parts == whole, "\n  expected: {:?}\n  came:     {:?}", whole, parts);
 }
+
+// Round 9: VACUUM
+/// The first line of the file.
+fn header_of(path: &str) -> String {
+    let bytes = std::fs::read(path).unwrap();
+    String::from_utf8_lossy(&bytes[..bytes.iter().position(|&b| b == b'\n').unwrap() + 1]).into_owned()
+}
+
+const KEPT: &str = "CREATE TABLE p (id INT PRIMARY KEY, s TEXT); CREATE TABLE c (id INT, pid INT REFERENCES p ON DELETE CASCADE); CREATE UNIQUE INDEX ps ON p (s);
+    CREATE VIEW v AS SELECT id FROM p; CREATE ROLE r; CREATE USER ann ROLE r; CREATE POLICY mine ON p TO r USING (id > 1);
+    INSERT INTO p VALUES (1, 'a'), (2, 'b'), (3, NULL); UPDATE p SET s = 'z' WHERE id = 1; INSERT INTO c VALUES (1, 1), (2, 3); DELETE FROM p WHERE id = 3;";
+const AFTER: &str = "SELECT * FROM p ORDER BY id; SELECT * FROM c ORDER BY id; SELECT * FROM v ORDER BY id; INSERT INTO p VALUES (4, 'z'); INSERT INTO c VALUES (3, 9);
+    DELETE FROM p WHERE id = 1; SELECT COUNT(*) AS n FROM c; SET USER ann; SELECT id FROM p ORDER BY id;";
+
+script!(vacuum_without_a_file_prints_ok, "VACUUM; CREATE TABLE t (a INT); vacuum;", "ok\nok\nok\n");
+script!(vacuum_in_a_transaction_is_transaction, "BEGIN; VACUUM; COMMIT;", "ok\nerror: transaction\nok\n");
+case!(vacuum_in_a_transaction_with_a_file_is_transaction, run_file("CREATE TABLE t (a INT); BEGIN; INSERT INTO t VALUES (1); VACUUM; COMMIT; SELECT * FROM t;", &path("vacuum-open")),
+    "ok\nok\ninserted 1\nerror: transaction\nok\na\n1\n(1 rows)\n");
+case!(vacuum_keeps_the_database_as_it_was, {
+    let file = path("vacuum-same");
+    run_file(KEPT, &file);
+    (run_file("VACUUM;", &file), run_file(AFTER, &file))
+}, ("ok\n".to_string(), run(&format!("{}{}", KEPT, AFTER)).split_at(run(KEPT).len()).1.to_string()));
+case!(vacuum_writes_the_header_and_one_record, {
+    let file = path("vacuum-one");
+    run_file(&format!("{} VACUUM;", KEPT), &file);
+    let bytes = std::fs::read(&file).unwrap();
+    let body = &bytes[header_of(&file).len()..];
+    (header_of(&file) == format!("taulu 1 1 {}\n", bytes.len()), crate::journal::records(body).0.len(), crate::journal::records(body).1 == body.len())
+}, (true, 1, true));
+case!(each_vacuum_is_the_next_generation, { let file = path("vacuum-next"); run_file("VACUUM; VACUUM; VACUUM;", &file); header_of(&file) }, "taulu 1 3 13\n".to_string());
+case!(an_empty_database_is_only_the_header_line, { let file = path("vacuum-empty"); run_file("CREATE TABLE t (a INT); DROP TABLE t; VACUUM;", &file); std::fs::read(&file).unwrap() }, b"taulu 1 1 13\n".to_vec());
+case!(a_failed_vacuum_is_storage_and_keeps_the_file, {
+    let file = path("vacuum-fails");
+    run_file("CREATE TABLE t (a INT); INSERT INTO t VALUES (1);", &file);
+    let before = std::fs::read(&file).unwrap();
+    std::fs::create_dir(format!("{}.vacuum", file)).unwrap();
+    (run_file("VACUUM; INSERT INTO t VALUES (2); SELECT COUNT(*) AS n FROM t;", &file), std::fs::read(&file).unwrap().starts_with(&before))
+}, ("error: storage\ninserted 1\nn\n2\n(1 rows)\n".to_string(), true));
+#[test]
+fn a_script_with_vacuum_run_in_parts_against_one_file_gives_what_it_gives_in_one_run() {
+    let file = path("vacuum-parts");
+    let parts = [KEPT, "VACUUM;", AFTER, "VACUUM; SELECT * FROM p ORDER BY id;"];
+    let in_parts: String = parts.iter().map(|part| run_file(part, &file)).collect();
+    assert_eq!(in_parts, run(&parts.concat()));
+}
+case!(a_file_that_grows_is_made_compact_by_itself, {
+    let file = path("vacuum-auto");
+    let pad = "x".repeat(1000);
+    let script = format!("CREATE TABLE t (id INT PRIMARY KEY, n INT, s TEXT); INSERT INTO t VALUES (1, 0, ''); {}", format!("UPDATE t SET n = n + 1, s = '{}' WHERE id = 1;", pad).repeat(2500));
+    let printed = run_file(&script, &file);
+    let size = std::fs::metadata(&file).unwrap().len();
+    (printed.matches("updated 1").count(), size < 2 * 1048576 + 4096, header_of(&file) != "taulu 1\n", run_file("SELECT n FROM t;", &file))
+}, (2500, true, true, "n\n2500\n(1 rows)\n".to_string()));
+case!(a_small_file_is_not_made_compact_by_itself, { let file = path("vacuum-small"); run_file("CREATE TABLE t (a INT); INSERT INTO t VALUES (1);", &file); header_of(&file) }, "taulu 1\n".to_string());
+case!(a_local_copy_keeps_its_snapshot_and_pending_transactions, {
+    let (server, local) = copy("vacuum-local");
+    run_file("INSERT INTO p VALUES (7, 'ann', 1);", &local);
+    let bytes = std::fs::read(&local).unwrap();
+    // The snapshot of the first SYNC and the pending transaction.
+    let records = crate::journal::records(&bytes[8..]).0.len();
+    let out = run_as("VACUUM; SELECT * FROM taulu_pending;", &local, "ann");
+    let after = std::fs::read(&local).unwrap();
+    let body = &after[header_of(&local).len()..];
+    (records, out, body == &bytes[8..], run_file(&format!("SYNC '{}'; SELECT id FROM p ORDER BY id;", server), &local))
+}, (2, "ok\nn|sql\n1|INSERT INTO p VALUES (7, 'ann', 1)\n(1 rows)\n".to_string(), true, "pushed 1 rejected 0\nid\n1\n3\n7\n(3 rows)\n".to_string()));
+
+#[test]
+fn a_process_reads_a_file_that_another_made_compact() {
+    let file = path("vacuum-others");
+    run_file("CREATE TABLE t (a INT);", &file);
+    let writer = {
+        let file = file.clone();
+        std::thread::spawn(move || run_file(&"INSERT INTO t VALUES (1); SELECT COUNT(*) AS n FROM t;".repeat(150), &file))
+    };
+    let vacuums = run_file(&"VACUUM;".repeat(100), &file);
+    let written = writer.join().unwrap();
+    let counts: Vec<&str> = written.lines().filter(|l| l.chars().all(|c| c.is_ascii_digit())).collect();
+    let expected: Vec<String> = (1..=150).map(|n| n.to_string()).collect();
+    assert_eq!((vacuums, counts), ("ok\n".repeat(100), expected.iter().map(String::as_str).collect()));
+    assert_eq!(run_file("SELECT COUNT(*) AS n FROM t;", &file), "n\n150\n(1 rows)\n");
+}

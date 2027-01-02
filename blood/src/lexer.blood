@@ -25,7 +25,7 @@ pub fn is_reserved(w: str) -> bool {
         "except" | "intersect" | "order" | "asc" | "desc" | "limit" | "offset" | "as" | "cross" | "join" => true
         "inner" | "left" | "outer" | "on" | "is" | "in" | "between" | "and" | "like" | "or" | "case" => true
         "when" | "then" | "else" | "end" | "exists" | "with" | "recursive" | "view" | "over" | "index" => true
-        "role" | "user" | "policy" | "for" | "to" | "using" | "sync" | "current_user" => true
+        "role" | "user" | "policy" | "for" | "to" | "using" | "sync" | "current_user" | "vacuum" => true
         "check" | "references" | "foreign" | "cascade" | "restrict" | "action" | "no" => true
         "partition" | "rows" | "unbounded" | "preceding" | "current" | "row" | "following" => true
         "length" | "upper" | "lower" | "substr" | "abs" | "coalesce" | "nullif" => true

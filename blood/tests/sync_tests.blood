@@ -76,10 +76,10 @@ test "sync: what the server has decided is not tried again" {
 test "sync: a server reads back what it decided" {
     let db = server_db()?
     let links = Links.new()
-    note(mut links, mut db, .Copy { copy: 1, user: "bob" }, 0)
-    note(mut links, mut db, .Work { copy: 1, seq: 1 }, 0)
-    note(mut links, mut db, .Work { copy: 1, seq: 2 }, 0)
-    note(mut links, mut db, .Refused("conflict"), 0)
+    note(mut links, mut db, .Copy { copy: 1, user: "bob" }, 0, 0)
+    note(mut links, mut db, .Work { copy: 1, seq: 1 }, 0, 0)
+    note(mut links, mut db, .Work { copy: 1, seq: 2 }, 0, 0)
+    note(mut links, mut db, .Refused("conflict"), 0, 0)
     assert links.copies == ["bob"]
     assert answer_text(push_bytes(mut db, mut links, ["- d N N\n", "+ d I1 N\n"])?) == "1 X 2 conflict s2"
 }
@@ -108,11 +108,11 @@ test "sync: admin reads every row" { assert snapshot_ops("admin")?.ends_with("/+
 test "sync: a snapshot empties the copy and pending records fill taulu_pending" {
     let db = server_db()?
     let links = Links.new()
-    note(mut links, mut db, .Snapshot { copy: 3, user: "ann", seq: 8 }, 77)
-    assert db.live_tables().is_empty() && db.copied && db.user == "ann" && links.from == 77
-    note(mut links, mut db, .Rejected { n: 2, reason: "conflict", sql: "q" }, 77)
-    for c in pending_head(links, "a; b") { note(mut links, mut db, c, 90) }
-    for c in pending_head(links, "c") { note(mut links, mut db, c, 99) }
+    note(mut links, mut db, .Snapshot { copy: 3, user: "ann", seq: 8 }, 60, 77)
+    assert db.live_tables().is_empty() && db.copied && db.user == "ann" && links.snap == 60 && links.from == 77
+    note(mut links, mut db, .Rejected { n: 2, reason: "conflict", sql: "q" }, 60, 77)
+    for c in pending_head(links, "a; b") { note(mut links, mut db, c, 77, 90) }
+    for c in pending_head(links, "c") { note(mut links, mut db, c, 90, 99) }
     assert links.seq == 10 && show_rows(db.tables[PENDING].rows) == "1|a; b;2|c" && show_rows(db.tables[REJECTED].rows) == "2|conflict|q"
 }
 
@@ -225,4 +225,62 @@ test "sync: foreign keys are judged on the finished tables" {
     let db = constrained_server()?
     assert answer_text(push_bytes(mut db, mut Links.new(), ["+ c I5 I3\n+ p I3\n", "- c I1 I1\n- p I1\n"])?) == "2 "
     assert table_rows(db, "p")? == "2;3"
+}
+test "sync: a server reads back an outcome of a compact file" {
+    let db = server_db()?
+    let links = Links.new()
+    note(mut links, mut db, .Copy { copy: 1, user: "bob" }, 0, 0)
+    note(mut links, mut db, .Outcome { copy: 1, seq: 1, reason: "" }, 0, 0)
+    note(mut links, mut db, .Outcome { copy: 1, seq: 2, reason: "permission" }, 0, 0)
+    let a = push_bytes(mut db, mut links, ["- d N N\n", "+ d I1 N\n", "+ d I2 N\n"])?
+    assert answer_text(a) == "2 X 2 permission s2" && a.records.into_str_lossy() == record_of("W I1 I3\n+ d I2 N\n")
+}
+test "sync: a server keeps its copies and then its outcomes by copy and seq" {
+    let db = server_db()?
+    let links = Links.new()
+    note(mut links, mut db, .Copy { copy: 1, user: "bob" }, 0, 0)
+    note(mut links, mut db, .Copy { copy: 2, user: "ann" }, 0, 0)
+    let decided: Vec<(i64, i64, str)> = [(2, 1, ""), (1, 10, ""), (1, 2, "x")]
+    for p in decided {
+        note(mut links, mut db, .Work { copy: p.0, seq: p.1 }, 0, 0)
+        if !p.2.is_empty() { note(mut links, mut db, .Refused(p.2.clone()), 0, 0) }
+    }
+    note(mut links, mut db, .Work { copy: 1, seq: 10 }, 0, 0)
+    note(mut links, mut db, .Refused("conflict"), 0, 0)
+    assert std.text.join(links_ops(links).map { c => show_change(c) }, "/") == "C 1 bob/C 2 ann/O 1 2 x/O 1 10 conflict/O 2 1 "
+}
+test "sync: a copy made compact keeps its snapshot and pending transactions, and pushes them" {
+    provide { std.sys.Host } {
+        assert simulated([
+            SERVER, ("l", "bob", "SYNC 'DIR/s'; INSERT INTO t VALUES (5, 'bob'); VACUUM; INSERT INTO t VALUES (2, 'bob');"),
+            ("l", "", "VACUUM; SELECT n FROM taulu_pending; SELECT id FROM t ORDER BY id; SYNC 'DIR/s'; SELECT n, reason FROM taulu_rejected;"),
+        ]) == "$MADE | pushed 0 rejected 0/inserted 1/ok/inserted 1 | ok/n/1/2/(2 rows)/id/1/2/5/(3 rows)/pushed 1 rejected 1/n|reason/2|constraint/(1 rows)"
+    }
+}
+test "sync: a compact copy is the header and the copy's records from its last snapshot on" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("sync")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let server = dir.join("s")?
+        let copy = dir.join("l")?
+        let _ = run_file(SERVER.2, server)?
+        let _ = run_file("SYNC '$server'; INSERT INTO t VALUES (5, 'bob'); SYNC '$server'; INSERT INTO t VALUES (6, 'bob');", copy, .Some("bob"))?
+        let before = std.sys.Fs.read_text(copy)?
+        // The file is the header, a snapshot, a pending record, a snapshot and a pending record.
+        let parts = before.split("\nR ")
+        let records = "R ${parts[3]}\nR ${parts[4]}"
+        let _ = run_file("VACUUM;", copy)?
+        let after = std.sys.Fs.read_text(copy)?
+        assert after == "taulu 1 1 ${after.len()}\n$records" && before.ends_with(records)
+    }
+}
+test "sync: a server made compact answers a push repeated with the old copy as before" {
+    let look = "SYNC 'DIR/s'; SELECT n, reason FROM taulu_rejected; SELECT id FROM t ORDER BY id;"
+    let want = "pushed 2 rejected 1/n|reason/2|constraint/(1 rows)/id/1/5/6/(3 rows)"
+    provide { std.sys.Host } {
+        assert simulated([
+            SERVER, ("l", "bob", "SYNC 'DIR/s'; INSERT INTO t VALUES (5, 'bob'); INSERT INTO t VALUES (2, 'bob'); INSERT INTO t VALUES (6, 'bob');"), ("l", "", "cp old"),
+            ("l", "", look.clone()), ("s", "", "VACUUM;"), ("old", "", look), ("s", "", "SELECT COUNT(*) n FROM t;"),
+        ]) == "$MADE | pushed 0 rejected 0/inserted 1/inserted 1/inserted 1 | $want | ok | $want | n/4/(1 rows)"
+    }
 }

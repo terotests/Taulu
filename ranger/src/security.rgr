@@ -204,6 +204,21 @@ class Security {
     return out
   }
 
+  ; The CREATE statements of all roles, users and policies, in no order.
+  fn everything:[Definition] () {
+    def out:[Definition]
+    for rights.roles r:Role i {
+      push out (unwrap r.made)
+    }
+    for rights.users u:User i2 {
+      push out (unwrap u.made)
+    }
+    for rights.policies p:Policy i3 {
+      push out (unwrap p.made)
+    }
+    return out
+  }
+
   ; ---- transactions ----
 
   fn begin:void () {

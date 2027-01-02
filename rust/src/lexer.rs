@@ -19,7 +19,7 @@ pub enum Token {
 }
 
 /// Sorted, for binary search.
-const KEYWORDS: [&str; 82] = [
+const KEYWORDS: [&str; 83] = [
     "ACTION", "ALL", "AND", "AS", "ASC", "BEGIN", "BETWEEN", "BY", "CASCADE", "CASE", "CHECK",
     "COMMIT", "CREATE", "CROSS", "CURRENT", "CURRENT_USER", "DEFAULT", "DELETE", "DESC",
     "DISTINCT", "DROP", "ELSE", "END", "EXCEPT", "EXISTS", "FOLLOWING", "FOR", "FOREIGN",
@@ -28,7 +28,7 @@ const KEYWORDS: [&str; 82] = [
     "ORDER", "OUTER", "OVER", "PARTITION", "POLICY", "PRECEDING", "PRIMARY", "RECURSIVE",
     "REFERENCES", "RESTRICT", "ROLE", "ROLLBACK", "ROW", "ROWS", "SELECT", "SET", "SYNC",
     "TABLE", "TEXT", "THEN", "TO", "UNBOUNDED", "UNION", "UNIQUE", "UPDATE", "USER", "USING",
-    "VALUES", "VIEW", "WHEN", "WHERE", "WITH",
+    "VACUUM", "VALUES", "VIEW", "WHEN", "WHERE", "WITH",
 ];
 
 fn keyword(word: &str) -> Option<&'static str> {

@@ -102,6 +102,7 @@ class ParserTest {
         case SK.DropPolicy { push out "droppolicy" }
         case SK.SetUser { push out "setuser" }
         case SK.Sync { push out "sync" }
+        case SK.Vacuum { push out "vacuum" }
       }
       def following:Stmt (p.nextStmt())
       st = following
@@ -115,7 +116,14 @@ class ParserTest {
     t.equal((name + " is accepted") ParserTest.kinds(sql) "select")
   }
 
+  sfn round9:void (t:Check) {
+    t.equal("VACUUM is a statement of its own" ParserTest.kinds("VACUUM; vacuum ;") "vacuum vacuum")
+    ParserTest.bad(t "VACUUM with a name after it" "VACUUM t;")
+    ParserTest.bad(t "VACUUM as a table name" "CREATE TABLE vacuum (a INT);")
+  }
+
   sfn all:void (t:Check) {
+    ParserTest.round9(t)
     ParserTest.round8(t)
     ParserTest.round7(t)
     ParserTest.round4(t)

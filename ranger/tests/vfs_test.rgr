@@ -40,5 +40,34 @@ class VfsTest {
     t.no("a path without a file name does not" Vfs.exists("bin/"))
     def h:Vfs (new Vfs)
     t.no("a file in a folder that does not exist does not open" h.open("bin/no-such-folder/x.taulu"))
+    VfsTest.replacing(t)
+  }
+
+  ; A file of the temporary folder with this text.
+  sfn holding:string (name:string text:string) {
+    def f:Vfs (VfsTest.fresh(name))
+    f.writeAt(0 text)
+    f.close()
+    return ("bin/" + name)
+  }
+
+  sfn replacing:void (t:Check) {
+    def a:string (VfsTest.holding("vfs-a.taulu" "taulu 1\nR 0 0\n"))
+    def b:string (VfsTest.holding("vfs-b.taulu" "taulu 1 1 14\n"))
+    t.equal("the first line of the file at a path has its newline" Vfs.firstLine(a 64) "taulu 1\n")
+    t.equal("a first line is read within the bytes asked for" Vfs.firstLine(a 5) "taulu")
+    t.equal("a file that is not there has no first line" Vfs.firstLine("bin/vfs-nothing.taulu" 64) "")
+    t.no("reading a first line makes nothing" Vfs.exists("bin/vfs-nothing.taulu"))
+    def f:Vfs (new Vfs)
+    f.open(a)
+    t.equal("the first line of an open file" f.firstLineHere(64) "taulu 1\n")
+    t.yes("a file is renamed over another" Vfs.rename(b a))
+    t.no("the renamed file is not at its old path" Vfs.exists(b))
+    t.equal("the path has the new file" Vfs.firstLine(a 64) "taulu 1 1 14\n")
+    t.equal("a handle opened before has the old file still" f.firstLineHere(64) "taulu 1\n")
+    f.close()
+    t.no("renaming a file that is not there fails" Vfs.rename(b a))
+    t.equal("and leaves the path as it was" Vfs.firstLine(a 64) "taulu 1 1 14\n")
+    t.no("renaming into a folder that does not exist fails" Vfs.rename(a "bin/no-such-folder/x.taulu"))
   }
 }

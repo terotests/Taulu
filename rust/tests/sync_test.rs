@@ -1,6 +1,7 @@
 use super::*;
 use crate::exec::tests::{catalog, set_in};
 use crate::engine::run_with;
+use crate::journal::payload;
 
 const DATA: &str = "
     CREATE ROLE r; CREATE ROLE boss; CREATE USER ann ROLE r; CREATE USER bo ROLE boss;
@@ -157,7 +158,38 @@ case!(marks_of_the_next_transaction, {
     let (_, copies) = read(&[Op::Snapshot(4, "ann".into(), 6), Op::Push(4, 7)]);
     copies.marks(&["a".to_string(), "b".to_string()])
 }, vec![Op::Push(4, 8), Op::Statements("a; b".into())]);
+case!(an_outcome_is_remembered_as_a_push_was, {
+    let (c, copies) = read(&[Op::Outcome(1, 1, String::new()), Op::Outcome(1, 2, "conflict".into()), Op::Outcome(1, 2, "permission".into())]);
+    (copies.decided.get(&(1, 1)).cloned(), copies.decided.get(&(1, 2)).cloned(), set_in(&c, "SELECT COUNT(*) FROM t"))
+}, (Some(None), Some(Some("permission".to_string())), "4".to_string()));
+case!(a_push_decided_in_a_compact_file_gets_the_same_answer, {
+    let mut s = server();
+    s.copies.read(&mut s.catalog, &Op::Outcome(1, 1, "conflict".into()), no_sql);
+    let (outcomes, written) = s.push("ann", &pending(1, &[add("t", t(3, "ann", 3))])).unwrap();
+    (outcomes, written.len(), s.catalog.table("t").unwrap().rows().count())
+}, (vec![Some("conflict".to_string())], 0, 4));
 case!(no_marks_outside_a_local_copy, Copies::default().marks(&["a".to_string()]), vec![]);
+
+// The compact record of a server
+/// The letters of the ops of the compact record, in order, with the rows as `+ table`.
+fn kinds(list: &[Op]) -> Vec<String> {
+    let text = |op: &Op| String::from_utf8(payload(std::slice::from_ref(op))).unwrap();
+    list.iter().map(|op| match op { Op::Add(table, _) => format!("+ {}", table), _ => text(op)[..1].to_string() }).collect()
+}
+
+case!(an_empty_database_has_no_compact_ops, Copies::default().compact(&Catalog::default()), vec![]);
+case!(compact_ops_are_copies_outcomes_definitions_and_rows, {
+    let (c, copies) = read(&[Op::Register(1, "ann".into()), Op::Register(2, "bo".into()), Op::Push(2, 1), Op::Reject("conflict".into()), Op::Push(1, 3), Op::Push(1, 2)]);
+    let list = copies.compact(&c);
+    (list[..5].to_vec(), kinds(&list[5..]))
+}, (vec![Op::Register(1, "ann".into()), Op::Register(2, "bo".into()), Op::Outcome(1, 2, String::new()), Op::Outcome(1, 3, String::new()), Op::Outcome(2, 1, "conflict".into())],
+    ["Q"; 11].map(String::from).into_iter().chain(["+ t"; 4].map(String::from)).chain(["+ free"; 3].map(String::from)).collect::<Vec<_>>()));
+case!(compact_definitions_are_as_written_in_the_order_they_were_made, {
+    let mut c = catalog("CREATE TABLE gone (x INT); CREATE TABLE b (y INT); CREATE TABLE a (z TEXT); CREATE INDEX i ON b (y); INSERT INTO a VALUES ('q');");
+    c.drop_table("gone").unwrap();
+    Copies::default().compact(&c)
+}, vec![Op::Sql("CREATE TABLE b (y INT)".into()), Op::Sql("CREATE TABLE a (z TEXT)".into()), Op::Sql("CREATE INDEX i ON b (y)".into()), Op::Add("a".into(), vec![text("q")].into())]);
+case!(compact_rows_are_all_rows_whatever_the_user, { let mut c = catalog(DATA); c.set_user("zoe"); Copies::default().compact(&c).iter().filter(|op| matches!(op, Op::Add(..))).count() }, 7);
 
 // SYNC with files
 /// A new folder with a server database, and the paths in it.
@@ -196,6 +228,24 @@ fn a_sync_with_the_old_copy_repeats_the_first() {
     assert_eq!(first, "pushed 2 rejected 1\nn|reason|sql\n2|constraint|INSERT INTO t VALUES (20, 'ann', 21)\n(1 rows)\nid|own|n\n1|bo|1\n2|ann|2\n3|ann|3\n(3 rows)\nn|sql\n(0 rows)\n");
     assert_eq!(again, first);
     assert!(std::fs::read(at("server")).unwrap() == written, "the server changed");
+}
+
+#[test]
+fn a_sync_with_the_old_copy_after_a_vacuum_of_the_server_repeats_the_first() {
+    let at = folder("old-vacuum");
+    sync_at(&at, "ann", "ann", "server");
+    run_at(&at("ann"), None, "INSERT INTO t VALUES (3, 'ann', 3); INSERT INTO t VALUES (20, 'ann', 21);");
+    std::fs::copy(at("ann"), at("old")).unwrap();
+    let list = "SELECT * FROM taulu_rejected; SELECT * FROM t ORDER BY id;";
+    let first = sync_at(&at, "ann", "ann", "server") + &run_at(&at("ann"), None, list);
+    assert_eq!(run_at(&at("server"), None, "VACUUM;"), "ok\n");
+    let written = std::fs::read(at("server")).unwrap();
+    assert!(written.windows(4).any(|w| w == b"\nO I"), "no outcomes in the compact file");
+    let again = sync_at(&at, "old", "ann", "server") + &run_at(&at("old"), None, list);
+    assert_eq!(again, first);
+    assert!(std::fs::read(at("server")).unwrap() == written, "the server changed");
+    assert_eq!(sync_at(&at, "new", "bo", "server"), "pushed 0 rejected 0\n");
+    assert!(run_at(&at("server"), None, "VACUUM;").contains("ok") && String::from_utf8_lossy(&std::fs::read(at("server")).unwrap()).contains("C I2 T2:bo\n"));
 }
 
 #[test]

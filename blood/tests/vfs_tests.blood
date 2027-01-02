@@ -114,3 +114,64 @@ test "vfs: open_existing opens a file to write it" {
         file.close()
     }
 }
+test "vfs: a rename puts the file in the place of another" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vfs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let from = dir.join("a.taulu.vacuum")?
+        let to = dir.join("a.taulu")?
+        std.sys.write_text(from, "new")?
+        std.sys.write_text(to, "old")?
+        rename_over(from, to)?
+        assert std.sys.Fs.read_text(to)? == "new" && !std.sys.Fs.exists(from)?
+    }
+}
+test "vfs: a rename of a missing file is a storage error and leaves the other" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vfs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let to = dir.join("a.taulu")?
+        std.sys.write_text(to, "old")?
+        assert (try rename_over(dir.join("none")?, to)) is .Err(e) && e.kind == .Storage
+        assert std.sys.Fs.read_text(to)? == "old"
+    }
+}
+test "vfs: a file open before a rename keeps its old bytes" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vfs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let to = dir.join("a.taulu")?
+        std.sys.write_text(to, "old")?
+        let file = DbFile.open(to)?
+        std.sys.write_text(dir.join("b")?, "new")?
+        rename_over(dir.join("b")?, to)?
+        let kept = file.read_from(0)?.into_str_lossy()
+        file.close()
+        assert kept == "old"
+    }
+}
+test "vfs: the first line of the file at a path, with its newline" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vfs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("a.taulu")?
+        std.sys.write_text(path, "taulu 1 2 30\nR 1 2\nx")?
+        assert first_line(path)?.into_str_lossy() == "taulu 1 2 30\n"
+    }
+}
+test "vfs: a first line without a newline is the whole file" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vfs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("a.taulu")?
+        std.sys.write_text(path, "taulu")?
+        assert first_line(path)?.into_str_lossy() == "taulu"
+    }
+}
+test "vfs: the first line of a missing file is a storage error" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vfs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        assert (try first_line(dir.join("none")?)) is .Err(e) && e.kind == .Storage
+    }
+}

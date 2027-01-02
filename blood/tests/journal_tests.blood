@@ -31,6 +31,7 @@ priv fn show_change(c: Change) -> str {
         .Snapshot { copy, user, seq } => "B $copy $user $seq"
         .Rejected { n, reason, sql } => "X $n $reason $sql"
         .Sql(text) => "L $text"
+        .Outcome { copy, seq, reason } => "O $copy $seq $reason"
     }
 }
 
@@ -205,4 +206,56 @@ test "journal: the least INT is written exactly" { assert record_text([.Add { ta
 test "journal: 2^63 without a minus is a storage error" {
     let r = try read_text(record_of("+ t I9223372036854775808\n"))
     assert r is .Err(e) && e.kind == .Storage
+}
+
+test "journal: the header taulu 1 alone is generation 0 and size 0" { assert read_header("taulu 1\nR") == .Some(Header { generation: 0, size: 0, len: 8 }) }
+test "journal: the header may give a generation and a size" { assert read_header("taulu 1 12 345\n") == .Some(Header { generation: 12, size: 345, len: 15 }) }
+test "journal: a file with a compact header is a database" { assert is_database("taulu 1 1 20\nR 0 0\n") }
+test "journal: every other first line is not a database" {
+    for h in ["taulu 1 3\n", "taulu 1 3 4 \n", "taulu 1  3 4\n", "taulu 1 3 x\n", "taulu 1 -3 4\n", "taulu 1 3 4", "taulu 10\n", "taulu 1 \n", "Taulu 1\n"] { assert !is_database(h) }
+}
+test "journal: an O op reads back" {
+    let changes: Vec<Change> = [.Outcome { copy: 2, seq: 7, reason: "" }, .Outcome { copy: 1, seq: 3, reason: "constraint" }]
+    let data = record_text(changes)
+    assert data == record_of("O I2 I7 T0:\nO I1 I3 T10:constraint\n") && read_text(data)? == "O 2 7 /O 1 3 constraint @${data.len()}"
+}
+test "journal: a compact file's header has its generation and its whole size" {
+    let body: [u8] = "R 7 1\n+ t I1\n"
+    let f = compact_file(4, body).into_str_lossy()
+    assert f == "taulu 1 4 ${f.len()}\nR 7 1\n+ t I1\n" && f.len() == 26
+}
+test "journal: the size of a compact file counts its own digits" {
+    // 87 bytes of body and 11 of header without the size: with 2 digits it would be 100, which has 3.
+    let body = std.bytes.Bytes.new()
+    for _ in 0..87 { body.push_byte('x') }
+    let f = compact_file(0, body.view_of()).into_str_lossy()
+    assert f.starts_with("taulu 1 0 101\n") && f.len() == 101
+}
+test "journal: the compact file of an empty database has no record" {
+    let db = Catalog.new()
+    add_system_tables(mut db)
+    assert compact_record(db, []).len() == 0 && compact_file(1, []).into_str_lossy() == "taulu 1 1 13\n"
+}
+test "journal: a compact record holds the ops given, the definitions in order and then the rows" {
+    let db = Catalog.new()
+    add_system_tables(mut db)
+    for s in ["CREATE TABLE b (x INT)", "CREATE ROLE r", "CREATE TABLE a (x TEXT)", "CREATE USER u ROLE r", "CREATE INDEX i ON b (x)", "DROP TABLE a", "CREATE TABLE a (y INT)"] { load_definition(s, mut db) }
+    db.insert_rows(db.table_id("a")?, [[.Int(5)]])?
+    db.insert_rows(db.table_id("b")?, [[.Int(1)], [.Null]])?
+    let record = compact_record(db, [.Copy { copy: 1, user: "u" }])
+    let want = "C 1 u/Q CREATE TABLE b (x INT)/Q CREATE ROLE r/Q CREATE USER u ROLE r/Q CREATE INDEX i ON b (x)/Q CREATE TABLE a (y INT)/+ b 1/+ b NULL/+ a 5"
+    let n = record.len()
+    assert read_text(record.into_str_lossy())? == "$want @$n"
+}
+test "journal: applying a compact record gives the same tables" {
+    let db = Catalog.new()
+    add_system_tables(mut db)
+    for s in ["CREATE TABLE t (id INT PRIMARY KEY, s TEXT)", "CREATE VIEW v AS SELECT id FROM t"] { load_definition(s, mut db) }
+    db.insert_rows(db.table_id("t")?, rows_from("1|x;2|NULL;3|ä b"))?
+    let record = compact_record(db, [])
+    let again = Catalog.new()
+    add_system_tables(mut again)
+    let store = Store.new(DbFile { raw: 0 }, "")
+    catch_up(mut store, mut again, record.view_of())?
+    assert show_rows(again.tables[again.table_id("t")?].rows) == show_rows(db.tables[db.table_id("t")?].rows) && again.entry("v").is_some()
 }
