@@ -26,6 +26,7 @@ test('names and columns', () => {
   const s = ['CREATE TABLE a (id INT PRIMARY KEY, e TEXT UNIQUE, n INT DEFAULT 3);', 'CREATE VIEW v AS SELECT 1;', 'CREATE TABLE b (x INT);', 'DROP TABLE b;'];
   assert.deepEqual(createdNames(s), [{ name: 'a', view: false }, { name: 'v', view: true }]);
   assert.deepEqual(tableColumns(s, 'a').map((c) => c.key), ['PK', 'UNIQUE', '']);
+  assert.deepEqual(tableColumns(['CREATE TABLE c (id INT, p INT REFERENCES a, CHECK (id > 0), FOREIGN KEY (id) REFERENCES a (id));'], 'c').map((c) => c.name + c.key), ['id', 'pFK']);
 });
 test('csv', () => {
   assert.deepEqual(parseCsv('a;b\r\n"x;""y""";2\n'), [['a', 'b'], ['x;"y"', '2']]);
@@ -60,15 +61,20 @@ const LOG = [
   "BEGIN;", "DELETE FROM pets WHERE id = 1;", "ROLLBACK;",
   "UPDATE pets SET age = age + 1 WHERE id = 3;",
   "CREATE ROLE staff;", "CREATE USER alice ROLE staff;", "CREATE POLICY own ON pets FOR SELECT TO staff USING (id > 2);",
+  "CREATE TABLE owners (id INT PRIMARY KEY, boss INT REFERENCES owners, n INT CHECK (n >= 0), CHECK (id <> boss));",
+  "INSERT INTO owners VALUES (1, NULL, 9223372036854775807), (2, 1, 0), (3, 2, 1);",
+  "UPDATE owners SET boss = 3 WHERE id = 1;",
+  "CREATE TABLE toys (id INT, owner INT, FOREIGN KEY (owner) REFERENCES owners (id) ON DELETE CASCADE);",
+  "INSERT INTO toys VALUES (1, 3), (2, 1);",
 ];
-const PROBE = ["SELECT * FROM pets ORDER BY id;", "SELECT * FROM old;", "SELECT COUNT(*) FROM empty;", "INSERT INTO pets (id, name) VALUES (9, '(1 rows)');", "SET USER alice;", "SELECT id FROM pets ORDER BY id;"];
-function shortOf(run, log) {
+const PROBE = ["SELECT * FROM owners ORDER BY id;", "SELECT * FROM toys ORDER BY id;", "INSERT INTO owners VALUES (4, 7, 1);", "INSERT INTO owners VALUES (5, 1, -1);", "DELETE FROM owners WHERE id = 3;", "SELECT COUNT(*) FROM toys;", "SELECT * FROM pets ORDER BY id;", "SELECT * FROM old;", "SELECT COUNT(*) FROM empty;", "INSERT INTO pets (id, name) VALUES (9, '(1 rows)');", "SET USER alice;", "SELECT id FROM pets ORDER BY id;"];
+function shortOf(run, log, batch = 500) {
   const s = schemaOf(log);
   const tables = s.objects.filter((o) => o.kind === 'table').map((o) => ({ name: o.name, columns: tableColumns([o.sql], o.name) }));
   const text = run(log.join('\n') + '\n' + tables.map((t) => dumpQuery(t.name, t.columns)).join('\n'));
   const lines = text.split('\n');
   assert.ok(!lines.slice(0, log.length).some((l) => l.startsWith('error')), lines.slice(0, log.length).join('\n'));
-  return splitStatements(dumpScript(s.objects, tables, readDump(lines.slice(log.length).join('\n'), tables), s.user).join('\n'));
+  return splitStatements(dumpScript(s.objects, tables, readDump(lines.slice(log.length).join('\n'), tables), s.user, batch).join('\n'));
 }
 
 // every example on every build given: no errors, and every build prints the same
@@ -82,7 +88,9 @@ for (const path of builds) {
       test(`${path}: ${ds.id} / ${ex.title}`, () => {
         const statements = [...setup, ...splitStatements(ex.sql)];
         const results = parseResults(run(statements.join('\n')), statements);
-        results.forEach((r, i) => assert.notEqual(r.kind, 'error', `${statements[i]}\n-> ${r.error}`));
+        // errors only where the example shows one on purpose
+        results.slice(0, setup.length).forEach((r, i) => assert.notEqual(r.kind, 'error', `${statements[i]}\n-> ${r.error}`));
+        assert.deepEqual(results.slice(setup.length).filter((r) => r.kind === 'error').map((r) => r.error), ex.errors || [], ex.title);
         const key = `${ds.id}/${ex.title}`;
         const text = JSON.stringify(results.slice(setup.length).map((r) => r.kind === 'table' ? { ...r, rows: [...r.rows].map(String).sort() } : r));
         if (outputs[key]) assert.equal(text, outputs[key], 'differs from the first build');
@@ -91,6 +99,9 @@ for (const path of builds) {
     }
   }
   test(`${path}: short script of a session`, () => {
+    // one row per INSERT: owners refers to itself, and row 1 now refers to row 3
+    const one = shortOf(run, LOG, 1);
+    assert.equal(run([...one, ...PROBE].join('\n')).split('\n').slice(one.length).join('\n'), run([...LOG, ...PROBE].join('\n')).split('\n').slice(LOG.length).join('\n'));
     const short = shortOf(run, LOG);
     assert.equal(short.filter((x) => /^\s*(--[^\n]*\s*)*CREATE TABLE pets/.test(x)).length, 1);
     assert.equal(run([...short, ...PROBE].join('\n')).split('\n').slice(short.length).join('\n'), run([...LOG, ...PROBE].join('\n')).split('\n').slice(LOG.length).join('\n'));

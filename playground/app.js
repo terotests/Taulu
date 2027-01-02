@@ -167,7 +167,7 @@ function renderTables() {
   for (const t of state.base.tables) {
     const name = el('span', { class: 'tname' + (t.view ? ' view' : ''), title: 'Show rows', onclick: (e) => { e.preventDefault(); setSql(`SELECT * FROM ${t.name} LIMIT 100;`); run(); } }, t.name);
     const list = el('ul');
-    for (const c of t.columns || []) list.append(el('li', {}, c.name, el('span', { class: 't' }, c.type.toLowerCase()), c.key ? el('span', { class: 'badge', title: 'has an index' }, c.key) : null));
+    for (const c of t.columns || []) list.append(el('li', {}, c.name, el('span', { class: 't' }, c.type.toLowerCase()), c.key ? el('span', { class: 'badge', title: c.key === 'FK' ? 'refers to another table' : 'has an index' }, c.key) : null));
     box.append(el('details', { class: 'table' }, el('summary', {}, name, t.view ? el('span', { class: 't' }, 'view') : null, el('span', { class: 'n' }, Number(t.count).toLocaleString('en') + ' rows')), t.view ? null : list));
   }
 }

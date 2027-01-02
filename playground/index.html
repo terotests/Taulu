@@ -124,7 +124,7 @@ a { color: var(--accent); }
     <p class="note">Changes to the data stay in this browser. The engine starts from an empty database on
       every run, so the page keeps the database as a script (tables, rows, indexes, views) and runs it
       first: that is the "rebuild" time. Save .sql gives that script.</p>
-    <p class="note">The engine has 32-bit integers and text. A CSV column with decimals becomes an integer
+    <p class="note">The engine has 64-bit integers and text. A CSV column with decimals becomes an integer
       column scaled by a power of ten, named <code>…_x100</code> for two decimals.</p>
     <p class="note"><a href="https://github.com/terotests/taulu/blob/main/docs/SPEC.md">What SQL it understands</a> ·
       <a href="https://github.com/terotests/taulu/blob/main/docs/WASM.md">WebAssembly builds</a></p>

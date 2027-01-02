@@ -42,8 +42,11 @@ function shop() {
   }
   return [
     'CREATE TABLE customers (id INT PRIMARY KEY, name TEXT NOT NULL, city TEXT, email TEXT UNIQUE, ref INT);',
-    'CREATE TABLE products (id INT PRIMARY KEY, name TEXT NOT NULL, category TEXT, price_cents INT);',
-    'CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT, product_id INT, qty INT, day INT);',
+    'CREATE TABLE products (id INT PRIMARY KEY, name TEXT NOT NULL, category TEXT, price_cents INT CHECK (price_cents >= 0));',
+    `CREATE TABLE orders (id INT PRIMARY KEY,
+  customer_id INT REFERENCES customers ON DELETE CASCADE,
+  product_id INT REFERENCES products,
+  qty INT CHECK (qty > 0), day INT CHECK (day BETWEEN 1 AND 366));`,
     ...inserts('customers', customers), ...inserts('products', products), ...inserts('orders', orders),
     `CREATE VIEW sales AS
   SELECT o.id, o.day, (o.day - 1) * 12 / 365 + 1 AS month, c.city, p.category, p.name AS product,
@@ -82,7 +85,7 @@ function company() {
     [17, 'Venla', 'Seller', 4], [18, 'Toivo', 'Sales intern', 15],
   ];
   return [
-    'CREATE TABLE staff (id INT PRIMARY KEY, name TEXT NOT NULL, title TEXT, boss INT);',
+    'CREATE TABLE staff (id INT PRIMARY KEY, name TEXT NOT NULL, title TEXT, boss INT REFERENCES staff ON DELETE SET NULL);',
     ...inserts('staff', people.map(([id, n, t, b]) => [id, q(n), q(t), b])),
   ];
 }
@@ -90,7 +93,7 @@ function company() {
 export const DATASETS = [
   {
     id: 'shop', title: 'Web shop', make: shop,
-    about: '2,000 customers, 28 products and 20,000 orders of one year, and a view <code>sales</code> that joins them.',
+    about: '2,000 customers, 28 products and 20,000 orders of one year, and a view <code>sales</code> that joins them. Orders refer to their customer and product by foreign keys.',
     queries: [
       { title: 'Sales by city', sql: `-- The view joins orders to customers and products on their keys.
 SELECT city, SUM(cents) / 100 AS euros, COUNT(*) AS orders
@@ -160,6 +163,18 @@ UPDATE products SET price_cents = price_cents * 110 / 100 WHERE category = 'Toys
 SELECT name, price_cents FROM products WHERE category = 'Toys';
 ROLLBACK;
 SELECT name, price_cents FROM products WHERE category = 'Toys';` },
+      { title: 'Keys and checks', errors: ['constraint', 'constraint', 'constraint'], sql: `-- orders.customer_id REFERENCES customers, and orders.qty has CHECK (qty > 0).
+-- A statement that breaks one fails whole and changes nothing.
+INSERT INTO orders VALUES (20001, 99999, 1, 1, 10);   -- no customer 99999
+INSERT INTO orders VALUES (20001, 1, 1, 0, 10);       -- qty 0
+DELETE FROM products WHERE id = 1;                    -- ordered, no ON DELETE action
+
+-- ON DELETE CASCADE: deleting a customer deletes their orders too.
+BEGIN;
+SELECT COUNT(*) AS orders_of_1 FROM orders WHERE customer_id = 1;
+DELETE FROM customers WHERE id = 1;
+SELECT COUNT(*) AS orders_of_1 FROM orders WHERE customer_id = 1;
+ROLLBACK;` },
     ],
   },
   {
@@ -199,7 +214,7 @@ FROM readings GROUP BY city ORDER BY mm DESC;` },
   },
   {
     id: 'company', title: 'Org chart', make: company,
-    about: 'Eighteen people and their bosses: a tree for <code>WITH RECURSIVE</code>.',
+    about: 'Eighteen people and their bosses: a tree for <code>WITH RECURSIVE</code>, held together by a foreign key to the same table.',
     queries: [
       { title: 'Everyone under the CTO', sql: `WITH RECURSIVE team(id, name, title, depth) AS (
   SELECT id, name, title, 0 FROM staff WHERE title = 'CTO'
@@ -230,6 +245,24 @@ WITH RECURSIVE fib(n, a, b) AS (
   SELECT n + 1, b, a + b FROM fib
 )
 SELECT n, a AS fibonacci FROM fib LIMIT 20;` },
+      { title: 'Big numbers', errors: ['overflow', 'overflow'], sql: `-- INT is a 64-bit integer, exact in every build, also in JavaScript.
+WITH RECURSIVE fib(n, a, b) AS (
+  SELECT 1, 0, 1
+  UNION ALL
+  SELECT n + 1, b, a + b FROM fib WHERE n < 92
+)
+SELECT n, a AS fibonacci FROM fib WHERE n > 85;
+
+-- Past 9223372036854775807 there is no right answer, so the statement fails.
+SELECT 9223372036854775807 + 1 AS too_big;
+SELECT 9223372036854775808 AS too_big;
+SELECT -9223372036854775808 AS smallest;` },
+      { title: 'Someone leaves', sql: `-- staff.boss REFERENCES staff ON DELETE SET NULL: when a boss leaves,
+-- the people under them have no boss until someone is named.
+BEGIN;
+DELETE FROM staff WHERE name = 'Ella';
+SELECT name, title, boss FROM staff WHERE boss IS NULL ORDER BY id;
+ROLLBACK;` },
     ],
   },
   {

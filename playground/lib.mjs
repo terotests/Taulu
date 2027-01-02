@@ -103,7 +103,8 @@ export function tableColumns(statements, table) {
       if (c === ')') depth--;
       if (c === ',' && depth === 0) {
         const w = part.trim().split(/\s+/);
-        if (w[0]) cols.push({ name: w[0].toLowerCase(), type: (w[1] || '').toUpperCase(), key: /PRIMARY\s+KEY/i.test(part) ? 'PK' : /UNIQUE/i.test(part) ? 'UNIQUE' : '' });
+        // CHECK (...) and FOREIGN KEY (...) items of the list are constraints, not columns
+        if (w[0] && !/^(CHECK|FOREIGN)\b/i.test(w[0])) cols.push({ name: w[0].toLowerCase(), type: (w[1] || '').toUpperCase(), key: /PRIMARY\s+KEY/i.test(part) ? 'PK' : /UNIQUE/i.test(part) ? 'UNIQUE' : /REFERENCES/i.test(part) ? 'FK' : '' });
         part = '';
       } else part += c;
     }
@@ -323,8 +324,13 @@ export function dumpScript(objects, tables, rows, user, batch = 500) {
     const k = o.kind === 'table' ? tables.findIndex((t) => t.name === o.name) : -1;
     if (k < 0) continue;
     const cols = tables[k].columns.map((c) => c.name).join(', ');
-    for (let i = 0; i < rows[k].length; i += batch) {
-      out.push(`INSERT INTO ${o.name} (${cols}) VALUES\n${rows[k].slice(i, i + batch).map((r) => `(${r.join(', ')})`).join(',\n')};`);
+    // A table that refers to itself gets its rows in one INSERT: a row may refer to one read
+    // back after it, and foreign keys are judged at the end of each statement. Other tables
+    // refer only to tables made before them, whose rows are already in.
+    const self = new RegExp(`REFERENCES\\s+${o.name}\\b`, 'i').test(stripComments(o.sql));
+    const step = self ? Math.max(rows[k].length, 1) : batch;
+    for (let i = 0; i < rows[k].length; i += step) {
+      out.push(`INSERT INTO ${o.name} (${cols}) VALUES\n${rows[k].slice(i, i + step).map((r) => `(${r.join(', ')})`).join(',\n')};`);
     }
   }
   if (user !== 'admin') out.push(`SET USER ${user};`);

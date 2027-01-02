@@ -176,8 +176,10 @@ the engines can be compared on the same query. Blood is not there, as its toolch
 
 The engine starts from an empty database on every call, so the page keeps a script that makes the
 database as it is now (in the browser's local storage): the CREATE statements still in force and the
-rows of each table, read back with `LENGTH` so that any text survives. It runs that script before each query, and the time of that is
-shown. `playground/build.sh` builds the site into `out/site`, and `.github/workflows/pages.yml` publishes
+rows of each table, read back with `LENGTH` so that any text survives. A table that refers to itself gets
+its rows in one INSERT, because foreign keys are judged at the end of each statement. It runs that script
+before each query, and the time of that is shown. The examples also show foreign keys, CHECK and 64-bit
+integers. `playground/build.sh` builds the site into `out/site`, and `.github/workflows/pages.yml` publishes
 it from `main`. `node playground/test.mjs <taulu.wasm>...` runs every example on the given builds and
 checks that they agree.
 
