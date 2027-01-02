@@ -29,7 +29,36 @@ class SyncTest {
     t.equal(name SyncTest.tried("alice" payload) expected)
   }
 
+  ; What trying ops as admin gives on a server with
+  ; p (id INT PRIMARY KEY) (1) (2) and
+  ; c (id INT PRIMARY KEY, pid INT REFERENCES p ON DELETE CASCADE, n INT CHECK (n > 0)) (1, 1, 5),
+  ; and then the rows of c.
+  sfn keyed:string (payload:string) {
+    def en:Engine (new Engine)
+    def out:string (en.script("CREATE TABLE p (id INT PRIMARY KEY); CREATE TABLE c (id INT PRIMARY KEY, pid INT REFERENCES p ON DELETE CASCADE, n INT CHECK (n > 0)); INSERT INTO p VALUES (1), (2); INSERT INTO c VALUES (1, 1, 5)"))
+    def d:Database (SyncTest.db(en))
+    def cat:Catalog (unwrap d.cat)
+    def b:Binder (new Binder(cat))
+    def e:Entry (cat.find("c"))
+    def c:Table (unwrap e.table)
+    d.checks.put("c" b.checks(c))
+    def reason:string (Sync.try(d "admin" Journal.ops(payload 0 (strlen payload))))
+    if (reason != "") {
+      if (SyncTest.rows(d "c") != "1,1,5") { return "c changed" }
+      return reason
+    }
+    return ("ok " + SyncTest.rows(d "p") + " " + SyncTest.rows(d "c"))
+  }
+  sfn constraints:void (t:Check) {
+    t.equal("a row without its parent is rejected with constraint" SyncTest.keyed("+ c I2 I9 I5\n") "constraint")
+    t.equal("a row that breaks a CHECK is rejected with constraint" SyncTest.keyed("+ c I2 I2 I0\n") "constraint")
+    t.equal("removing a parent that a row refers to is rejected with constraint" SyncTest.keyed("- p I1\n") "constraint")
+    t.equal("the actions are in the ops: the rows they removed go too" SyncTest.keyed("- p I1\n- c I1 I1 I5\n") "ok 2 ")
+    t.equal("the keys are judged at the end of the transaction" SyncTest.keyed("+ c I2 I3 I1\n+ p I3\n") "ok 1;2;3 1,1,5;2,3,1")
+  }
+
   sfn all:void (t:Check) {
+    SyncTest.constraints(t)
     SyncTest.trying(t)
     SyncTest.snapshots(t)
     SyncTest.pushing(t)

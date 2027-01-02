@@ -110,14 +110,14 @@ pub fn row_op(kind: int, table: &str, row: &Row) -> string {
     out
 }
 
-/// What a statement did to a table: the rows it removed, then the rows it added.
-pub fn row_ops(table: &str, changes: &Changes) -> string {
+/// What a statement did to the tables: the rows it removed, then the rows it added.
+pub fn row_ops(cat: &Catalog, changes: &Changes) -> string {
     let mut out = String::new();
-    for r in changes.removed.iter() {
-        out.push_str(&row_op(REMOVE, table, r));
+    for i in 0..changes.removed.len() {
+        out.push_str(&row_op(REMOVE, &cat.tables[changes.removed_from[i] as usize].name, &changes.removed[i]));
     }
-    for r in changes.added.iter() {
-        out.push_str(&row_op(ADD, table, r));
+    for i in 0..changes.added.len() {
+        out.push_str(&row_op(ADD, &cat.tables[changes.added_to[i] as usize].name, &changes.added[i]));
     }
     out
 }

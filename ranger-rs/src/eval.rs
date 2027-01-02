@@ -280,6 +280,18 @@ impl Ctx {
         value::row(out)
     }
 
+    /// Does the row keep every CHECK condition? One that is NULL is kept;
+    /// after an overflow the caller sees `failed`.
+    pub fn keeps(&mut self, cat: &Catalog, checks: &Vec<PExpr>, row: &Row) -> bool {
+        for c in checks.iter() {
+            let v = self.eval(cat, c, row);
+            if value::is_false(&v) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Does the row pass every condition?
     pub fn passes(&mut self, cat: &Catalog, conds: &Vec<PExpr>, row: &Row) -> bool {
         for c in conds.iter() {

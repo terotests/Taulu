@@ -116,6 +116,7 @@ class ParserTest {
   }
 
   sfn all:void (t:Check) {
+    ParserTest.round8(t)
     ParserTest.round7(t)
     ParserTest.round4(t)
     ParserTest.round5(t)
@@ -453,5 +454,64 @@ class ParserTest {
     ParserTest.bad(t "DROP INDEX of two names" "DROP INDEX a b;")
     ParserTest.bad(t "INDEX as a table name" "CREATE TABLE index (a INT);")
     ParserTest.bad(t "INDEX as a column name" "SELECT index FROM t;")
+  }
+
+  ; The foreign keys of CREATE TABLE: "cols>parent(pcols)onDelete/onUpdate", and its checks.
+  sfn foreign:string (sql:string) {
+    def st:Stmt (ParserTest.parse(sql))
+    if (st.kind != SK.CreateTable) { return "not CREATE TABLE" }
+    def out:[string]
+    for st.foreign fd:ForeignDef i {
+      push out ((join fd.cols ",") + ">" + fd.parent + "(" + (join fd.pcols ",") + ")" + (to_string fd.onDelete) + "/" + (to_string fd.onUpdate))
+    }
+    return (join out " ")
+  }
+  sfn checks:string (sql:string) {
+    def st:Stmt (ParserTest.parse(sql))
+    if (st.kind != SK.CreateTable) { return "not CREATE TABLE" }
+    def out:[string]
+    for st.checks e:Expr i {
+      push out (ParserTest.show(e))
+    }
+    def cols:[string]
+    for st.defs d:ColDef j {
+      push cols d.name
+    }
+    return ((join out " ") + " cols " + (join cols ","))
+  }
+
+  sfn round8:void (t:Check) {
+    t.equal("a column CHECK is a condition of the table" ParserTest.checks("CREATE TABLE t (a INT CHECK (a > b), b INT)") "(a>b) cols a,b")
+    t.equal("a table CHECK may stand between and after the columns" ParserTest.checks("CREATE TABLE t (a INT, CHECK (a > 0), b INT, CHECK (b < 1))") "(a>0) (b<1) cols a,b")
+    t.equal("CHECK goes with the other column constraints in any order" ParserTest.checks("CREATE TABLE t (a INT NOT NULL CHECK (a <> 1) UNIQUE CHECK (t.a <> 2) DEFAULT 3)") "(a<>1) (t.a<>2) cols a")
+    t.equal("REFERENCES without columns means the primary key" ParserTest.foreign("CREATE TABLE t (a INT REFERENCES p)") "a>p()0/0")
+    t.equal("REFERENCES with a column" ParserTest.foreign("CREATE TABLE t (a INT NOT NULL REFERENCES P (X) UNIQUE)") "a>p(x)0/0")
+    t.equal("FOREIGN KEY is a table constraint with columns in order" ParserTest.foreign("CREATE TABLE t (a INT, b TEXT, FOREIGN KEY (b, a) REFERENCES p (y, x))") "b,a>p(y,x)0/0")
+    t.equal("ON DELETE and ON UPDATE come in either order" ParserTest.foreign("CREATE TABLE t (a INT REFERENCES p ON UPDATE SET NULL ON DELETE CASCADE)") "a>p()2/3")
+    t.equal("every action is read" ParserTest.foreign("CREATE TABLE t (a INT REFERENCES p ON DELETE RESTRICT ON UPDATE NO ACTION, b INT REFERENCES p ON DELETE SET NULL ON UPDATE CASCADE)") "a>p()1/0 b>p()3/2")
+    t.equal("a table may refer to itself" ParserTest.foreign("CREATE TABLE t (id INT PRIMARY KEY, up INT REFERENCES t)") "up>t()0/0")
+    ParserTest.bad(t "ON DELETE twice" "CREATE TABLE t (a INT REFERENCES p ON DELETE CASCADE ON DELETE RESTRICT);")
+    ParserTest.bad(t "ON UPDATE twice" "CREATE TABLE t (a INT REFERENCES p ON UPDATE CASCADE ON UPDATE CASCADE);")
+    ParserTest.bad(t "an unknown action" "CREATE TABLE t (a INT REFERENCES p ON DELETE NOTHING);")
+    ParserTest.bad(t "NO without ACTION" "CREATE TABLE t (a INT REFERENCES p ON DELETE NO);")
+    ParserTest.bad(t "SET without NULL" "CREATE TABLE t (a INT REFERENCES p ON DELETE SET);")
+    ParserTest.bad(t "ON without DELETE or UPDATE" "CREATE TABLE t (a INT REFERENCES p ON INSERT CASCADE);")
+    ParserTest.bad(t "FOREIGN without KEY" "CREATE TABLE t (a INT, FOREIGN (a) REFERENCES p);")
+    ParserTest.bad(t "FOREIGN KEY without columns" "CREATE TABLE t (a INT, FOREIGN KEY REFERENCES p);")
+    ParserTest.bad(t "FOREIGN KEY without REFERENCES" "CREATE TABLE t (a INT, FOREIGN KEY (a) p);")
+    ParserTest.bad(t "REFERENCES with an empty column list" "CREATE TABLE t (a INT REFERENCES p ());")
+    ParserTest.bad(t "CHECK without parentheses" "CREATE TABLE t (a INT CHECK a > 0);")
+    ParserTest.bad(t "CHECK with a subquery" "CREATE TABLE t (a INT CHECK (a IN (SELECT 1)));")
+    ParserTest.bad(t "CHECK with EXISTS" "CREATE TABLE t (a INT, CHECK (EXISTS (SELECT 1)));")
+    ParserTest.bad(t "a table of constraints only" "CREATE TABLE t (CHECK (1));")
+    ParserTest.bad(t "CHECK as a column name" "CREATE TABLE t (check INT);")
+    ParserTest.bad(t "KEY as a column name" "CREATE TABLE t (key INT);")
+    ParserTest.bad(t "CASCADE as a table name" "CREATE TABLE cascade (a INT);")
+    ParserTest.bad(t "ACTION as a column name" "SELECT action FROM t;")
+    ParserTest.bad(t "NO as a column name" "SELECT no FROM t;")
+    ParserTest.bad(t "RESTRICT as an alias" "SELECT 1 restrict;")
+    ParserTest.bad(t "REFERENCES as a table name" "SELECT 1 FROM references;")
+    ParserTest.bad(t "FOREIGN as a table name" "DROP TABLE foreign;")
+    t.equal("a CHECK nested too deep is a syntax error" ParserTest.problem(("CREATE TABLE t (a INT CHECK (" + ParserTest.nested("(" "a" ")" 600) + "))")) "syntax")
   }
 }

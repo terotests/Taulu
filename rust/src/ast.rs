@@ -39,7 +39,8 @@ impl Type {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Statement {
-    CreateTable { name: String, columns: Vec<ColumnDef> },
+    /// The CHECKs and foreign keys of the columns are with those of the table.
+    CreateTable { name: String, columns: Vec<ColumnDef>, checks: Vec<Expr>, foreign: Vec<ForeignKey> },
     DropTable(String),
     CreateView { name: String, columns: Option<Vec<String>>, query: Rc<Query> },
     DropView(String),
@@ -91,6 +92,27 @@ pub struct ColumnDef {
     pub unique: bool,
     /// The literal and whether a `-` stands before it.
     pub default: Option<(Value, bool)>,
+}
+
+/// What becomes of the child rows of a parent row that is deleted or gets another key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Action {
+    #[default]
+    NoAction,
+    Restrict,
+    Cascade,
+    SetNull,
+}
+
+/// `FOREIGN KEY (columns) REFERENCES parent [(parent_columns)] [ON DELETE a] [ON UPDATE a]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForeignKey {
+    pub columns: Vec<String>,
+    pub parent: String,
+    /// None is the parent's PRIMARY KEY.
+    pub parent_columns: Option<Vec<String>>,
+    pub on_delete: Action,
+    pub on_update: Action,
 }
 
 #[derive(Clone, Debug, PartialEq)]

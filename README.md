@@ -17,7 +17,8 @@ with example data, charts and CSV import, running the WebAssembly builds ([playg
 The full description is [docs/SPEC.md](docs/SPEC.md). In short:
 
 - **Tables:** `CREATE TABLE`, `DROP TABLE`, types `INT` and `TEXT`, NULL,
-  `PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `DEFAULT`
+  `PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `DEFAULT`, `CHECK`, and foreign keys with `ON DELETE` /
+  `ON UPDATE` `CASCADE`, `SET NULL`, `RESTRICT` and `NO ACTION`
 - **Indexes:** `CREATE [UNIQUE] INDEX` on one or more columns, `DROP INDEX`; `WHERE c = value`,
   correlated subqueries, UPDATE and DELETE find rows through them. A correlated lookup on a column
   without an index builds a temporary hash once per statement

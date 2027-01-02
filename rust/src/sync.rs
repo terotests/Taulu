@@ -139,19 +139,31 @@ impl Server {
         Ok((outcomes, written))
     }
 
-    /// Makes the changes of a transaction, or none when one of them fails.
+    /// Makes the changes of a transaction, or none when one of them fails. The
+    /// foreign keys are judged after the last change, on all it changed.
     fn transaction(&mut self, changes: &[Op]) -> Result<Outcome, Error> {
         self.catalog.begin()?;
+        let (mut added, mut removed) = (Vec::new(), Vec::new());
         for change in changes {
             let tried = match change {
-                Op::Remove(table, row) => self.remove(table, row),
-                Op::Add(table, row) => self.add(table, row),
+                Op::Remove(table, row) => {
+                    removed.push((table.clone(), row.clone()));
+                    self.remove(table, row)
+                }
+                Op::Add(table, row) => {
+                    added.push((table.clone(), row.clone()));
+                    self.add(table, row)
+                }
                 _ => Ok(()),
             };
             if let Err(reason) = tried {
                 self.catalog.rollback()?;
                 return Ok(Some(reason.to_string()));
             }
+        }
+        if self.catalog.check_references(&added, &removed).is_err() {
+            self.catalog.rollback()?;
+            return Ok(Some("constraint".to_string()));
         }
         self.catalog.commit()?;
         Ok(None)
@@ -168,6 +180,7 @@ impl Server {
     fn add(&mut self, table: &str, row: &Row) -> Result<(), &'static str> {
         self.check_shape(table, row)?;
         self.check_policy(table, row)?;
+        security::check_constraints(&self.catalog, table, row).map_err(|_| "constraint")?;
         self.catalog.insert(table, vec![row.clone()]).map(|_| ()).map_err(|_| "constraint")
     }
 

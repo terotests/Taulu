@@ -1,7 +1,7 @@
 //! `ast` to `plan`: names, types, grouping; every error found before running.
 
 use crate::ast::{self, Agg, BinOp, Func, SetOp, Type, WinFunc};
-use crate::catalog::{Catalog, Column, Relation, View};
+use crate::catalog::{Catalog, Column, Constraints, ForeignKey, Relation, View};
 use crate::plan::*;
 use crate::security;
 use crate::value::{position, Error, Value};
@@ -123,6 +123,89 @@ pub fn bind_columns(columns: &[ast::ColumnDef]) -> Bound<Vec<Column>> {
             })
         })
         .collect()
+}
+
+/// Checks a CREATE TABLE and gives its columns and constraints: `table` when the
+/// name is taken; then the errors of the CHECKs, as in a WHERE over the table (a
+/// subquery is `syntax`); then those of the foreign keys, all of one kind before the
+/// next: `table` for a parent that is none, `column` for columns that do not fit,
+/// `type` for a child column of another type than its parent column, `constraint`
+/// when the parent columns are not a key of the parent.
+pub fn bind_table(
+    catalog: &Catalog,
+    name: &str,
+    defs: &[ast::ColumnDef],
+    checks: &[ast::Expr],
+    foreign: &[ast::ForeignKey],
+) -> Bound<(Vec<Column>, Constraints)> {
+    if catalog.is_taken(name) {
+        return Err(Error::Table);
+    }
+    let columns = bind_columns(defs)?;
+    let primary = defs.iter().position(|c| c.primary);
+    let mut constraints = Constraints { primary, checks: Vec::new(), foreign: Vec::new() };
+    for check in checks {
+        if check.has_query() {
+            return Err(Error::Syntax);
+        }
+        let mut binder = Binder::new(catalog);
+        let visible = columns.iter().map(|c| (c.name.clone(), c.ty)).collect();
+        binder.scopes.push(Scope { sources: vec![Visible { name: name.to_string(), columns: visible }], ..Scope::default() });
+        constraints.checks.push(Rc::new(binder.typed(check, Type::Int)?));
+    }
+    // The parent of each key: its columns and PRIMARY KEY, or the table being made.
+    let mut parents = Vec::new();
+    for key in foreign {
+        parents.push(match catalog.relation(&key.parent) {
+            _ if key.parent == name => None,
+            Some(Relation::Table(_)) => Some(catalog.writable(&key.parent)?),
+            _ => return Err(Error::Table),
+        });
+    }
+    fn parent_columns<'t>(
+        parent: Option<&'t crate::catalog::Table>,
+        own: &'t [Column],
+        primary: Option<usize>,
+    ) -> (&'t [Column], Option<usize>) {
+        match parent {
+            Some(table) => (&table.columns[..], table.constraints.primary),
+            None => (own, primary),
+        }
+    }
+    for (key, parent) in foreign.iter().zip(&parents) {
+        let (of_parent, parent_primary) = parent_columns(*parent, &columns, primary);
+        let child = places(&columns, key.columns.iter())?;
+        let referred = match &key.parent_columns {
+            Some(names) => places(of_parent, names.iter())?,
+            None => vec![parent_primary.ok_or(Error::Column)?],
+        };
+        if child.len() != referred.len() {
+            return Err(Error::Column);
+        }
+        constraints.foreign.push(ForeignKey {
+            columns: child,
+            parent: key.parent.clone(),
+            parent_columns: referred,
+            on_delete: key.on_delete,
+            on_update: key.on_update,
+        });
+    }
+    for (key, parent) in constraints.foreign.iter().zip(&parents) {
+        let (of_parent, _) = parent_columns(*parent, &columns, primary);
+        if key.columns.iter().zip(&key.parent_columns).any(|(&c, &p)| columns[c].ty != of_parent[p].ty) {
+            return Err(Error::Type);
+        }
+    }
+    for (key, parent) in constraints.foreign.iter().zip(&parents) {
+        let is_key = match parent {
+            Some(table) => table.is_key(&key.parent_columns),
+            None => key.parent_columns.len() == 1 && columns[key.parent_columns[0]].unique,
+        };
+        if !is_key {
+            return Err(Error::Constraint);
+        }
+    }
+    Ok((columns, constraints))
 }
 
 pub fn bind_insert(

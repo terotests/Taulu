@@ -734,3 +734,65 @@ pub fn bind_index(db: Catalog, name: str, table: str, cols: Vec<str>) -> (u32, V
     }
     (id, out)
 }
+
+/// A condition over the columns `cols` of the table `name` alone, as CHECK and CREATE POLICY have:
+/// INT, without aggregates or window functions. A subquery is found before, by the caller.
+pub fn bind_row_cond(db: Catalog, name: str, cols: Vec<ColInfo>, cond: Ex) -> Expr fails { SqlError } {
+    let b = Binder.new()
+    let scope = Scope.new()
+    for _ in cols { scope.used.push(false) }
+    scope.sources.push(ScopeSource { name: name.clone(), offset: 0, cols: cols.clone() })
+    b.scopes.push(move scope)
+    bind_typed(mut b, db, cond, .Int)?
+}
+
+priv fn col_at(cols: Vec<ColumnDef>, name: str) -> Option<u64> { cols.find_index { c => c.name == name } }
+
+/// The places of `names` among `cols`; `column` for one that is not there or is named twice.
+priv fn col_places(cols: Vec<ColumnDef>, names: Vec<str>) -> Vec<u32> fails { SqlError } {
+    let out: Vec<u32> = []
+    for n in names {
+        let .Some(i) = col_at(cols, n) else { fail bad(.Column) }
+        if out.contains(i.to_u32()) { fail bad(.Column) }
+        out.push(i.to_u32())
+    }
+    out
+}
+
+/// The CHECK conditions and foreign keys of `CREATE TABLE name (cols ...)`, checked before the
+/// table is made: the conditions, then the foreign keys with `table`, `column`, `type` and
+/// `constraint` in this order, the first kind that any of them has. A foreign key to `name` is one
+/// to the table being made, which gets the number `db.tables.len()`.
+pub fn bind_constraints(db: Catalog, name: str, cols: Vec<ColumnDef>, checks: Vec<Ex>, keys: Vec<ForeignKey>) -> Vec<Reference> fails { SqlError } {
+    let infos = cols.map { c => ColInfo { name: c.name.clone(), ty: c.ty } }
+    for cond in checks {
+        if has_subquery(cond) { fail bad(.Syntax) }
+        let _ = bind_row_cond(db, name, infos, cond)?
+    }
+    let parents: Vec<u32> = []
+    for k in keys { parents.push(if k.parent == name { db.tables.len().to_u32() } else { db.table_id(k.parent)? }) }
+    let out: Vec<Reference> = []
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let own = col_places(cols, k.cols)?
+        let theirs = if parents[i].to_u64() == db.tables.len() { cols.clone() } else { db.tables[parents[i]].cols.clone() }
+        let places: Vec<u32> = []
+        if k.parent_cols.is_empty() {
+            let .Some(pk) = theirs.find_index({ c => c.primary }) else { fail bad(.Column) }
+            places.push(pk.to_u32())
+        } else {
+            places = col_places(theirs, k.parent_cols)?
+        }
+        if places.len() != own.len() { fail bad(.Column) }
+        out.push(Reference { cols: own, parent: parents[i], parent_cols: places, on_delete: k.on_delete, on_update: k.on_update })
+    }
+    for r in out {
+        let theirs = if r.parent.to_u64() == db.tables.len() { cols } else { db.tables[r.parent].cols }
+        for j in 0..r.cols.len() { need_type(cols[r.cols[j]].ty, theirs[r.parent_cols[j]].ty)? }
+    }
+    for r in out {
+        let unique = if r.parent.to_u64() == db.tables.len() { r.parent_cols.len() == 1 && cols[r.parent_cols[0]].unique } else { db.tables[r.parent].is_unique(r.parent_cols) }
+        if !unique { fail bad(.Constraint) }
+    }
+    out
+}

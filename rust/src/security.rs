@@ -3,7 +3,7 @@
 
 use crate::ast::Statement;
 use crate::catalog::{Catalog, ADMIN};
-use crate::eval::{passes, Env};
+use crate::eval::{check_row, passes, Env};
 use crate::plan::Guard;
 use crate::value::{Error, Row, Value};
 
@@ -55,6 +55,12 @@ pub fn allows(guard: &Guard, row: &Row, catalog: &Catalog) -> bool {
     let Some(conditions) = guard else { return true };
     let env = Env { rows: std::slice::from_ref(row), outer: None, catalog };
     conditions.iter().any(|cond| passes(cond, &env) == Ok(true))
+}
+
+/// `constraint` when a row that is added to the table breaks one of its CHECKs, as
+/// constraints see it: whoever the user is.
+pub fn check_constraints(catalog: &Catalog, table: &str, row: &Row) -> Result<(), Error> {
+    check_row(catalog.table(table)?, row, catalog)
 }
 
 /// `permission` when a new row does not pass the guard.

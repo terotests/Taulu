@@ -120,6 +120,12 @@ fn statement_tree(s: &Statement) -> string {
             for d in c.cols.iter() {
                 out.push_str(&format!(" {}:{:?}:{}:{}:{}", d.name, d.ty, d.not_null, d.unique, show(&d.default)));
             }
+            for e in c.checks.iter() {
+                out.push_str(&format!(" check {}", tree(e)));
+            }
+            for f in c.foreign.iter() {
+                out.push_str(&format!(" foreign [{}] {}[{}] {:?} {:?}", f.cols.join(","), f.parent, f.parent_cols.join(","), f.on_delete, f.on_update));
+            }
             out
         }
         Statement::DropTable(t) => format!("drop table {}", t),
@@ -392,6 +398,53 @@ fn create_table_parses_constraints_in_any_order() {
 #[test]
 fn two_primary_keys_are_a_syntax_error() {
     assert_eq!(st("CREATE TABLE t (a INT PRIMARY KEY, b INT PRIMARY KEY);"), "syntax");
+}
+
+// ---- CHECK and foreign keys
+
+#[test]
+fn a_check_is_a_column_or_a_table_constraint() {
+    assert_eq!(st("CREATE TABLE t (a INT CHECK (a > 0) NOT NULL, CHECK (a < b), b INT);"), "create t a:Int:true:false:NULL b:Int:false:false:NULL check (Gt a 0) check (Lt a b)");
+}
+
+#[test]
+fn a_column_reference_refers_with_that_column() {
+    assert_eq!(st("CREATE TABLE t (a INT REFERENCES p, b INT REFERENCES q (x));"), "create t a:Int:false:false:NULL b:Int:false:false:NULL foreign [a] p[] NoAction NoAction foreign [b] q[x] NoAction NoAction");
+}
+
+#[test]
+fn a_table_foreign_key_names_its_columns() {
+    assert_eq!(st("CREATE TABLE t (a INT, b INT, FOREIGN KEY (a, b) REFERENCES p (x, y));"), "create t a:Int:false:false:NULL b:Int:false:false:NULL foreign [a,b] p[x,y] NoAction NoAction");
+}
+
+#[test]
+fn on_delete_and_on_update_come_in_either_order() {
+    assert_eq!((st("CREATE TABLE t (a INT REFERENCES p ON DELETE CASCADE ON UPDATE SET NULL);"), st("CREATE TABLE t (a INT REFERENCES p ON UPDATE RESTRICT ON DELETE NO ACTION);")), ("create t a:Int:false:false:NULL foreign [a] p[] Cascade SetNull".to_string(), "create t a:Int:false:false:NULL foreign [a] p[] NoAction Restrict".to_string()));
+}
+
+#[test]
+fn an_on_clause_given_twice_is_a_syntax_error() {
+    assert_eq!((st("CREATE TABLE t (a INT REFERENCES p ON DELETE CASCADE ON DELETE CASCADE);"), st("CREATE TABLE t (a INT REFERENCES p ON UPDATE CASCADE ON UPDATE RESTRICT);")), ("syntax".to_string(), "syntax".to_string()));
+}
+
+#[test]
+fn an_unknown_action_is_a_syntax_error() {
+    assert_eq!((st("CREATE TABLE t (a INT REFERENCES p ON DELETE SET DEFAULT);"), st("CREATE TABLE t (a INT REFERENCES p ON DELETE NO);")), ("syntax".to_string(), "syntax".to_string()));
+}
+
+#[test]
+fn a_foreign_key_needs_its_columns_in_parentheses() {
+    assert_eq!((st("CREATE TABLE t (a INT, FOREIGN KEY a REFERENCES p);"), st("CREATE TABLE t (a INT, FOREIGN KEY () REFERENCES p);")), ("syntax".to_string(), "syntax".to_string()));
+}
+
+#[test]
+fn a_table_of_constraints_only_is_a_syntax_error() {
+    assert_eq!(st("CREATE TABLE t (CHECK (1));"), "syntax");
+}
+
+#[test]
+fn a_check_may_not_be_empty() {
+    assert_eq!(st("CREATE TABLE t (a INT CHECK ());"), "syntax");
 }
 
 #[test]

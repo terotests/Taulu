@@ -108,10 +108,50 @@ class Index {
   }
 }
 
+; A FOREIGN KEY or REFERENCES of a table: its columns `cols` refer to the columns
+; `pcols` of `parent`, in order, which are found there by their UNIQUE column
+; (`via` "") or by the UNIQUE index `via`. `rows` has the live rows of the table
+; by their key, kept like the indexes. The actions are those of ast.Actions.
+class ForeignKey {
+  def cols:[int]
+  def parent:string ""
+  def pcols:[int]
+  def via:string ""
+  def onDelete:int 0
+  def onUpdate:int 0
+  def rows:Index
+
+  ; The values of a row in some of its columns, in their order.
+  sfn pick:[Value] (vals:[Value] at:[int]) {
+    def out:[Value]
+    for at c:int i {
+      push out (itemAt vals c)
+    }
+    return out
+  }
+  ; Is one of the values NULL? Then a key refers to nothing.
+  sfn hasNull:boolean (vals:[Value]) {
+    def found:boolean false
+    for vals v:Value i {
+      if (v.kind == 0) { found = true }
+    }
+    return found
+  }
+}
+
+; A foreign key with the table it belongs to.
+class Reference {
+  def child:Table
+  def key:ForeignKey
+}
+
 class Table {
   def name:string ""
   ; CREATE TABLE as written
   def text:string ""
+  ; the CHECK conditions, bound when they are needed, and the foreign keys
+  def checks:[Expr]
+  def foreign:[ForeignKey]
   ; filled by the engine alone
   def system:boolean false
   def cols:[ColDef]
@@ -225,6 +265,10 @@ class Table {
     for indexes x:Index j {
       x.add(r)
     }
+    for foreign fk:ForeignKey k {
+      def fx:Index (unwrap fk.rows)
+      fx.add(r)
+    }
     if (!null? whole) {
       def w:Index (unwrap whole)
       w.add(r)
@@ -234,6 +278,10 @@ class Table {
   fn dropKeys:void (r:Row) {
     for indexes x:Index j {
       x.drop(r)
+    }
+    for foreign fk:ForeignKey k {
+      def fx:Index (unwrap fk.rows)
+      fx.drop(r)
     }
     if (!null? whole) {
       def w:Index (unwrap whole)
@@ -302,10 +350,57 @@ class Change {
   def earlier:[Row]
 }
 
+; One row that a statement, or a transaction pushed to a server, added or
+; changed, with its values before (none when it added it).
+class Edit {
+  def row:Row
+  def old:[Value]
+  def added:boolean false
+}
+
+; The rows of one table that it added or changed, each once.
+class Edits {
+  def table:Table
+  def list:[Edit]
+  def at:[string:boolean]
+}
+
+; Everything it changed, table by table in the order they were first changed,
+; to be judged together at its end.
+class Changes {
+  def tables:[Edits]
+  def at:[string:int]
+
+  fn of:Edits (t:Table) {
+    if (has at t.name) { return (itemAt tables (unwrap (get at t.name))) }
+    def e:Edits (new Edits)
+    e.table = t
+    set at t.name (array_length tables)
+    push tables e
+    return e
+  }
+  ; Before the row changes or dies, or after it was added.
+  fn touch:void (t:Table r:Row added:boolean) {
+    def e:Edits (this.of(t))
+    def id:string (to_string r.id)
+    if (has e.at id) { return }
+    set e.at id true
+    def ed:Edit (new Edit)
+    ed.row = r
+    ed.old = r.v
+    ed.added = added
+    push e.list ed
+  }
+}
+
 class Catalog {
   def entries:[string:Entry]
   def log:[Change]
   def inTransaction:boolean false
+  ; statements holding on to their changes to undo them, see hold
+  def holding:int 0
+  ; what the rows changed now are noted in
+  def watch@(optional):Changes
   ; how many things have been made
   def made:int 0
 
@@ -475,7 +570,30 @@ class Catalog {
   }
 
   fn record:void (ch:Change) {
-    if inTransaction { push log ch }
+    if (inTransaction || (holding > 0)) { push log ch }
+  }
+
+  ; A statement that may have to undo all it changes, in several tables: the
+  ; place in the log to go back to with undoTo, and letGo when it is done.
+  fn hold:int () {
+    holding = (holding + 1)
+    return (array_length log)
+  }
+  fn undoTo:void (mark:int) {
+    while ((array_length log) > mark) {
+      def ch:Change (itemAt log ((array_length log) - 1))
+      this.undo(ch)
+      removeLast log
+    }
+  }
+  fn letGo:void () {
+    holding = (holding - 1)
+    if ((false == inTransaction) && (holding == 0)) { this.commit() }
+  }
+  fn note:void (t:Table r:Row added:boolean) {
+    if (null? watch) { return }
+    def w:Changes (unwrap watch)
+    w.touch(t r added)
   }
 
   ; ---- rows; false = a constraint is violated and nothing has changed ----
@@ -499,6 +617,9 @@ class Catalog {
       push ch.added r
       i = (i + 1)
     }
+    for rows a:Row j {
+      this.note(t a true)
+    }
     this.record(ch)
     return true
   }
@@ -507,6 +628,7 @@ class Catalog {
     def ch:Change (new Change)
     ch.table = t
     for rows r:Row i {
+      this.note(t r false)
       r.live = false
       t.dropKeys(r)
       push ch.removed r
@@ -521,6 +643,7 @@ class Catalog {
     def ch:Change (new Change)
     ch.table = t
     for rows r:Row i {
+      this.note(t r false)
       def old:Row (new Row)
       old.v = r.v
       push ch.updated r
@@ -548,7 +671,7 @@ class Catalog {
   ; may bring them back.
   fn compact:void (t:Table) {
     def total:int (array_length t.rows)
-    if (inTransaction || ((total - t.liveRows) < (t.liveRows + 32))) { return }
+    if ((inTransaction || (holding > 0)) || ((total - t.liveRows) < (t.liveRows + 32))) { return }
     def kept:[Row]
     def fresh:[KeyIndex]
     for t.cols c:ColDef i {
@@ -562,6 +685,82 @@ class Catalog {
     for kept r2:Row j2 {
       t.addKeys(r2)
     }
+  }
+
+  ; ---- foreign keys ----
+
+  ; The foreign keys that refer to a table, its own included.
+  fn referring:[Reference] (name:string) {
+    def out:[Reference]
+    def all:[Table] (this.tables())
+    for all t:Table i {
+      for t.foreign fk:ForeignKey j {
+        if (fk.parent == name) {
+          def r:Reference (new Reference)
+          r.child = t
+          r.key = fk
+          push out r
+        }
+      }
+    }
+    return out
+  }
+
+  ; Does the parent have a live row with these values, one per column of the key?
+  fn hasParent:boolean (fk:ForeignKey vals:[Value]) {
+    def e:Entry (this.find(fk.parent))
+    if (null? e.table) { return false }
+    def p:Table (unwrap e.table)
+    if (fk.via == "") {
+      def hit@(optional):Row (p.lookup((itemAt fk.pcols 0) (itemAt vals 0)))
+      return (!null? hit)
+    }
+    def found:boolean false
+    for p.indexes x:Index i {
+      if (x.name == fk.via) {
+        ; the values in the order of the index's columns
+        def ordered:[Value]
+        for x.cols c:int j {
+          for fk.pcols pc:int k {
+            if (pc == c) { push ordered (itemAt vals k) }
+          }
+        }
+        if ((array_length (x.find(ordered))) > 0) { found = true }
+      }
+    }
+    return found
+  }
+
+  ; Do the foreign keys hold after the changes? Every row that was added or
+  ; changed has its parents, and no row refers to a key that a changed or
+  ; removed row had and no row has any more.
+  fn keysHold:boolean (ch:Changes) {
+    for ch.tables es:Edits i {
+      def t:Table (unwrap es.table)
+      def refs:[Reference] (this.referring(t.name))
+      for es.list ed:Edit j {
+        def r:Row (unwrap ed.row)
+        if r.live {
+          for t.foreign fk:ForeignKey k {
+            def key:[Value] (ForeignKey.pick(r.v fk.cols))
+            if ((false == ForeignKey.hasNull(key)) && (false == this.hasParent(fk key))) { return false }
+          }
+        }
+        if (false == ed.added) {
+          for refs ref:Reference k2 {
+            def fk2:ForeignKey (unwrap ref.key)
+            def old:[Value] (ForeignKey.pick(ed.old fk2.pcols))
+            def kept:boolean false
+            if r.live { kept = (Val.rowKey(old) == Val.rowKey(ForeignKey.pick(r.v fk2.pcols))) }
+            if ((false == kept) && (false == ForeignKey.hasNull(old))) {
+              def ix:Index (unwrap fk2.rows)
+              if (((array_length (ix.find(old))) > 0) && (false == this.hasParent(fk2 old))) { return false }
+            }
+          }
+        }
+      }
+    }
+    return true
   }
 
   ; ---- transactions ----

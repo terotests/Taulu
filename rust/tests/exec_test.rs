@@ -11,8 +11,9 @@ pub fn catalog(script: &str) -> Catalog {
     while let Some(statement) = parser.next_statement() {
         catalog.set_statement(parser.statement_text());
         match statement.unwrap() {
-            Statement::CreateTable { name, columns } => {
-                catalog.create_table(&name, binder::bind_columns(&columns).unwrap()).unwrap()
+            Statement::CreateTable { name, columns, checks, foreign } => {
+                let (columns, constraints) = binder::bind_table(&catalog, &name, &columns, &checks, &foreign).unwrap();
+                catalog.create_constrained(&name, columns, constraints).unwrap()
             }
             Statement::CreateView { name, columns, query } => {
                 catalog.create_view(&name, View { columns, query }).unwrap()

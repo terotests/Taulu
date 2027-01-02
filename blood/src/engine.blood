@@ -262,9 +262,12 @@ priv fn print_count(what: str, n: u64, mut out: std.bytes.Bytes) {
 /// Runs a CREATE or DROP. One that comes from a database file is not `checked` again.
 priv fn run_definition(s: Statement, mut db: Catalog, checked: bool) fails { SqlError } {
     match s {
-        .CreateTable { name, cols } => {
+        .CreateTable { name, cols, checks, keys } => {
             check_columns(cols)?
+            if db.entry(name).is_some() { fail SqlError { kind: .Table } }
+            let refs = bind_constraints(db, name, cols, checks, keys)?
             db.create_table(name, cols)?
+            db.constrain(db.tables.len().to_u32() - 1, checks, refs)
         }
         .CreateView { name, cols, q } => {
             // The tables it reads may have been dropped since it was written.
@@ -308,7 +311,18 @@ priv fn execute(s: Statement, mut db: Catalog, mut out: std.bytes.Bytes) fails {
             let fresh = inserted_rows(plan, b.common, mut db)?
             let n = fresh.len()
             check_rows(db, plan.table, fresh)?
-            db.insert_rows(plan.table, move fresh)?
+            check_constraints(db, plan.table, fresh)?
+            let touched: Vec<Touch> = []
+            if !db.tables[plan.table].refs.is_empty() {
+                for row in fresh { touched.push(Touch { table: plan.table, old: .None, new: .Some(row.clone()) }) }
+            }
+            let mark = db.mark()
+            let done = try {
+                db.insert_rows(plan.table, move fresh)?
+                enforce(mut db, move touched)?
+            }
+            db.settle(mark, done.is_err())
+            done?
             print_count("inserted ", n, mut out)
             return
         }
@@ -326,7 +340,18 @@ priv fn execute(s: Statement, mut db: Catalog, mut out: std.bytes.Bytes) fails {
             }
             let n = ids.len()
             check_rows(db, plan.table, fresh)?
-            db.update_rows(plan.table, move ids, move fresh)?
+            check_constraints(db, plan.table, fresh)?
+            let touched: Vec<Touch> = []
+            if involved(db, plan.table) {
+                for i in 0..n { touched.push(Touch { table: plan.table, old: .Some(db.tables[plan.table].rows[ids[i]].clone()), new: .Some(fresh[i].clone()) }) }
+            }
+            let mark = db.mark()
+            let done = try {
+                db.update_rows(plan.table, move ids, move fresh)?
+                enforce(mut db, move touched)?
+            }
+            db.settle(mark, done.is_err())
+            done?
             print_count("updated ", n, mut out)
             return
         }
@@ -335,7 +360,15 @@ priv fn execute(s: Statement, mut db: Catalog, mut out: std.bytes.Bytes) fails {
             let run = Run.new(b.common)
             run_temps(b.common.temps, mut db, mut run)
             let ids = matching_rows(plan.step, db, mut run)?
+            let touched: Vec<Touch> = []
+            if involved(db, plan.table) {
+                for id in ids { touched.push(Touch { table: plan.table, old: .Some(db.tables[plan.table].rows[id].clone()), new: .None }) }
+            }
+            let mark = db.mark()
             db.delete_rows(plan.table, ids)
+            let done = try enforce(mut db, move touched)
+            db.settle(mark, done.is_err())
+            done?
             print_count("deleted ", ids.len(), mut out)
             return
         }
@@ -389,4 +422,107 @@ priv fn print_rows(cols: Vec<ColInfo>, rows: Vec<Vec<Value>>, mut out: std.bytes
     out.push_str("(")
     out.push_u64(rows.len())
     out.push_str(" rows)\n")
+}
+
+/// A row that a statement changed in `table`: its values before (none when it was added) and after
+/// (none when it was removed).
+pub struct Touch { table: u32, old: Option<Vec<Value>>, new: Option<Vec<Value>> }
+
+/// Whether a foreign key starts or ends at the table.
+priv fn involved(db: Catalog, table: u32) -> bool {
+    if !db.tables[table].refs.is_empty() { return true }
+    db.live_tables().any { id => db.tables[id].refs.any({ r => r.parent == table }) }
+}
+
+/// What the foreign keys make of the rows a statement has changed, `touched`: the actions of the
+/// keys whose parent rows are gone, and of the changes those make in turn, until nothing is left to
+/// change. Then all of it is judged together: the CHECKs of the rows the actions changed, and that
+/// every foreign key holds. NOT NULL and UNIQUE are judged as the actions change rows.
+pub fn enforce(mut db: Catalog, move touched: Vec<Touch>) fails { SqlError } {
+    if touched.is_empty() { return }
+    let done = try judge(mut db, move touched)
+    db.drop_helpers()
+    done?
+}
+
+priv fn judge(mut db: Catalog, move touched: Vec<Touch>) fails { SqlError } {
+    let own = touched.len()
+    let all: Vec<Touch> = []
+    let batch = move touched
+    while !batch.is_empty() {
+        let next: Vec<Touch> = []
+        for child in db.live_tables() {
+            for at in 0..db.tables[child].refs.len() {
+                let r = db.tables[child].refs[at].clone()
+                act(mut db, child, r, batch, mut next)?
+            }
+        }
+        all.append_move(move batch)
+        batch = move next
+    }
+    let added: Vec<RowOf> = []
+    let removed: Vec<RowOf> = []
+    for i in 0..all.len() {
+        let t = all[i]
+        if t.new is .Some(row) {
+            if i >= own { check_constraints(db, t.table, [row.clone()])? }
+            added.push(RowOf { table: t.table, row: row.clone() })
+        }
+        if t.old is .Some(row) { removed.push(RowOf { table: t.table, row: row.clone() }) }
+    }
+    if !references_hold(mut db, added, removed) { fail SqlError { kind: .Constraint } }
+}
+
+/// The action of the foreign key `r` of table `child` for the rows of `batch`: the child rows that
+/// referred to a parent row that is gone, or whose key changed, are deleted, get the new key, or
+/// get NULL. What it changes goes to `next`.
+priv fn act(mut db: Catalog, child: u32, r: Reference, batch: Vec<Touch>, mut next: Vec<Touch>) fails { SqlError } {
+    // The new values of the child's key columns for each old key, or none to delete the rows.
+    let targets: Map<Vec<Value>, Option<Vec<Value>>> = Map.new()
+    for t in batch {
+        if t.table != r.parent { continue }
+        let .Some(old) = t.old else { continue }
+        let .Some(key) = values_at(old, r.parent_cols) else { continue }
+        let action = r.on_delete
+        let fresh: Option<Vec<Value>> = .None
+        if t.new is .Some(row) {
+            let values: Vec<Value> = r.parent_cols.map { c => row[c].clone() }
+            if values == key { continue }
+            action = r.on_update
+            fresh = .Some(values)
+        }
+        match action {
+            .Cascade => targets.insert(key, fresh)
+            .SetNull => targets.insert(key, .Some(Vec.filled(r.cols.len(), Value.Null)))
+            .NoAction | .Restrict => {}
+        }
+    }
+    if targets.len() == 0 { return }
+    let keys: Set<Vec<Value>> = Set.new()
+    for k in targets.keys_view() { let _ = keys.insert(k.clone()) }
+    // A chain of actions may come back to the table again and again.
+    db.help_find(child, r.cols)
+    let ids = db.tables[child].rows_with(r.cols, keys)
+    let changed: Vec<u32> = []
+    let rows: Vec<Vec<Value>> = []
+    let gone: Vec<u32> = []
+    for id in ids {
+        let row = db.tables[child].rows[id]
+        let .Some(key) = values_at(row, r.cols) else { continue }
+        let .Some(target) = targets.lookup(key) else { continue }
+        if target is .Some(values) {
+            let fresh = row.clone()
+            for j in 0..r.cols.len() { fresh[r.cols[j]] = values[j].clone() }
+            if fresh == row { continue }
+            next.push(Touch { table: child, old: .Some(row.clone()), new: .Some(fresh.clone()) })
+            changed.push(id)
+            rows.push(fresh)
+        } else {
+            next.push(Touch { table: child, old: .Some(row.clone()), new: .None })
+            gone.push(id)
+        }
+    }
+    // Updating leaves the rows in their places, so the places of those to delete still hold.
+    if !changed.is_empty() { db.update_rows(child, move changed, move rows)? }
+    if !gone.is_empty() { db.delete_rows(child, gone) }
 }

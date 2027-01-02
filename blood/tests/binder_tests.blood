@@ -299,3 +299,38 @@ test "binder: a source has a guard only when its table has policies and the user
 }
 test "binder: ORDER BY the least INT is a constant, not a place" { assert bind_word("SELECT a FROM t ORDER BY -9223372036854775808")? == "ok" }
 test "binder: ORDER BY the largest INT is a place out of range" { assert bind_word("SELECT a FROM t ORDER BY 9223372036854775807")? == "arity" }
+
+/// The foreign keys that binding the constraints of a CREATE TABLE gives next to `t`, `u` and a
+/// UNIQUE index of `u (id, c)`, as `child cols>parent:parent cols`, or the kind of its error.
+priv fn refs_word(sql: str) -> str fails { SqlError } {
+    let db = sample_db()?
+    db.create_index("ui", db.table_id("u")?, [0, 1], true, true)?
+    let s = parse_one(sql)?
+    let .CreateTable { name, cols, checks, keys } = s else { return "not a table" }
+    match try bind_constraints(db, name, cols, checks, keys) {
+        .Ok(refs) => std.text.join(refs.map({ r => "${std.text.join(r.cols.map({ c => "$c" }), ",")}>${r.parent}:${std.text.join(r.parent_cols.map({ c => "$c" }), ",")}" }), " ")
+        .Err(e) => e.kind.word()
+    }
+}
+
+test "binder: REFERENCES without columns means the PRIMARY KEY" { assert refs_word("CREATE TABLE c (x INT, y INT REFERENCES t)")? == "1>0:0" }
+test "binder: a foreign key may name a UNIQUE index's columns in any order" { assert refs_word("CREATE TABLE c (x TEXT, y INT, FOREIGN KEY (x, y) REFERENCES u (c, id))")? == "0,1>1:1,0" }
+test "binder: a table may refer to itself" { assert refs_word("CREATE TABLE s (id INT PRIMARY KEY, up INT REFERENCES s (id))")? == "1>2:0" }
+test "binder: an unknown parent or a view is a table error" { assert refs_word("CREATE TABLE c (x INT REFERENCES nope)")? == "table" && refs_word("CREATE TABLE c (x INT REFERENCES v)")? == "table" }
+test "binder: unknown columns of either side are column errors" { assert refs_word("CREATE TABLE c (x INT, FOREIGN KEY (z) REFERENCES t)")? == "column" && refs_word("CREATE TABLE c (x INT REFERENCES t (z))")? == "column" }
+test "binder: a column twice in a key is a column error" { assert refs_word("CREATE TABLE c (x INT, FOREIGN KEY (x, x) REFERENCES u (id, c))")? == "column" && refs_word("CREATE TABLE c (x INT, y INT, FOREIGN KEY (x, y) REFERENCES u (id, id))")? == "column" }
+test "binder: lists of different lengths are a column error" { assert refs_word("CREATE TABLE c (x INT REFERENCES u (id, c))")? == "column" }
+test "binder: without parent columns the parent needs a PRIMARY KEY of the key's length" { assert refs_word("CREATE TABLE c (x INT REFERENCES u)")? == "column" && refs_word("CREATE TABLE c (x INT, y INT, FOREIGN KEY (x, y) REFERENCES t)")? == "column" }
+test "binder: a child column of another type is a type error" { assert refs_word("CREATE TABLE c (x TEXT REFERENCES t)")? == "type" }
+test "binder: parent columns that are not unique are a constraint error" { assert refs_word("CREATE TABLE c (x INT REFERENCES t (a))")? == "constraint" && refs_word("CREATE TABLE c (x INT REFERENCES u (id))")? == "constraint" }
+test "binder: the errors of all foreign keys come by kind: table first" { assert refs_word("CREATE TABLE c (x TEXT REFERENCES t (a), y INT REFERENCES t (z), z INT REFERENCES nope)")? == "table" }
+test "binder: a column error comes before a type error" { assert refs_word("CREATE TABLE c (x TEXT REFERENCES t, y INT REFERENCES t (z))")? == "column" }
+test "binder: a CHECK may use every column of the table, by name or with the table" { assert refs_word("CREATE TABLE c (x INT CHECK (x < c.y), y INT, CHECK (y > 0))")? == "" }
+test "binder: CHECK errors" {
+    assert refs_word("CREATE TABLE c (x INT CHECK (z > 0))")? == "column"
+    assert refs_word("CREATE TABLE c (x INT CHECK (t.x > 0))")? == "table"
+    assert refs_word("CREATE TABLE c (x TEXT CHECK (x))")? == "type"
+    assert refs_word("CREATE TABLE c (x INT CHECK (SUM(x) > 0))")? == "aggregate"
+    assert refs_word("CREATE TABLE c (x INT CHECK (ROW_NUMBER() OVER () > 0))")? == "aggregate"
+    assert refs_word("CREATE TABLE c (x INT CHECK (x IN (SELECT 1)))")? == "syntax"
+}

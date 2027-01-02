@@ -2,7 +2,7 @@
 //! INDEX; views; roles, users and policies; how each was defined; and the record of
 //! changes that ROLLBACK undoes.
 
-use crate::ast::{Query, Type};
+use crate::ast::{Action, Query, Type};
 use crate::plan::Expr;
 use crate::value::{Error, FastBuild, Row, Value};
 use std::cell::Cell;
@@ -105,8 +105,48 @@ pub struct Policy {
     pub cond: Rc<Expr>,
 }
 
+/// A foreign key of a table: its `columns` refer to the `parent_columns` of `parent`,
+/// in order.
+#[derive(Clone)]
+pub struct ForeignKey {
+    pub columns: Vec<usize>,
+    pub parent: String,
+    pub parent_columns: Vec<usize>,
+    pub on_delete: Action,
+    pub on_update: Action,
+}
+
+impl ForeignKey {
+    /// The key of a child row; None when a column of it is NULL, then it is not checked.
+    pub fn key(&self, row: &Row) -> Option<Box<[Value]>> {
+        key_of(&self.columns, row)
+    }
+
+    /// The key of a parent row that child rows may refer to.
+    pub fn parent_key(&self, row: &Row) -> Option<Box<[Value]>> {
+        key_of(&self.parent_columns, row)
+    }
+}
+
+/// The values of the columns, None when one is NULL.
+fn key_of(columns: &[usize], row: &Row) -> Option<Box<[Value]>> {
+    let key: Box<[Value]> = columns.iter().map(|&c| row[c].clone()).collect();
+    (!key.iter().any(Value::is_null)).then_some(key)
+}
+
+/// What a table holds its rows to besides NOT NULL and UNIQUE.
+#[derive(Clone, Default)]
+pub struct Constraints {
+    /// The column of the PRIMARY KEY.
+    pub primary: Option<usize>,
+    /// Conditions that no row may make 0.
+    pub checks: Vec<Rc<Expr>>,
+    pub foreign: Vec<ForeignKey>,
+}
+
 pub struct Table {
     pub columns: Rc<[Column]>,
+    pub constraints: Constraints,
     /// A row keeps its place; a deleted one leaves None.
     rows: Vec<Option<Row>>,
     live: usize,
@@ -129,6 +169,7 @@ impl Table {
         let keys = columns.iter().map(|c| c.unique.then(KeyIndex::default)).collect();
         Table {
             columns: columns.into(),
+            constraints: Constraints::default(),
             rows: Vec::new(),
             live: 0,
             keys,
@@ -155,6 +196,54 @@ impl Table {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn rows_read(&self) -> usize {
         self.read.get()
+    }
+
+    /// The row at the place, if it is still there.
+    pub fn row(&self, place: u32) -> Option<&Row> {
+        self.rows.get(place as usize)?.as_ref()
+    }
+
+    /// The place the next row added gets.
+    pub fn end(&self) -> u32 {
+        self.rows.len() as u32
+    }
+
+    /// Whether the columns are those of a UNIQUE column or of a UNIQUE index, in
+    /// any order: a key that finds one row.
+    pub fn is_key(&self, columns: &[usize]) -> bool {
+        self.is_key_without(columns, None)
+    }
+
+    /// The same, as if the index at the place were not there.
+    fn is_key_without(&self, columns: &[usize], skip: Option<usize>) -> bool {
+        let unique = columns.len() == 1 && self.columns[columns[0]].unique;
+        unique || (0..self.indexes.len()).any(|i| Some(i) != skip && self.is_index_of(i, columns))
+    }
+
+    /// Whether the index at the place is UNIQUE and of exactly the columns.
+    fn is_index_of(&self, place: usize, columns: &[usize]) -> bool {
+        let index = &self.indexes[place];
+        index.unique && index.columns.len() == columns.len() && columns.iter().all(|c| index.columns.contains(c))
+    }
+
+    /// The place among the indexes of a UNIQUE index of exactly the columns.
+    fn key_index(&self, columns: &[usize]) -> Option<usize> {
+        (0..self.indexes.len()).find(|&i| self.is_index_of(i, columns))
+    }
+
+    /// Whether a row has the values of `key` in the columns; found by a key when
+    /// the columns are one.
+    pub fn has_key(&self, columns: &[usize], key: &[Value]) -> bool {
+        if columns.len() == 1 && self.keys[columns[0]].is_some() {
+            return self.lookup(columns[0], &key[0]).is_some();
+        }
+        if let Some(place) = self.key_index(columns) {
+            let index = &self.indexes[place];
+            let ordered: Vec<Value> =
+                index.columns.iter().filter_map(|ic| columns.iter().position(|c| c == ic)).map(|i| key[i].clone()).collect();
+            return !self.find(place, &ordered).is_empty();
+        }
+        self.rows().any(|(_, row)| columns.iter().zip(key).all(|(&c, v)| row[c] == *v))
     }
 
     /// The row whose UNIQUE column has the key.
@@ -424,6 +513,13 @@ enum Change {
     Undefined(Vec<(u64, Definition)>),
 }
 
+/// Where the changes of a statement begin; see `Catalog::savepoint`.
+#[derive(Clone, Copy, Debug)]
+pub struct Savepoint {
+    at: usize,
+    began: bool,
+}
+
 pub struct Catalog {
     relations: HashMap<String, Relation>,
     roles: HashSet<String>,
@@ -642,8 +738,77 @@ impl Catalog {
         Ok(())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn create_table(&mut self, name: &str, columns: Vec<Column>) -> Result<(), Error> {
-        self.create(name, Relation::Table(Table::new(columns)))
+        self.create_constrained(name, columns, Constraints::default())
+    }
+
+    pub fn create_constrained(
+        &mut self,
+        name: &str,
+        columns: Vec<Column>,
+        constraints: Constraints,
+    ) -> Result<(), Error> {
+        let mut table = Table::new(columns);
+        table.constraints = constraints;
+        self.create(name, Relation::Table(table))
+    }
+
+    /// The foreign keys that refer to the table: the child table and the place of the
+    /// key among its foreign keys, in the order of the names.
+    pub fn referring(&self, parent: &str) -> Vec<(String, usize)> {
+        let mut found = Vec::new();
+        for (name, relation) in &self.relations {
+            let Relation::Table(table) = relation else { continue };
+            for (place, key) in table.constraints.foreign.iter().enumerate() {
+                if key.parent == parent {
+                    found.push((name.clone(), place));
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// The foreign key at the place among those of the table.
+    pub fn foreign_key(&self, table: &str, place: usize) -> Result<&ForeignKey, Error> {
+        self.table(table)?.constraints.foreign.get(place).ok_or(Error::Table)
+    }
+
+    /// `constraint` when the foreign keys are broken: a row of `added` (a table and
+    /// the values of a row that was added or changed) refers to a key that its parent
+    /// does not have, or a child row refers to a key of a parent row of `removed`
+    /// (deleted, or the values before a change) that its table no longer has. Costs a
+    /// lookup per added row and a pass over each child table of the removed rows.
+    pub fn check_references(&self, added: &[(String, Row)], removed: &[(String, Row)]) -> Result<(), Error> {
+        for (name, row) in added {
+            for key in &self.table(name)?.constraints.foreign {
+                let Some(values) = key.key(row) else { continue };
+                if !self.table(&key.parent)?.has_key(&key.parent_columns, &values) {
+                    return Err(Error::Constraint);
+                }
+            }
+        }
+        let mut gone: BTreeMap<(String, usize), HashSet<Box<[Value]>, FastBuild>> = BTreeMap::new();
+        let mut referring: HashMap<&str, Vec<(String, usize)>> = HashMap::new();
+        for (name, row) in removed {
+            let parent = self.table(name)?;
+            for (child, place) in referring.entry(name).or_insert_with(|| self.referring(name)).iter() {
+                let key = self.foreign_key(child, *place)?;
+                let Some(values) = key.parent_key(row) else { continue };
+                if !parent.has_key(&key.parent_columns, &values) {
+                    gone.entry((child.clone(), *place)).or_default().insert(values);
+                }
+            }
+        }
+        for ((child, place), keys) in gone {
+            let key = self.foreign_key(&child, place)?;
+            let table = self.table(&child)?;
+            if table.rows().any(|(_, row)| key.key(row).is_some_and(|k| keys.contains(&k))) {
+                return Err(Error::Constraint);
+            }
+        }
+        Ok(())
     }
 
     pub fn create_view(&mut self, name: &str, view: View) -> Result<(), Error> {
@@ -660,8 +825,12 @@ impl Catalog {
         }
     }
 
+    /// `constraint` while another table refers to it.
     pub fn drop_table(&mut self, name: &str) -> Result<(), Error> {
         self.writable(name)?;
+        if self.referring(name).iter().any(|(child, _)| child != name) {
+            return Err(Error::Constraint);
+        }
         self.index_tables.retain(|_, table| table != name);
         self.drop_relation(name);
         Ok(())
@@ -696,11 +865,20 @@ impl Catalog {
         Ok(())
     }
 
-    /// `table` when the name is not an index.
+    /// `table` when the name is not an index, `constraint` when it is the UNIQUE
+    /// index a foreign key refers to.
     pub fn drop_index(&mut self, name: &str) -> Result<(), Error> {
         let table = self.index_tables.get(name).ok_or(Error::Table)?.clone();
-        let t = self.table_mut(&table)?;
+        let t = self.table(&table)?;
         let place = t.indexes.iter().position(|i| i.name == name).ok_or(Error::Table)?;
+        let uses = |(child, key): &(String, usize)| {
+            let key = &self.table(child).ok()?.constraints.foreign[*key];
+            Some(t.is_index_of(place, &key.parent_columns) && !t.is_key_without(&key.parent_columns, Some(place)))
+        };
+        if self.referring(&table).iter().any(|r| uses(r) == Some(true)) {
+            return Err(Error::Constraint);
+        }
+        let t = self.table_mut(&table)?;
         let index = t.indexes.remove(place);
         self.index_tables.remove(name);
         self.undefine(|object| *object == Object::Index(table.clone(), name.to_string()));
@@ -816,6 +994,32 @@ impl Catalog {
                 table.searches = 0;
             }
         }
+    }
+
+    /// Before a statement whose changes may have to be undone when a later one fails:
+    /// where its changes begin, and whether it began a transaction for them.
+    pub fn savepoint(&mut self) -> Savepoint {
+        let began = self.changes.is_none();
+        let changes = self.changes.get_or_insert_with(Vec::new);
+        Savepoint { at: changes.len(), began }
+    }
+
+    /// Undoes what was changed since the savepoint.
+    pub fn undo_to(&mut self, savepoint: Savepoint) -> Result<(), Error> {
+        let changes = self.changes.as_mut().ok_or(Error::Transaction)?;
+        let undone = changes.split_off(savepoint.at.min(changes.len()));
+        for change in undone.into_iter().rev() {
+            self.undo(change)?;
+        }
+        if savepoint.began {
+            self.changes = None;
+        }
+        Ok(())
+    }
+
+    /// Keeps what was changed since the savepoint.
+    pub fn keep(&mut self, savepoint: Savepoint) -> Result<(), Error> {
+        if savepoint.began { self.commit() } else { Ok(()) }
     }
 
     pub fn in_transaction(&self) -> bool {

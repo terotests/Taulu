@@ -118,3 +118,47 @@ test "security: the condition is checked like a WHERE" {
     assert policy_word("CREATE POLICY q ON t TO r USING (x = 1)")? == "column" && policy_word("CREATE POLICY q ON t TO r USING (free.id = 1)")? == "table"
     assert policy_word("CREATE POLICY q ON t TO r USING (owner)")? == "type" && policy_word("CREATE POLICY q ON t TO r USING (ABS(1, 2))")? == "arity"
 }
+
+/// The kind of the error when rows are added to `c (a INT CHECK (a > 0), b INT, CHECK (b <> a + 1))`, or `ok`.
+priv fn checked_word(rows: str) -> str fails { SqlError } {
+    let db = Catalog.new()
+    let s = parse_one("CREATE TABLE c (a INT CHECK (a > 0), b INT, CHECK (b <> a + 1))")?
+    let .CreateTable { name, cols, checks, .. } = s else { return "not a table" }
+    db.create_table(name, cols)?
+    db.constrain(0, checks, [])
+    db.user = "eve"
+    match try check_constraints(db, 0, rows_from(rows)) {
+        .Ok(_) => "ok"
+        .Err(e) => e.kind.word()
+    }
+}
+
+test "security: rows that keep every CHECK pass, for any user" { assert checked_word("1|5;2|NULL")? == "ok" }
+test "security: a row whose CHECK is 0 breaks it" { assert checked_word("1|5;0|5")? == "constraint" && checked_word("1|2")? == "constraint" }
+test "security: a CHECK that is NULL passes" { assert checked_word("NULL|NULL;NULL|3")? == "ok" }
+test "security: an overflow in a CHECK is an overflow" { assert checked_word("9223372036854775807|1")? == "overflow" }
+
+test "security: an added row whose key has no parent breaks its foreign key" {
+    let db = linked_db()?
+    db.insert_rows(1, rows_from("7|5"))?
+    assert !references_hold(mut db, [row_of(1, "7|5")], [])
+}
+test "security: an added row with NULL in its key, or that is gone again, is not judged" {
+    let db = linked_db()?
+    assert references_hold(mut db, [row_of(1, "NULL|5"), row_of(1, "7|6")], [])
+}
+test "security: a removed parent key that a child row still has breaks the foreign key" {
+    let db = linked_db()?
+    db.delete_rows(0, [1])
+    assert !references_hold(mut db, [], [row_of(0, "2|20")])
+}
+test "security: a removed parent key that no child has, or that a parent row has again, is fine" {
+    let db = linked_db()?
+    db.delete_rows(0, [2])
+    assert references_hold(mut db, [], [row_of(0, "3|NULL"), row_of(0, "1|10")])
+}
+test "security: a row may refer to itself" {
+    let db = linked_db()?
+    db.insert_rows(2, rows_from("5|5"))?
+    assert references_hold(mut db, [row_of(2, "5|5")], [])
+}

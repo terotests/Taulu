@@ -159,3 +159,8 @@ fn a_larger_integer_is_marked_big() {
 fn a_big_integer_is_one_token() {
     assert_eq!(show("99999999999999999999999+1"), "Int:0 Symbol:+ Int:1");
 }
+
+#[test]
+fn the_words_of_constraints_are_keywords() {
+    assert_eq!(show("check references foreign key cascade restrict no action set"), "Keyword:check Keyword:references Keyword:foreign Keyword:key Keyword:cascade Keyword:restrict Keyword:no Keyword:action Keyword:set");
+}

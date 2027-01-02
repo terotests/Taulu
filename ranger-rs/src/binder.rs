@@ -3,7 +3,7 @@ use ranger::prelude::*;
 use std::rc::Rc;
 
 use crate::ast::*;
-use crate::catalog::{Catalog, Column, View};
+use crate::catalog::{Catalog, Column, ForeignKey, Table, View};
 use crate::plan::*;
 use crate::value;
 use crate::value::{Op, Ty, Value};
@@ -776,20 +776,120 @@ impl Binder {
         if t < 0 {
             return Err(fail("table"));
         }
+        self.row_condition(cat, t, cond)
+    }
+
+    /// An INT condition over a row of table number `t`, without subqueries,
+    /// aggregates and window functions.
+    fn row_condition(&mut self, cat: &Catalog, t: int, cond: &Expr) -> Result<PExpr, string> {
         if has_query(cond) {
             return Err(fail("syntax"));
         }
+        let table = &cat.tables[t as usize];
         let mut cols: Vec<OutCol> = Vec::new();
-        for c in cat.tables[t as usize].cols.iter() {
+        for c in table.cols.iter() {
             cols.push(OutCol { name: c.name.clone(), ty: c.ty });
         }
         self.push_scope();
         let top = self.scopes.len() - 1;
-        self.scopes[top].sources.push(Named { name: table.to_string(), cols: cols, at: 0 });
+        self.scopes[top].sources.push(Named { name: table.name.clone(), cols: cols, at: 0 });
         let bound = self.expr(cat, cond)?;
         unify(bound.ty, Ty::Int)?;
         self.scopes.pop();
         Ok(bound.e)
+    }
+
+    // ---- CHECK and foreign keys
+
+    /// The CHECK conditions of table number `t`.
+    pub fn checks(&mut self, cat: &Catalog, t: int) -> Result<Vec<PExpr>, string> {
+        let mut out: Vec<PExpr> = Vec::new();
+        for c in cat.tables[t as usize].checks.iter() {
+            let e = self.row_condition(cat, t, c)?;
+            out.push(e);
+        }
+        Ok(out)
+    }
+
+    /// The CHECK conditions of every table, by its number.
+    pub fn all_checks(&mut self, cat: &Catalog) -> Vec<Vec<PExpr>> {
+        let mut out: Vec<Vec<PExpr>> = Vec::new();
+        for t in 0..cat.tables.len() {
+            // checked when the table was made
+            let checks = match self.checks(cat, t as int) {
+                Ok(list) => list,
+                Err(_) => vec![],
+            };
+            out.push(checks);
+        }
+        out
+    }
+
+    /// The constraints of a table that has just been made as number `t`: its
+    /// CHECK conditions are checked, and its foreign keys checked and returned.
+    /// The errors of the foreign keys come by kind: `table`, `column`, `type`,
+    /// then `constraint`.
+    pub fn constraints(&mut self, cat: &Catalog, t: int, c: &CreateTable) -> Result<Vec<ForeignKey>, string> {
+        for cond in c.checks.iter() {
+            self.row_condition(cat, t, cond)?;
+        }
+        let mut parents: Vec<int> = Vec::new();
+        for f in c.foreign.iter() {
+            let p = cat.own_table(&f.parent);
+            if p < 0 {
+                return Err(fail("table"));
+            }
+            parents.push(p);
+        }
+        let mut own: Vec<Vec<int>> = Vec::new();
+        let mut theirs: Vec<Vec<int>> = Vec::new();
+        for i in 0..c.foreign.len() {
+            let f = &c.foreign[i];
+            let parent = &cat.tables[parents[i] as usize];
+            let cols = columns_named(&cat.tables[t as usize], &f.cols)?;
+            let mut refers: Vec<int> = Vec::new();
+            if f.parent_cols.len() == 0 {
+                if parent.primary < 0 {
+                    return Err(fail("column"));
+                }
+                refers.push(parent.primary);
+            } else {
+                refers = columns_named(parent, &f.parent_cols)?;
+            }
+            if cols.len() != refers.len() {
+                return Err(fail("column"));
+            }
+            own.push(cols);
+            theirs.push(refers);
+        }
+        for i in 0..own.len() {
+            let parent = &cat.tables[parents[i] as usize];
+            for j in 0..own[i].len() {
+                if cat.tables[t as usize].cols[own[i][j] as usize].ty != parent.cols[theirs[i][j] as usize].ty {
+                    return Err(fail("type"));
+                }
+            }
+        }
+        let mut out: Vec<ForeignKey> = Vec::new();
+        for i in 0..own.len() {
+            let parent = &cat.tables[parents[i] as usize];
+            let key = parent.unique_on(&theirs[i]);
+            if key < 0 {
+                return Err(fail("constraint"));
+            }
+            // the child columns in the order of the parent's key
+            let mut cols: Vec<int> = Vec::new();
+            for k in parent.keys[key as usize].cols.iter() {
+                for j in 0..theirs[i].len() {
+                    if theirs[i][j] == *k {
+                        cols.push(own[i][j]);
+                    }
+                }
+            }
+            let f = &c.foreign[i];
+            out.push(ForeignKey { cols: cols, parent: parents[i], key: key, on_delete: f.on_delete, on_update: f.on_update });
+        }
+        Ok(out)
     }
 
     /// The access of this binder's user, given the policies that are for the
@@ -858,6 +958,20 @@ impl Binder {
         self.scopes.pop();
         Ok(PChange { table: table, select: sel, sets: out, check: guard_conditions(&self.access, table, true) })
     }
+}
+
+/// The numbers of the columns of a table with these names; `column` for a
+/// name the table does not have or one given twice.
+fn columns_named(t: &Table, names: &Vec<string>) -> Result<Vec<int>, string> {
+    let mut out: Vec<int> = Vec::new();
+    for n in names.iter() {
+        let col = t.column(n);
+        if col < 0 || out.contains(&col) {
+            return Err(fail("column"));
+        }
+        out.push(col);
+    }
+    Ok(out)
 }
 
 /// The place of an input column in the row: after grouping, among the keys.

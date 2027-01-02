@@ -8,9 +8,9 @@ use ranger::prelude::*;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::ast::{Expr, Query};
+use crate::ast::{Action, Expr, Query};
 use crate::value;
-use crate::value::{Row, Ty, Value};
+use crate::value::{KeyTable, Row, Ty, Value};
 
 pub struct Column {
     pub name: string,
@@ -25,7 +25,7 @@ pub struct Column {
 /// whose key has NULL is not in it. `hashes` is -1 for a slot that is not in it.
 ///
 /// `id` is the number of the index in the catalog, -1 for the key of a UNIQUE
-/// column. A `unique` index allows no two rows with equal keys. An index that
+/// column and -2 for the key of a foreign key. A `unique` index allows no two rows with equal keys. An index that
 /// is not `live` has been dropped (or its creation taken back) and is empty.
 pub struct KeyIndex {
     pub id: int,
@@ -133,11 +133,26 @@ impl KeyIndex {
     }
 }
 
+/// A foreign key of a child table: its columns `cols` refer to the columns of
+/// key index `key` of table `parent`, in the order of that index.
+pub struct ForeignKey {
+    pub cols: Vec<int>,
+    pub parent: int,
+    pub key: int,
+    pub on_delete: Action,
+    pub on_update: Action,
+}
+
 /// A deleted row leaves its slot empty (`alive` false) until `compact`.
 /// `keys` are the indexes of the table: first the keys of its UNIQUE columns,
-/// then those made by CREATE INDEX.
+/// then those made by CREATE INDEX. `primary` is the column of the PRIMARY
+/// KEY or -1; `checks` are the CHECK conditions and `foreign` the foreign keys.
 pub struct Table {
+    pub name: string,
     pub cols: Vec<Column>,
+    pub primary: int,
+    pub checks: Vec<Rc<Expr>>,
+    pub foreign: Vec<ForeignKey>,
     pub rows: Vec<Row>,
     pub alive: Vec<bool>,
     pub keys: Vec<KeyIndex>,
@@ -154,7 +169,7 @@ impl Table {
                 keys.push(KeyIndex::new(-1, vec![i as int], true));
             }
         }
-        Table { cols: cols, rows: vec![], alive: vec![], keys: keys, system: false, dead: 0 }
+        Table { name: String::new(), cols: cols, primary: -1, checks: vec![], foreign: vec![], rows: vec![], alive: vec![], keys: keys, system: false, dead: 0 }
     }
 
     pub fn column(&self, name: &str) -> int {
@@ -191,6 +206,41 @@ impl Table {
         for i in 0..self.keys.len() {
             if self.keys[i].id == id {
                 return i as int;
+            }
+        }
+        -1
+    }
+
+    /// The number of the live UNIQUE key index on exactly these columns, in
+    /// any order, or -1.
+    pub fn unique_on(&self, cols: &Vec<int>) -> int {
+        for i in 0..self.keys.len() {
+            let k = &self.keys[i];
+            if k.live && k.unique && k.cols.len() == cols.len() {
+                let mut all = true;
+                for c in cols.iter() {
+                    all = all && k.cols.contains(c);
+                }
+                if all {
+                    return i as int;
+                }
+            }
+        }
+        -1
+    }
+
+    /// The number of a live key index on exactly these columns, in any order, or -1.
+    pub fn index_on(&self, cols: &Vec<int>) -> int {
+        for i in 0..self.keys.len() {
+            let k = &self.keys[i];
+            if k.live && k.cols.len() == cols.len() {
+                let mut all = true;
+                for c in cols.iter() {
+                    all = all && k.cols.contains(c);
+                }
+                if all {
+                    return i as int;
+                }
             }
         }
         -1
@@ -353,11 +403,24 @@ impl Table {
     }
 }
 
-/// What the running statement did to the rows of a table, in order: the rows
-/// it took away and the rows it put in (an UPDATE does both for each row).
+/// What the running statement did to the rows of the tables, in order: the
+/// rows it took away and the rows it put in (an UPDATE does both for each
+/// row), with the numbers of their tables.
 pub struct Changes {
     pub removed: Vec<Row>,
+    pub removed_from: Vec<int>,
     pub added: Vec<Row>,
+    pub added_to: Vec<int>,
+}
+
+/// A row of table `table` that changed: `old` is its row before when it
+/// `had` one, `new` its row now when it is `alive`.
+pub struct Touch {
+    pub table: int,
+    pub had: bool,
+    pub old: Row,
+    pub alive: bool,
+    pub new: Row,
 }
 
 pub struct View {
@@ -587,8 +650,179 @@ impl Catalog {
 
     pub fn create_table(&mut self, name: &str, cols: Vec<Column>) {
         let e = self.tables.len() as int * KINDS + TABLE;
-        self.tables.push(Table::new(cols));
+        let mut t = Table::new(cols);
+        t.name = name.to_string();
+        self.tables.push(t);
         self.created(name, e);
+    }
+
+    /// Does table number `table` exist (not dropped, nor its creation taken back)?
+    pub fn is_table(&self, table: int) -> bool {
+        self.table(&self.tables[table as usize].name) == table
+    }
+
+    /// The foreign keys that refer to a table, as (child table, number of the
+    /// key in the child); the tables that do not exist left out.
+    pub fn children(&self, parent: int) -> Vec<Vec<int>> {
+        let mut out: Vec<Vec<int>> = Vec::new();
+        for t in 0..self.tables.len() {
+            for f in 0..self.tables[t].foreign.len() {
+                if self.tables[t].foreign[f].parent == parent && self.is_table(t as int) {
+                    out.push(vec![t as int, f as int]);
+                }
+            }
+        }
+        out
+    }
+
+    /// Gives table number `table` its foreign keys and, for each one without
+    /// an index on exactly its columns, a key index that finds the rows that
+    /// refer to a parent key.
+    pub fn refer(&mut self, table: int, foreign: Vec<ForeignKey>) {
+        let t = &mut self.tables[table as usize];
+        for f in foreign.iter() {
+            if t.index_on(&f.cols) < 0 {
+                t.keys.push(KeyIndex::new(-2, f.cols.clone(), false));
+                let key = t.keys.len() - 1;
+                t.fill(key, false);
+            }
+        }
+        t.foreign = foreign;
+    }
+
+    /// Does another table refer to this one?
+    pub fn referenced(&self, table: int) -> bool {
+        for c in self.children(table).iter() {
+            if c[0] != table {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Does a foreign key refer to the columns of this index?
+    pub fn index_in_use(&self, index: int) -> bool {
+        let table = self.indexes[index as usize].table;
+        let key = self.index_key(index) as int;
+        for c in self.children(table).iter() {
+            if self.tables[c[0] as usize].foreign[c[1] as usize].key == key {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The key of foreign key `f` of table `child` in a row of the child, in
+    /// the order of the parent's key index.
+    pub fn child_key(&self, child: int, f: int, row: &Row) -> Row {
+        let mut vals: Vec<Value> = Vec::new();
+        for c in self.tables[child as usize].foreign[f as usize].cols.iter() {
+            vals.push(row.v[*c as usize].clone());
+        }
+        value::row(vals)
+    }
+
+    /// The key that foreign key `f` of table `child` refers to in a row of the parent.
+    pub fn parent_key(&self, child: int, f: int, row: &Row) -> Row {
+        let fk = &self.tables[child as usize].foreign[f as usize];
+        value::row(self.tables[fk.parent as usize].key_values(fk.key, row))
+    }
+
+    /// Does the parent table have a row with this key of foreign key `f` of
+    /// table `child`? A key with NULL needs none.
+    pub fn parent_has(&self, child: int, f: int, key: &Row) -> bool {
+        if value::has_null(key) {
+            return true;
+        }
+        let fk = &self.tables[child as usize].foreign[f as usize];
+        self.tables[fk.parent as usize].find_key(fk.key, &key.v) >= 0
+    }
+
+    /// The live slots of table `child` whose key of foreign key `f` is one of
+    /// `keys`: through an index of the child on exactly the key's columns, or
+    /// else in one pass over the table.
+    pub fn referring(&self, child: int, f: int, keys: &KeyTable) -> Vec<int> {
+        let mut out: Vec<int> = Vec::new();
+        let t = &self.tables[child as usize];
+        let cols = &t.foreign[f as usize].cols;
+        let index = t.index_on(cols);
+        if index >= 0 {
+            for key in keys.keys.iter() {
+                // the key in the order of the index
+                let mut vals: Vec<Value> = Vec::new();
+                for c in t.keys[index as usize].cols.iter() {
+                    for j in 0..cols.len() {
+                        if cols[j] == *c {
+                            vals.push(key.v[j].clone());
+                        }
+                    }
+                }
+                for s in t.lookup(index, &vals, -1).iter() {
+                    out.push(*s);
+                }
+            }
+            return out;
+        }
+        for s in 0..t.rows.len() {
+            if t.alive[s] {
+                let key = self.child_key(child, f, &t.rows[s]);
+                if !value::has_null(&key) && keys.find(&key) >= 0 {
+                    out.push(s as int);
+                }
+            }
+        }
+        out
+    }
+
+    /// Does any table that exists have a foreign key?
+    pub fn has_foreign(&self) -> bool {
+        for t in 0..self.tables.len() {
+            if self.tables[t].foreign.len() > 0 && self.is_table(t as int) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Does every foreign key hold after the changes made since the log had
+    /// `from` entries? Each row added or changed has its parent rows, and no
+    /// row refers to a key that a removed or changed row had and no row has now.
+    pub fn keys_hold(&self, from: usize) -> bool {
+        if !self.has_foreign() {
+            return true;
+        }
+        let touched = self.touched(from);
+        let mut parents: Vec<int> = Vec::new();
+        for t in touched.iter() {
+            if t.alive {
+                for f in 0..self.tables[t.table as usize].foreign.len() {
+                    let key = self.child_key(t.table, f as int, &t.new);
+                    if !self.parent_has(t.table, f as int, &key) {
+                        return false;
+                    }
+                }
+            }
+            if t.had && !parents.contains(&t.table) {
+                parents.push(t.table);
+            }
+        }
+        for p in parents.iter() {
+            for c in self.children(*p).iter() {
+                let mut gone = KeyTable::new();
+                for t in touched.iter() {
+                    if t.had && t.table == *p {
+                        let key = self.parent_key(c[0], c[1], &t.old);
+                        if !value::has_null(&key) && !self.parent_has(c[0], c[1], &key) {
+                            gone.add(&key);
+                        }
+                    }
+                }
+                if gone.len() > 0 && self.referring(c[0], c[1], &gone).len() > 0 {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     pub fn create_view(&mut self, name: &str, cols: Vec<string>, query: Rc<Query>) {
@@ -740,18 +974,49 @@ impl Catalog {
         self.tables[table as usize].compact();
     }
 
-    /// The changes of the running statement to rows.
-    pub fn changes(&self) -> Changes {
-        let mut out = Changes { removed: vec![], added: vec![] };
-        for i in self.mark..self.undo.len() {
+    /// How long the log is: `touched` after it finds the changes made since.
+    pub fn log_size(&self) -> usize {
+        self.undo.len()
+    }
+
+    /// Where the running statement began in the log.
+    pub fn statement_start(&self) -> usize {
+        self.mark
+    }
+
+    /// The rows changed since the log had `from` entries, each slot once, in
+    /// the order they were first changed, with the row it had before (if it
+    /// had one) and the row it has now (if it is alive).
+    pub fn touched(&self, from: usize) -> Vec<Touch> {
+        let mut out: Vec<Touch> = Vec::new();
+        let mut seen: HashMap<String, int> = HashMap::new();
+        for i in from..self.undo.len() {
             let u = &self.undo[i];
-            if u.change == Change::Inserted {
-                out.added.push(Rc::clone(&u.row));
-            } else if u.change == Change::Deleted {
-                out.removed.push(Rc::clone(&u.row));
-            } else if u.change == Change::Updated {
-                out.removed.push(Rc::clone(&u.row));
-                out.added.push(Rc::clone(&self.tables[u.object as usize].rows[u.slot as usize]));
+            if u.change == Change::Inserted || u.change == Change::Deleted || u.change == Change::Updated {
+                let key = format!("{}:{}", u.object, u.slot);
+                if !seen.contains_key(&key) {
+                    seen.insert(key, 1);
+                    let t = &self.tables[u.object as usize];
+                    let slot = u.slot as usize;
+                    let alive = t.alive[slot];
+                    out.push(Touch { table: u.object, had: u.change != Change::Inserted, old: Rc::clone(&u.row), alive: alive, new: Rc::clone(&t.rows[slot]) });
+                }
+            }
+        }
+        out
+    }
+
+    /// The changes of the running statement to rows, in every table.
+    pub fn changes(&self) -> Changes {
+        let mut out = Changes { removed: vec![], removed_from: vec![], added: vec![], added_to: vec![] };
+        for t in self.touched(self.mark).iter() {
+            if t.had {
+                out.removed.push(Rc::clone(&t.old));
+                out.removed_from.push(t.table);
+            }
+            if t.alive {
+                out.added.push(Rc::clone(&t.new));
+                out.added_to.push(t.table);
             }
         }
         out

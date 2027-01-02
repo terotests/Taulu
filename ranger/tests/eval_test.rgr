@@ -20,7 +20,33 @@ class EvalTest {
     t.equal((sql + " is " + expected) EvalTest.value(sql) expected)
   }
 
+  ; Does the row of r (x INT, y INT, s TEXT) break CHECK (cond)?
+  sfn breaks:string (cond:string row:string) {
+    def c:Catalog (new Catalog)
+    def b:Binder (new Binder(c))
+    def tb:Table (b.createTable(Fixture.parse(("CREATE TABLE r (x INT, y INT, s TEXT, CHECK (" + cond + "))"))))
+    if (b.error != "") { return b.error }
+    def checks:[PExpr] (b.checks(tb))
+    def rn:Run (new Run("admin"))
+    def broken:boolean (Evaluator.breaks(rn checks Fixture.row(tb row)))
+    if (rn.error != "") { return rn.error }
+    if broken { return "breaks" }
+    return "passes"
+  }
+  sfn checks:void (t:Check) {
+    t.equal("a CHECK that is 1 passes" EvalTest.breaks("x > 0" "5,,b") "passes")
+    t.equal("a CHECK that is any other number than 0 passes" EvalTest.breaks("x" "-3,,b") "passes")
+    t.equal("a CHECK that is 0 breaks" EvalTest.breaks("x > 5" "5,,b") "breaks")
+    t.equal("a CHECK that is NULL passes" EvalTest.breaks("y > 0" "5,,b") "passes")
+    t.equal("NULL in a CHECK passes through AND" EvalTest.breaks("y > 0 AND x = 5" "5,,b") "passes")
+    t.equal("a CHECK that is 0 through NULL breaks" EvalTest.breaks("y > 0 AND x = 4" "5,,b") "breaks")
+    t.equal("a CHECK uses every column of the row" EvalTest.breaks("x < y OR s = 'b'" "5,1,c") "breaks")
+    t.equal("a CHECK with a function" EvalTest.breaks("LENGTH(s) = 1" "5,1,cc") "breaks")
+    t.equal("an overflow in a CHECK is overflow" EvalTest.breaks("x + 9223372036854775807 > 0" "5,,b") "overflow")
+  }
+
   sfn all:void (t:Check) {
+    EvalTest.checks(t)
     EvalTest.is(t "x" "5")
     EvalTest.is(t "CURRENT_USER || x" "admin5")
     EvalTest.is(t "x * 2 - 1" "9")

@@ -2,9 +2,10 @@ use ranger::prelude::*;
 use std::rc::Rc;
 
 use crate::ast::{Query, Statement};
+use crate::ast::Action;
 use crate::catalog::*;
 use crate::parser::Parser;
-use crate::value::{row, show, text, Row, Ty, Value};
+use crate::value::{row, show, text, KeyTable, Row, Ty, Value};
 use crate::value;
 
 fn column(name: &str, ty: Ty, not_null: bool, unique: bool) -> Column {
@@ -694,4 +695,139 @@ fn a_table_made_again_has_only_its_new_definition() {
     c.create_table("t", vec![]);
     c.define("new");
     assert_eq!(c.definitions("u").join(","), "new");
+}
+
+// ---- foreign keys
+
+/// Table 0 is t as in `with_table` with the ids 0, 1 and 2; table 1 is
+/// k (id INT, up INT), whose up refers to t's id, with the rows (10, 0), (11, 0)
+/// and (12, NULL).
+fn parent_and_child() -> Catalog {
+    let mut c = filled(3);
+    c.create_table("k", vec![column("id", Ty::Int, false, false), column("up", Ty::Int, false, false)]);
+    c.refer(1, vec![ForeignKey { cols: vec![1], parent: 0, key: 0, on_delete: Action::NoAction, on_update: Action::NoAction }]);
+    c.insert(1, &row(vec![Value::Int(10), Value::Int(0)]));
+    c.insert(1, &row(vec![Value::Int(11), Value::Int(0)]));
+    c.insert(1, &row(vec![Value::Int(12), Value::Null]));
+    c.end_statement(true);
+    c.begin_statement();
+    c
+}
+
+fn keys(list: Vec<int>) -> KeyTable {
+    let mut out = KeyTable::new();
+    for n in list.iter() {
+        out.add(&row(vec![Value::Int(*n)]));
+    }
+    out
+}
+
+#[test]
+fn a_unique_key_is_found_by_its_columns_in_any_order() {
+    let mut c = with_table();
+    c.create_index("i", 0, vec![2, 0], true, true);
+    let t = &c.tables[0];
+    assert_eq!((t.unique_on(&vec![0]), t.unique_on(&vec![0, 2]), t.unique_on(&vec![2])), (0, 2, -1));
+}
+
+#[test]
+fn a_foreign_key_without_an_index_gets_one() {
+    let c = parent_and_child();
+    let t = &c.tables[1];
+    assert_eq!((t.index_on(&vec![1]), t.keys[0].unique), (0, false));
+}
+
+#[test]
+fn a_parent_is_referenced_while_its_child_exists() {
+    let mut c = parent_and_child();
+    let before = (c.referenced(0), c.referenced(1));
+    c.drop_name("k");
+    assert_eq!((before, c.referenced(0)), ((true, false), false));
+}
+
+#[test]
+fn a_table_that_refers_only_to_itself_is_not_referenced() {
+    let mut c = with_table();
+    c.refer(0, vec![ForeignKey { cols: vec![2], parent: 0, key: 0, on_delete: Action::NoAction, on_update: Action::NoAction }]);
+    assert_eq!((c.children(0).len(), c.referenced(0)), (1, false));
+}
+
+#[test]
+fn a_unique_index_that_a_foreign_key_uses_is_in_use() {
+    let mut c = with_table();
+    c.create_index("i", 0, vec![2], true, true);
+    c.create_index("j", 0, vec![1, 2], true, true);
+    c.create_table("k", vec![column("x", Ty::Int, false, false)]);
+    c.refer(1, vec![ForeignKey { cols: vec![0], parent: 0, key: 2, on_delete: Action::NoAction, on_update: Action::NoAction }]);
+    assert_eq!((c.index_in_use(0), c.index_in_use(1)), (true, false));
+}
+
+#[test]
+fn a_child_key_with_null_needs_no_parent() {
+    let c = parent_and_child();
+    assert_eq!((c.parent_has(1, 0, &row(vec![Value::Int(2)])), c.parent_has(1, 0, &row(vec![Value::Int(7)])), c.parent_has(1, 0, &row(vec![Value::Null]))), (true, false, true));
+}
+
+#[test]
+fn the_rows_that_refer_to_keys_are_found() {
+    let c = parent_and_child();
+    let mut both = c.referring(1, 0, &keys(vec![0, 1]));
+    both.sort();
+    assert_eq!((both, c.referring(1, 0, &keys(vec![2]))), (vec![0, 1], vec![]));
+}
+
+#[test]
+fn the_rows_that_refer_to_keys_are_found_without_an_index_too() {
+    let mut c = parent_and_child();
+    c.tables[1].keys[0].live = false;
+    assert_eq!(c.referring(1, 0, &keys(vec![0])), vec![0, 1]);
+}
+
+#[test]
+fn keys_hold_when_every_child_has_its_parent() {
+    let mut c = parent_and_child();
+    c.insert(1, &row(vec![Value::Int(13), Value::Int(2)]));
+    c.delete(0, 1);
+    assert_eq!(c.keys_hold(c.statement_start()), true);
+}
+
+#[test]
+fn a_child_without_its_parent_breaks_the_key() {
+    let mut c = parent_and_child();
+    c.insert(1, &row(vec![Value::Int(13), Value::Int(9)]));
+    assert_eq!(c.keys_hold(c.statement_start()), false);
+}
+
+#[test]
+fn a_removed_parent_with_a_child_left_breaks_the_key() {
+    let mut c = parent_and_child();
+    c.delete(0, 0);
+    assert_eq!(c.keys_hold(c.statement_start()), false);
+}
+
+#[test]
+fn a_parent_key_that_another_row_takes_over_keeps_its_children() {
+    let mut c = parent_and_child();
+    c.update(0, &vec![0, 1], &vec![entry(1, "n0"), entry(0, "n1")]);
+    assert_eq!(c.keys_hold(c.statement_start()), true);
+}
+
+#[test]
+fn touched_has_each_changed_slot_once_with_its_first_and_last_row() {
+    let mut c = parent_and_child();
+    c.update(0, &vec![0], &vec![entry(5, "a")]);
+    c.update(0, &vec![0], &vec![entry(6, "b")]);
+    c.delete(1, 2);
+    let t = c.touched(c.statement_start());
+    let got: Vec<string> = vec![format!("{} {} {} {} {}", t.len(), show(&t[0].old.v[0]), show(&t[0].new.v[0]), t[0].alive, t[1].alive)];
+    assert_eq!(got[0], "2 0 6 true false");
+}
+
+#[test]
+fn changes_name_the_table_of_each_row() {
+    let mut c = parent_and_child();
+    c.delete(1, 0);
+    c.insert(0, &entry(7, "x"));
+    let ch = c.changes();
+    assert_eq!((ch.removed_from.clone(), ch.added_to.clone()), (vec![1], vec![0]));
 }

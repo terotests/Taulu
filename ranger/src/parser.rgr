@@ -314,19 +314,39 @@ class Parser {
   ; the columns with PRIMARY KEY in the table being read
   def primaries:int 0
 
+  ; CREATE TABLE t (item, ...): an item is a column or a table constraint, CHECK
+  ; or FOREIGN KEY, in any order; there is at least one column.
   fn createTable:void (st:Stmt) {
     primaries = 0
     st.kind = SK.CreateTable
     st.name = (this.name())
     this.needSym("(")
-    push st.defs (this.colDef())
+    this.tableItem(st)
     while (this.takeSym(",")) {
-      push st.defs (this.colDef())
+      this.tableItem(st)
     }
     this.needSym(")")
+    if ((array_length st.defs) == 0) { this.fail() }
   }
 
-  fn colDef:ColDef () {
+  fn tableItem:void (st:Stmt) {
+    if (this.takeKw("check")) {
+      this.check(st)
+      return
+    }
+    if (this.takeKw("foreign")) {
+      this.needKw("key")
+      def fd:ForeignDef (new ForeignDef)
+      fd.cols = (this.nameList())
+      this.needKw("references")
+      this.references(fd)
+      push st.foreign fd
+      return
+    }
+    push st.defs (this.colDef(st))
+  }
+
+  fn colDef:ColDef (st:Stmt) {
     def c:ColDef (new ColDef)
     c.dflt = (Val.nul())
     c.name = (this.name())
@@ -337,12 +357,65 @@ class Parser {
     }
     def more:boolean true
     while more {
-      more = (this.constraint(c))
+      more = (this.constraint(c st))
     }
     return c
   }
 
-  fn constraint:boolean (c:ColDef) {
+  ; ( cond ) of CHECK; a subquery in it is a syntax error.
+  fn check:void (st:Stmt) {
+    this.needSym("(")
+    def before:int subqueries
+    push st.checks (this.expr(1))
+    if (subqueries > before) { this.fail() }
+    this.needSym(")")
+  }
+
+  ; parent [(p, ...)] [ON DELETE action] [ON UPDATE action], each ON at most once
+  fn references:void (fd:ForeignDef) {
+    fd.parent = (this.name())
+    if (this.isSym("(")) { fd.pcols = (this.nameList()) }
+    def deletes:boolean false
+    def updates:boolean false
+    while (this.takeKw("on")) {
+      if (this.takeKw("delete")) {
+        if deletes { this.fail() }
+        deletes = true
+        fd.onDelete = (this.action())
+      } {
+        this.needKw("update")
+        if updates { this.fail() }
+        updates = true
+        fd.onUpdate = (this.action())
+      }
+    }
+  }
+
+  ; NO ACTION | RESTRICT | CASCADE | SET NULL
+  fn action:int () {
+    if (this.takeKw("restrict")) { return Actions.restrict() }
+    if (this.takeKw("cascade")) { return Actions.cascade() }
+    if (this.takeKw("set")) {
+      this.needKw("null")
+      return Actions.setNull()
+    }
+    this.needKw("no")
+    this.needKw("action")
+    return Actions.noAction()
+  }
+
+  fn constraint:boolean (c:ColDef st:Stmt) {
+    if (this.takeKw("check")) {
+      this.check(st)
+      return true
+    }
+    if (this.takeKw("references")) {
+      def fd:ForeignDef (new ForeignDef)
+      push fd.cols c.name
+      this.references(fd)
+      push st.foreign fd
+      return true
+    }
     if (this.takeKw("primary")) {
       this.needKw("key")
       primaries = (primaries + 1)

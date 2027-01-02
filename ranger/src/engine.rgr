@@ -14,6 +14,75 @@ Import "journal.rgr"
 Import "security.rgr"
 Import "sync.rgr"
 
+; Rows of a table that a statement removed (`gone`), or changed (`moved`, with
+; their values before in `before`): what the foreign keys that refer to the
+; table act on.
+class Step {
+  def table:Table
+  def gone:[Row]
+  def moved:[Row]
+  def before:[Row]
+}
+
+; What the actions do to the rows of one child table in one round: the rows to
+; remove, and the rows to change with their new values.
+class ChildPlan {
+  def table:Table
+  def dels:[Row]
+  def rows:[Row]
+  def fresh:[Row]
+  def at:[string:int]
+
+  ; The plan of a table in a round, made when it has none yet.
+  sfn of:ChildPlan (plans:[ChildPlan] t:Table) {
+    for plans p:ChildPlan i {
+      def pt:Table (unwrap p.table)
+      if (pt.name == t.name) { return p }
+    }
+    def made:ChildPlan (new ChildPlan)
+    made.table = t
+    push plans made
+    return made
+  }
+
+  ; The rows that referred to `key` of a parent row that is gone (removed,
+  ; or changed to `now`) get the action.
+  fn act:void (fk:ForeignKey action:int removed:boolean key:[Value] now:[Value]) {
+    if ((action != Actions.cascade()) && (action != Actions.setNull())) { return }
+    if ForeignKey.hasNull(key) { return }
+    def ix:Index (unwrap fk.rows)
+    def kids:[Row] (ix.find(key))
+    for kids kid:Row i {
+      if ((action == Actions.cascade()) && removed) {
+        push dels kid
+      } {
+        def f:Row (this.valuesOf(kid))
+        for fk.cols c:int j {
+          if (action == Actions.cascade()) {
+            set_at f.v c (itemAt now (itemAt fk.pcols j))
+          } {
+            set_at f.v c (Val.nul())
+          }
+        }
+      }
+    }
+  }
+
+  ; The new values of a row, at first its values now.
+  fn valuesOf:Row (r:Row) {
+    def id:string (to_string r.id)
+    if (has at id) { return (itemAt fresh (unwrap (get at id))) }
+    def f:Row (new Row)
+    for r.v v:Value i {
+      push f.v v
+    }
+    set at id (array_length rows)
+    push rows r
+    push fresh f
+    return f
+  }
+}
+
 class Engine {
   def db:Database
   def cat:Catalog
@@ -323,7 +392,13 @@ class Engine {
       text = (f.readAt(mine.start (end - mine.start)))
       if (text == "") { return "" }
     }
-    def x:Exchange (Sync.exchange((unwrap server.db) mine user text))
+    def sdb:Database (unwrap server.db)
+    def b:Binder (new Binder((unwrap sdb.cat)))
+    def tables:[Table] (sdb.cat.tables())
+    for tables t:Table i {
+      if ((array_length t.checks) > 0) { sdb.checks.put(t.name b.checks(t)) }
+    }
+    def x:Exchange (Sync.exchange(sdb mine user text))
     if (x.error != "") { return "" }
     if (x.serverRecords != "") {
       def theirs:Vfs (unwrap server.file)
@@ -355,11 +430,116 @@ class Engine {
   fn logQuery:void (st:Stmt) {
     if (!null? file) { push stmtOps (Journal.query(st.text)) }
   }
-  fn logRows:void (sign:string t:Table rows:[Row]) {
+  ; What a statement changed in the rows of every table: for each table the old
+  ; values of the rows changed or removed, then the new ones.
+  fn logChanges:void (ch:Changes) {
     if (null? file) { return }
-    for rows r:Row i {
-      push stmtOps (Journal.row(sign t.name r.v))
+    for ch.tables es:Edits i {
+      def t:Table (unwrap es.table)
+      for es.list a:Edit j {
+        if (false == a.added) { push stmtOps (Journal.row("-" t.name a.old)) }
+      }
+      for es.list b:Edit k {
+        def r:Row (unwrap b.row)
+        if r.live { push stmtOps (Journal.row("+" t.name r.v)) }
+      }
     }
+  }
+
+  ; ---- the constraints of a change of rows ----
+
+  ; Before a statement changes rows: from here on its changes are noted, and
+  ; can be undone back to the place returned.
+  fn watch:int () {
+    cat.watch = (new Changes)
+    return (cat.hold())
+  }
+
+  ; After the statement's own change (`ok` false when it broke NOT NULL or
+  ; UNIQUE): the actions of the foreign keys on what `steps` removed or changed,
+  ; then everything judged together. False, with the error, when something
+  ; breaks; then nothing has changed.
+  fn settle:boolean (ok:boolean steps:[Step] rn:Run b:Binder mark:int) {
+    def ch:Changes (unwrap cat.watch)
+    def failed:string ""
+    if ((false == ok) || (false == this.cascade(steps ch))) { failed = "constraint" }
+    def none@(optional):Changes
+    cat.watch = none
+    if (failed == "") {
+      def checks:CheckMap (new CheckMap)
+      for ch.tables es:Edits i {
+        def t:Table (unwrap es.table)
+        if ((array_length t.checks) > 0) { checks.put(t.name b.checks(t)) }
+      }
+      failed = (Security.judge(rn (unwrap cat) ch checks))
+    }
+    if (failed != "") {
+      cat.undoTo(mark)
+      cat.letGo()
+      error = failed
+      return false
+    }
+    cat.letGo()
+    this.logChanges(ch)
+    return true
+  }
+
+  ; The actions of the foreign keys, round after round: each round acts on what
+  ; the one before removed or changed, until nothing is left to change. False
+  ; when a change breaks NOT NULL or UNIQUE.
+  fn cascade:boolean (steps:[Step] ch:Changes) {
+    def i:int 0
+    while (i < (array_length steps)) {
+      def s:Step (itemAt steps i)
+      def t:Table (unwrap s.table)
+      def plans:[ChildPlan]
+      def refs:[Reference] (cat.referring(t.name))
+      for refs ref:Reference j {
+        def fk:ForeignKey (unwrap ref.key)
+        def pl:ChildPlan (ChildPlan.of(plans (unwrap ref.child)))
+        for s.gone r:Row k {
+          pl.act(fk fk.onDelete true (ForeignKey.pick(r.v fk.pcols)) r.v)
+        }
+        for s.moved m:Row k2 {
+          def was:Row (itemAt s.before k2)
+          def old:[Value] (ForeignKey.pick(was.v fk.pcols))
+          if (Val.rowKey(old) != Val.rowKey(ForeignKey.pick(m.v fk.pcols))) { pl.act(fk fk.onUpdate false old m.v) }
+        }
+      }
+      for plans p:ChildPlan j2 {
+        if (false == this.carryOut(p steps)) { return false }
+      }
+      i = (i + 1)
+    }
+    return true
+  }
+
+  ; Removes and changes the rows of a child table as planned; what it did is a
+  ; next step.
+  fn carryOut:boolean (p:ChildPlan steps:[Step]) {
+    def c:Table (unwrap p.table)
+    def next:Step (new Step)
+    next.table = c
+    for p.dels d:Row i {
+      if d.live { push next.gone d }
+    }
+    if ((array_length next.gone) > 0) { cat.remove(c next.gone) }
+    def fresh:[Row]
+    for p.rows r:Row j {
+      def f:Row (itemAt p.fresh j)
+      if (r.live && (Val.rowKey(r.v) != Val.rowKey(f.v))) {
+        def was:Row (new Row)
+        was.v = r.v
+        push next.moved r
+        push next.before was
+        push fresh f
+      }
+    }
+    if ((array_length next.moved) > 0) {
+      if (false == cat.update(c next.moved fresh)) { return false }
+    }
+    if (((array_length next.gone) + (array_length next.moved)) > 0) { push steps next }
+    return true
   }
 
   fn execute:string (st:Stmt) {
@@ -543,11 +723,10 @@ class Engine {
       error = "permission"
       return ""
     }
-    if (false == cat.insert(t fresh)) {
-      error = "constraint"
-      return ""
-    }
-    this.logRows("+" t fresh)
+    def mark:int (this.watch())
+    def ok:boolean (cat.insert(t fresh))
+    def none:[Step]
+    if (false == this.settle(ok none rn b mark)) { return "" }
     return ("inserted " + (to_string (array_length fresh)))
   }
 
@@ -574,11 +753,17 @@ class Engine {
     def sp:SelectPlan (unwrap cp.rows)
     def rows:[Row] (Exec.source(rn sp none -1))
     def count:string (to_string (array_length rows))
+    def steps:[Step]
+    def first:Step (new Step)
+    first.table = t
+    push steps first
     if (st.kind == SK.Delete) {
       error = rn.error
       if (error == "") {
+        def at:int (this.watch())
         cat.remove(t rows)
-        this.logRows("-" t rows)
+        first.gone = rows
+        this.settle(true steps rn b at)
       }
       return ("deleted " + count)
     }
@@ -600,20 +785,15 @@ class Engine {
       error = "permission"
       return ""
     }
-    def before:[Row]
-    if (!null? file) {
-      for rows old:Row k2 {
-        def copy:Row (new Row)
-        copy.v = old.v
-        push before copy
-      }
+    for rows old:Row k2 {
+      def copy:Row (new Row)
+      copy.v = old.v
+      push first.before copy
     }
-    if (false == cat.update(t rows fresh)) {
-      error = "constraint"
-      return ""
-    }
-    this.logRows("-" t before)
-    this.logRows("+" t fresh)
+    first.moved = rows
+    def mark:int (this.watch())
+    def ok:boolean (cat.update(t rows fresh))
+    if (false == this.settle(ok steps rn b mark)) { return "" }
     return ("updated " + count)
   }
 }

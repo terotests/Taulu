@@ -683,7 +683,123 @@ class Binder {
       if ((v.kind != 0) && (v.kind != d.ty)) { this.fail("type") }
     }
     t.setup(st.defs)
+    t.checks = st.checks
+    this.foreignKeys(st t)
+    this.checks(t)
     return t
+  }
+
+  ; The CHECK conditions of a table, INT conditions over its row. An unknown
+  ; table name before a column is an unknown column.
+  fn checks:[PExpr] (t:Table) {
+    def out:[PExpr]
+    if (error != "") { return out }
+    for t.checks c:Expr i {
+      def s:Scope (new Scope)
+      def b:Bound (new Bound)
+      b.name = t.name
+      b.plan = (new SourcePlan)
+      for t.cols d:ColDef j {
+        push b.cols d.name
+        push b.types d.ty
+      }
+      push s.sources b
+      def e:PExpr (this.expr(c s))
+      if (error == "table") { error = "column" }
+      this.want(e 1)
+      for s.refs r:PExpr k {
+        r.idx = r.col
+      }
+      push out e
+    }
+    return out
+  }
+
+  ; The foreign keys of CREATE TABLE, with every error of each kind found
+  ; before those of the next kind: table, column, type, constraint.
+  fn foreignKeys:void (st:Stmt t:Table) {
+    def parents:[Table]
+    for st.foreign fd:ForeignDef i {
+      if (fd.parent == t.name) {
+        push parents t
+      } {
+        def e:Entry (cat.find(fd.parent))
+        if (null? e.table) {
+          this.fail("table")
+          return
+        }
+        def p:Table (unwrap e.table)
+        if p.system { this.fail("table") }
+        push parents p
+      }
+    }
+    if (error != "") { return }
+    for st.foreign fd2:ForeignDef i2 {
+      def p2:Table (itemAt parents i2)
+      def fk:ForeignKey (this.foreignKey(fd2 t p2))
+      push t.foreign fk
+    }
+    if (error != "") { return }
+    for t.foreign fk2:ForeignKey i3 {
+      def p3:Table (itemAt parents i3)
+      for fk2.cols c:int j {
+        def a:ColDef (itemAt t.cols c)
+        def b:ColDef (itemAt p3.cols (itemAt fk2.pcols j))
+        if (a.ty != b.ty) { this.fail("type") }
+      }
+    }
+    if (error != "") { return }
+    for t.foreign fk3:ForeignKey i4 {
+      def p4:Table (itemAt parents i4)
+      fk3.via = (this.parentKey(p4 fk3.pcols))
+    }
+  }
+
+  ; The columns of a foreign key; `column` errors.
+  fn foreignKey:ForeignKey (fd:ForeignDef t:Table p:Table) {
+    def fk:ForeignKey (new ForeignKey)
+    fk.parent = fd.parent
+    fk.onDelete = fd.onDelete
+    fk.onUpdate = fd.onUpdate
+    fk.cols = (this.places(t fd.cols))
+    if ((array_length fd.pcols) > 0) {
+      fk.pcols = (this.places(p fd.pcols))
+    } {
+      for p.cols c:ColDef i {
+        if c.primary { push fk.pcols i }
+      }
+      if ((array_length fk.pcols) == 0) { this.fail("column") }
+    }
+    if ((array_length fk.cols) != (array_length fk.pcols)) { this.fail("column") }
+    def ix:Index (new Index)
+    ix.cols = fk.cols
+    fk.rows = ix
+    return fk
+  }
+
+  ; How the parent finds a row by these columns: "" by its PRIMARY KEY or UNIQUE
+  ; column, else the name of a UNIQUE index of exactly these columns; `constraint`
+  ; when there is none.
+  fn parentKey:string (p:Table pcols:[int]) {
+    if ((array_length pcols) == 1) {
+      def c:ColDef (itemAt p.cols (itemAt pcols 0))
+      if c.unique { return "" }
+    }
+    for p.indexes x:Index i {
+      if (x.unique && ((array_length x.cols) == (array_length pcols))) {
+        def all:boolean true
+        for x.cols a:int j {
+          def found:boolean false
+          for pcols b:int k {
+            if (a == b) { found = true }
+          }
+          if (false == found) { all = false }
+        }
+        if all { return x.name }
+      }
+    }
+    this.fail("constraint")
+    return ""
   }
 
   ; `check` is false for a view from the database file: what it reads may have
@@ -742,17 +858,33 @@ class Binder {
     return src
   }
 
+  ; A table that another one refers to, and a UNIQUE index that a foreign key
+  ; uses, stay: `constraint`.
   fn drop:void (st:Stmt) {
     def e:Entry (cat.find(st.name))
     switch st.kind {
       case SK.DropTable {
         this.target(st.name)
+        def refs:[Reference] (cat.referring(st.name))
+        for refs r:Reference i {
+          def child:Table (unwrap r.child)
+          if (child.name != st.name) { this.fail("constraint") }
+        }
       }
       case SK.DropView {
         if (null? e.view) { this.fail("table") }
       }
       case SK.DropIndex {
-        if (null? e.index) { this.fail("table") }
+        if (null? e.index) {
+          this.fail("table")
+          return
+        }
+        def ix:Index (unwrap e.index)
+        def refs2:[Reference] (cat.referring(ix.table))
+        for refs2 r2:Reference i2 {
+          def fk:ForeignKey (unwrap r2.key)
+          if (fk.via == ix.name) { this.fail("constraint") }
+        }
       }
     }
   }

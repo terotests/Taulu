@@ -234,3 +234,31 @@ fn many_pending_transactions_cost_about_as_much_as_one() {
     // One pass for the first, and no more.
     assert_eq!(s.catalog.table("b").unwrap().rows_read(), 20000);
 }
+
+// CHECK and foreign keys on the server
+const FAMILY: &str = "CREATE TABLE p (id INT PRIMARY KEY, n INT CHECK (n >= 0));
+    CREATE TABLE c (id INT, pid INT REFERENCES p ON DELETE CASCADE);
+    INSERT INTO p VALUES (1, 1), (2, 2); INSERT INTO c VALUES (10, 1);";
+
+fn pair(a: i64, b: i64) -> Row {
+    vec![int(a), int(b)].into()
+}
+
+/// What becomes of a transaction of `ann` with the changes on the server of FAMILY.
+fn tried_in_family(changes: &[Op]) -> String {
+    let mut server = Server { catalog: catalog(FAMILY), copies: Copies { users: vec!["ann".to_string()], ..Copies::default() } };
+    let (outcomes, _) = server.push("ann", &pending(1, changes)).unwrap();
+    outcomes[0].clone().unwrap_or("accepted".to_string())
+}
+
+case!(a_row_that_breaks_a_check_is_constraint, tried_in_family(&[add("p", pair(3, -1))]), "constraint");
+case!(a_child_without_its_parent_is_constraint, tried_in_family(&[add("c", pair(11, 9))]), "constraint");
+case!(a_parent_added_later_in_the_transaction_is_enough, tried_in_family(&[add("c", pair(11, 3)), add("p", pair(3, 0))]), "accepted");
+case!(removing_a_parent_that_a_child_refers_to_is_constraint, tried_in_family(&[remove("p", pair(1, 1))]), "constraint");
+case!(removing_a_parent_with_its_children_is_accepted, tried_in_family(&[remove("p", pair(1, 1)), remove("c", pair(10, 1))]), "accepted");
+case!(a_parent_that_comes_back_with_its_key_is_accepted, tried_in_family(&[remove("p", pair(1, 1)), add("p", pair(1, 5))]), "accepted");
+case!(a_rejected_transaction_with_a_broken_key_changes_nothing, {
+    let mut server = Server { catalog: catalog(FAMILY), copies: Copies { users: vec!["ann".to_string()], ..Copies::default() } };
+    server.push("ann", &pending(1, &[add("p", pair(3, 3)), add("c", pair(11, 9))])).unwrap();
+    set_in(&server.catalog, "SELECT id FROM p")
+}, set_in(&catalog(FAMILY), "SELECT id FROM p"));

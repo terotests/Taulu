@@ -403,3 +403,54 @@ fn many_records_do_not_each_cost_a_pass() {
 }
 
 case!(a_row_fits_a_table_by_number_and_types, { let c = catalog(&[]); let t = c.table("t").unwrap(); [vec![Value::Int(1), Value::Null], vec![Value::Int(1)], vec![Value::Int(1), Value::text("a")]].map(|r| t.fits(&r.into())) }, [true, false, false]);
+
+// Foreign keys and savepoints
+const FAMILY: &str = "CREATE TABLE p (id INT PRIMARY KEY, a INT, b TEXT); CREATE UNIQUE INDEX pab ON p (b, a);
+    CREATE TABLE c (pid INT REFERENCES p, x INT, y TEXT, FOREIGN KEY (x, y) REFERENCES p (a, b));
+    CREATE TABLE s (id INT PRIMARY KEY, up INT REFERENCES s);
+    INSERT INTO p VALUES (1, 10, 'x'), (2, 20, 'y'); INSERT INTO c VALUES (1, 10, 'x'), (NULL, 20, NULL);";
+
+fn family() -> Catalog {
+    crate::exec::tests::catalog(FAMILY)
+}
+
+fn values(list: &[Value]) -> Row {
+    list.to_vec().into()
+}
+
+case!(a_key_is_a_unique_column_or_a_unique_index_in_any_order, { let c = family(); let p = c.table("p").unwrap(); (p.is_key(&[0]), p.is_key(&[1, 2]), p.is_key(&[2, 1]), p.is_key(&[1]), p.is_key(&[0, 1])) }, (true, true, true, false, false));
+case!(has_key_finds_a_key_by_its_columns, { let c = family(); let p = c.table("p").unwrap(); (p.has_key(&[0], &[Value::Int(2)]), p.has_key(&[1, 2], &[Value::Int(20), Value::text("y")]), p.has_key(&[2, 1], &[Value::text("y"), Value::Int(20)]), p.has_key(&[1, 2], &[Value::Int(20), Value::text("x")])) }, (true, true, true, false));
+case!(referring_lists_the_foreign_keys_of_a_parent, { let c = family(); (c.referring("p"), c.referring("s"), c.referring("c")) }, (vec![("c".to_string(), 0), ("c".to_string(), 1)], vec![("s".to_string(), 0)], vec![]));
+case!(a_parent_cannot_be_dropped_while_a_child_refers_to_it, { let mut c = family(); (c.drop_table("p"), c.drop_table("c"), c.drop_table("p")) }, (Err(Error::Constraint), Ok(()), Ok(())));
+case!(a_table_that_refers_only_to_itself_can_be_dropped, family().drop_table("s"), Ok(()));
+case!(the_unique_index_of_a_foreign_key_cannot_be_dropped, { let mut c = family(); c.create_index("pba", "p", vec![1, 2], true, true).unwrap(); (c.drop_index("pab"), c.drop_index("pba")) }, (Ok(()), Err(Error::Constraint)));
+case!(an_added_row_needs_its_parent, { let c = family(); (c.check_references(&[("c".to_string(), values(&[Value::Int(2), Value::Null, Value::Null]))], &[]), c.check_references(&[("c".to_string(), values(&[Value::Int(3), Value::Null, Value::Null]))], &[])) }, (Ok(()), Err(Error::Constraint)));
+case!(a_row_with_a_null_in_its_key_is_not_checked, family().check_references(&[("c".to_string(), values(&[Value::Null, Value::Int(99), Value::Null]))], &[]), Ok(()));
+case!(a_removed_key_may_not_be_referred_to, { let mut c = family(); c.delete("p", &[0]).unwrap(); c.check_references(&[], &[("p".to_string(), values(&[Value::Int(1), Value::Int(10), Value::text("x")]))]) }, Err(Error::Constraint));
+case!(a_removed_key_that_nobody_refers_to_is_fine, { let mut c = family(); c.delete("p", &[1]).unwrap(); c.check_references(&[], &[("p".to_string(), values(&[Value::Int(2), Value::Int(20), Value::text("y")]))]) }, Ok(()));
+case!(a_removed_key_that_another_row_has_now_is_fine, family().check_references(&[], &[("p".to_string(), values(&[Value::Int(1), Value::Int(10), Value::text("x")]))]), Ok(()));
+
+#[test]
+fn undo_to_a_savepoint_undoes_only_what_came_after_it() {
+    let mut c = catalog(&[[1, 1]]);
+    c.begin().unwrap();
+    c.insert("t", vec![row([2, 2])]).unwrap();
+    let savepoint = c.savepoint();
+    c.insert("t", vec![row([3, 3])]).unwrap();
+    c.delete("t", &[0]).unwrap();
+    c.undo_to(savepoint).unwrap();
+    assert_eq!((rows(&c), c.in_transaction()), (vec![row([1, 1]), row([2, 2])], true));
+}
+
+#[test]
+fn a_savepoint_outside_a_transaction_ends_with_it() {
+    let mut c = catalog(&[[1, 1]]);
+    let savepoint = c.savepoint();
+    c.insert("t", vec![row([2, 2])]).unwrap();
+    c.undo_to(savepoint).unwrap();
+    let undone = (rows(&c), c.in_transaction());
+    let savepoint = c.savepoint();
+    c.insert("t", vec![row([3, 3])]).unwrap();
+    c.keep(savepoint).unwrap();
+    assert_eq!((undone, rows(&c), c.in_transaction()), ((vec![row([1, 1])], false), vec![row([1, 1]), row([3, 3])], false));
+}

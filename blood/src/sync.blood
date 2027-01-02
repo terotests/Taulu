@@ -122,8 +122,30 @@ priv fn try_changes(mut db: Catalog, mut guards: Map<u32, Vec<Expr>>, mut run: R
             return if kind == .Table { "conflict" } else { kind.word() }
         }
     }
+    if !constraints_hold(mut db, changes) {
+        db.rollback()?
+        return "constraint"
+    }
     db.commit()?
     ""
+}
+
+/// Whether the tables, with `changes` applied, keep their CHECKs and foreign keys: judged on the
+/// finished tables, as a statement's are.
+priv fn constraints_hold(mut db: Catalog, changes: [Change]) -> bool {
+    let added: Vec<RowOf> = []
+    let removed: Vec<RowOf> = []
+    for c in changes {
+        match c {
+            .Add { table, row } => added.push(RowOf { table: db.table_id(table) ?? 0, row: row.clone() })
+            .Remove { table, row } => removed.push(RowOf { table: db.table_id(table) ?? 0, row: row.clone() })
+            _ => {}
+        }
+    }
+    for a in added {
+        if (try check_constraints(db, a.table, [a.row.clone()])).is_err() { return false }
+    }
+    references_hold(mut db, added, removed)
 }
 
 /// Applies one change as the session's user, or tells why not: `Table` stands for a conflict.

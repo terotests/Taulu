@@ -186,19 +186,44 @@ pub enum Statement {
     Select(Box<Query>),
 }
 
+/// `checks` are the CHECK conditions of the columns and of the table, in the
+/// order written, and `foreign` its foreign keys.
 pub struct CreateTable {
     pub name: string,
     pub cols: Vec<ColumnDef>,
+    pub checks: Vec<Rc<Expr>>,
+    pub foreign: Vec<ForeignDef>,
 }
 
 /// `negative_text` is a default like `-'a'`, which has no type.
 pub struct ColumnDef {
     pub name: string,
     pub ty: Ty,
+    pub primary: bool,
     pub not_null: bool,
     pub unique: bool,
     pub default: Value,
     pub negative_text: bool,
+}
+
+/// What a foreign key does to the child rows of a parent row that is gone.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Action {
+    NoAction,
+    Restrict,
+    Cascade,
+    SetNull,
+}
+
+/// `FOREIGN KEY (cols) REFERENCES parent [(parent_cols)] [ON DELETE a] [ON UPDATE a]`,
+/// or the same as a column constraint with the one column. `parent_cols` is
+/// empty when the parent's PRIMARY KEY is meant.
+pub struct ForeignDef {
+    pub cols: Vec<string>,
+    pub parent: string,
+    pub parent_cols: Vec<string>,
+    pub on_delete: Action,
+    pub on_update: Action,
 }
 
 pub struct CreateView {

@@ -14,10 +14,20 @@ pub struct Index { name: str, cols: Vec<u32>, unique: bool, live: bool, map: Map
 /// A CREATE POLICY. Its condition is bound when it is used, for the user of that moment.
 pub struct Policy { name: str, reads_only: bool, roles: Vec<str>, cond: Ex, text: u32 }
 
+/// A foreign key: the columns `cols` of the table refer to the columns `parent_cols` of the table
+/// `parent`, which are a PRIMARY KEY, a UNIQUE column or the columns of a UNIQUE index.
+pub struct Reference { cols: Vec<u32>, parent: u32, parent_cols: Vec<u32>, on_delete: Action, on_update: Action }
+
+/// A row of a table, as a statement added or removed it.
+pub struct RowOf { table: u32, row: Vec<Value> }
+
 /// `text` here and below is the place of the CREATE among the catalog's `texts`.
 pub struct TableData {
     name: str
     cols: Vec<ColumnDef>
+    /// The CHECK conditions, bound when they are used, and the foreign keys.
+    checks: Vec<Ex>
+    refs: Vec<Reference>
     rows: Vec<Vec<Value>>
     keys: Vec<KeyIndex>
     indexes: Vec<Index>
@@ -94,6 +104,8 @@ pub struct Catalog {
     texts: Vec<str>
     /// The text of the statement that runs now, when it is a CREATE and there is a database file.
     statement: str
+    /// Whether the changes of the running statement are logged so that it can be undone as a whole.
+    saving: bool
 }
 
 /// The user that owns every database; no rule limits it.
@@ -105,7 +117,7 @@ pub fn is_system(name: str) -> bool { name == "taulu_pending" || name == "taulu_
 pub fn Catalog.new() -> Catalog {
     Catalog {
         names: Map.new(), tables: [], views: [], undo: [], open: false, temps: [], recording: false, changes: [],
-        user: ADMIN, copied: false, roles: Map.new(), users: Map.new(), texts: [], statement: "",
+        user: ADMIN, copied: false, roles: Map.new(), users: Map.new(), texts: [], statement: "", saving: false,
     }
 }
 
@@ -121,7 +133,7 @@ pub fn Catalog.table_id(c: Catalog, name: str) -> u32 fails { SqlError } {
     fail no_table()
 }
 
-priv fn log(mut c: Catalog, move u: Undo) { if c.open { c.undo.push(move u) } }
+priv fn log(mut c: Catalog, move u: Undo) { if c.open || c.saving { c.undo.push(move u) } }
 
 /// Keeps the text of the CREATE that runs, and gives its place.
 priv fn keep_text(mut c: Catalog) -> u32 {
@@ -142,7 +154,13 @@ pub fn Catalog.create_table(mut c: Catalog, name: str, cols: Vec<ColumnDef>) fai
         if cols[i].unique { keys.push(KeyIndex { col: i.to_u32(), map: Map.new() }) }
     }
     let text = keep_text(mut c)
-    c.tables.push(TableData { name: name.clone(), cols: cols.clone(), rows: [], keys, indexes: [], policies: [], text, places: Map.new(), placed: false, searched: false })
+    c.tables.push(TableData { name: name.clone(), cols: cols.clone(), rows: [], checks: [], refs: [], keys, indexes: [], policies: [], text, places: Map.new(), placed: false, searched: false })
+}
+
+/// Gives the table made last its CHECK conditions and foreign keys, which the binder has checked.
+pub fn Catalog.constrain(mut c: Catalog, table: u32, checks: Vec<Ex>, refs: Vec<Reference>) {
+    c.tables[table].checks = checks.clone()
+    c.tables[table].refs = refs.clone()
 }
 
 pub fn Catalog.create_view(mut c: Catalog, name: str, cols: Vec<str>, move q: Query) fails { SqlError } {
@@ -159,6 +177,8 @@ priv fn release(mut c: Catalog, entry: Entry) {
             c.tables[id].keys = []
             c.tables[id].indexes = []
             c.tables[id].policies = []
+            c.tables[id].checks = []
+            c.tables[id].refs = []
             forget_places(mut c.tables[id])
         }
         .Index { table, at } => if at.to_u64() < c.tables[table].indexes.len() {
@@ -180,6 +200,10 @@ pub fn Catalog.drop_entry(mut c: Catalog, name: str, view_wanted: bool) fails { 
     let .Some(entry) = c.names.lookup(name) else { fail no_table() }
     if entry is .Index { .. } || (entry is .View(_)) != view_wanted { fail no_table() }
     if entry is .Table(id) {
+        // Another table that refers to it keeps it; one that refers only to itself does not.
+        for other in c.live_tables() {
+            if other != id && c.tables[other].refs.any({ r => r.parent == id }) { fail violated() }
+        }
         for at in 0..c.tables[id].indexes.len() {
             if !c.tables[id].indexes[at].live { continue }
             let index_name = c.tables[id].indexes[at].name.clone()
@@ -193,8 +217,33 @@ pub fn Catalog.drop_entry(mut c: Catalog, name: str, view_wanted: bool) fails { 
 pub fn Catalog.drop_index(mut c: Catalog, name: str) fails { SqlError } {
     let .Some(entry) = c.names.lookup(name) else { fail no_table() }
     let .Index { table, at } = entry else { fail no_table() }
+    if c.tables[table].indexes[at].unique && index_needed(c, table, at) { fail violated() }
     c.tables[table].indexes[at].live = false
     forget(mut c, name, entry)
+}
+
+/// Whether a foreign key refers to the columns of the UNIQUE index `at` of `table`, and no UNIQUE
+/// column or other UNIQUE index has the same columns.
+priv fn index_needed(c: Catalog, table: u32, at: u32) -> bool {
+    let t = c.tables[table]
+    let cols = t.indexes[at].cols
+    if cols.len() == 1 && t.cols[cols[0]].unique { return false }
+    for i in 0..t.indexes.len() {
+        if i != at.to_u64() && t.indexes[i].live && t.indexes[i].unique && same_set(t.indexes[i].cols, cols) { return false }
+    }
+    for child in c.live_tables() {
+        if c.tables[child].refs.any({ r => r.parent == table && same_set(r.parent_cols, cols) }) { return true }
+    }
+    false
+}
+
+/// Whether `a` and `b` hold the same columns, in any order; neither holds one twice.
+pub fn same_set(a: Vec<u32>, b: Vec<u32>) -> bool { a.len() == b.len() && !a.any({ x => !b.contains(x) }) }
+
+/// Whether the columns `cols` of `t` are its PRIMARY KEY, a UNIQUE column or those of a UNIQUE index.
+pub fn TableData.is_unique(t: TableData, cols: Vec<u32>) -> bool {
+    if cols.len() == 1 && t.cols[cols[0]].unique { return true }
+    t.indexes.any { ix => ix.live && ix.unique && same_set(ix.cols, cols) }
 }
 
 /// The values of the columns of `ix` in `row`, or `None` when one is NULL.
@@ -588,4 +637,103 @@ priv fn by_key(t: TableData, rows: Vec<Vec<Value>>) -> Vec<u32> {
         out.push(id)
     }
     out
+}
+
+/// Starts a statement whose changes are undone together when it fails; gives the place in the
+/// undo log to go back to.
+pub fn Catalog.mark(mut c: Catalog) -> u64 {
+    c.saving = true
+    c.undo.len()
+}
+
+/// Ends the statement that `mark` started: undoes what it changed when it `failed`. Outside a
+/// transaction nothing of it stays in the log.
+pub fn Catalog.settle(mut c: Catalog, mark: u64, failed: bool) {
+    if failed {
+        let tail: Vec<Undo> = []
+        while c.undo.len() > mark { tail.push(c.undo.pop() catch { NotFound {} => break }) }
+        for u in move tail { undo_one(mut c, move u) }
+    }
+    if !c.open { c.undo.truncate(mark) }
+    c.saving = false
+}
+
+/// The values of the columns `cols` in `row`, in that order, or `None` when one is NULL.
+pub fn values_at(row: [Value], cols: Vec<u32>) -> Option<Vec<Value>> {
+    let key: Vec<Value> = Vec.with_capacity(cols.len())
+    for col in cols {
+        if is_null(row[col]) { return .None }
+        key.push(row[col].clone())
+    }
+    .Some(key)
+}
+
+/// Adds to `ids` the places of the rows of `t` that have `key` in the columns `cols`, through a key
+/// or an index of exactly those columns; `false` when there is none and the rows must be read.
+priv fn find_by(t: TableData, cols: Vec<u32>, key: [Value], mut ids: Vec<u32>) -> bool {
+    if !can_find(t, cols) { return false }
+    if cols.len() == 1 && t.keys.find_index({ k => k.col == cols[0] }) is .Some(i) {
+        if t.keys[i].map.lookup(key[0]) is .Some(id) { ids.push(id) }
+        return true
+    }
+    for at in 0..t.indexes.len() {
+        if !t.indexes[at].live || !same_set(t.indexes[at].cols, cols) { continue }
+        let ordered: Vec<Value> = []
+        for c in t.indexes[at].cols { ordered.push(key[cols.find_index({ x => x == c }) ?? 0].clone()) }
+        t.find(at.to_u32(), ordered, mut ids)
+        break
+    }
+    true
+}
+
+/// Whether a key or an index of `t` finds rows by the columns `cols`.
+priv fn can_find(t: TableData, cols: Vec<u32>) -> bool {
+    cols.len() == 1 && t.keys.any({ k => k.col == cols[0] }) || t.indexes.any({ ix => ix.live && same_set(ix.cols, cols) })
+}
+
+/// Makes the rows of `table` found by the columns `cols` without reading the table, for the rest of
+/// the statement, when no key or index does so: an index without a name, kept up to date as the
+/// others are, which `drop_helpers` takes away.
+pub fn Catalog.help_find(mut c: Catalog, table: u32, cols: Vec<u32>) {
+    if can_find(c.tables[table], cols) { return }
+    let ix = Index { name: "", cols: cols.clone(), unique: false, live: true, map: Map.new(), text: 0 }
+    let t = c.tables[table]
+    for id in 0..t.rows.len() {
+        if index_key(ix, t.rows[id]) is .Some(key) { ix.map.push_entry(key, id.to_u32()) }
+    }
+    c.tables[table].indexes.push(move ix)
+}
+
+pub fn Catalog.drop_helpers(mut c: Catalog) {
+    for t in mut c.tables {
+        while !t.indexes.is_empty() && t.indexes[t.indexes.len() - 1].name.is_empty() { t.indexes.truncate(t.indexes.len() - 1) }
+    }
+}
+
+/// Whether a row of `t` has the values `key` in the columns `cols`.
+pub fn TableData.holds(t: TableData, cols: Vec<u32>, key: Vec<Value>) -> bool {
+    let ids: Vec<u32> = []
+    if find_by(t, cols, key, mut ids) { return !ids.is_empty() }
+    t.rows.any { r => values_at(r, cols) is .Some(k) && k == key }
+}
+
+/// The places, ascending, of the rows of `t` whose values in the columns `cols` are one of `keys`:
+/// through a key or an index when there is one, otherwise in one pass.
+pub fn TableData.rows_with(t: TableData, cols: Vec<u32>, keys: Set<Vec<Value>>) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    let indexed = true
+    for k in keys.items_view() {
+        if !find_by(t, cols, k, mut ids) {
+            indexed = false
+            break
+        }
+    }
+    if !indexed {
+        ids.clear()
+        for id in 0..t.rows.len() {
+            if values_at(t.rows[id], cols) is .Some(k) && keys.contains(k) { ids.push(id.to_u32()) }
+        }
+    }
+    ids.sort()
+    ids
 }

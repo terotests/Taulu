@@ -108,3 +108,15 @@ case!(coalesce_stops_at_the_first_value, value("COALESCE(1, 9223372036854775807 
 case!(a_subquery_whose_value_is_needed_overflows, value("(SELECT 9223372036854775807 + 1)"), "overflow");
 case!(an_overflow_in_a_condition_overflows, rows("SELECT id FROM t WHERE n + 9223372036854775800 > 0"), "overflow");
 case!(null_in_arithmetic_does_not_overflow, value("NULL * 9223372036854775807 + 9223372036854775807"), "NULL");
+
+// CHECK
+fn checked(a: Value, b: Value) -> Result<(), Error> {
+    let c = catalog("CREATE TABLE k (a INT CHECK (a > 0), b INT, CHECK (a < b OR b IS NULL), CHECK (b - 1 < 100))");
+    check_row(c.table("k").unwrap(), &vec![a, b].into(), &c)
+}
+
+case!(a_row_that_makes_every_check_true_passes, checked(Value::Int(1), Value::Int(2)), Ok(()));
+case!(a_check_that_is_zero_is_broken, checked(Value::Int(0), Value::Null), Err(Error::Constraint));
+case!(a_check_that_is_null_passes, checked(Value::Null, Value::Null), Ok(()));
+case!(every_check_of_the_table_is_judged, (checked(Value::Int(5), Value::Int(3)), checked(Value::Int(1), Value::Int(200))), (Err(Error::Constraint), Err(Error::Constraint)));
+case!(an_overflow_in_a_check_is_overflow, checked(Value::Null, Value::Int(i64::MIN)), Err(Error::Overflow));

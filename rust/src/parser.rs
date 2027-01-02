@@ -11,6 +11,14 @@ type Parsed<T> = Result<T, Error>;
 /// parsing, so that no later step (binding, evaluating) recurses deeper either.
 pub const MAX_DEPTH: usize = 450;
 
+/// The items of a CREATE TABLE, the constraints of the columns with those of the table.
+#[derive(Default)]
+struct TableParts {
+    columns: Vec<ColumnDef>,
+    checks: Vec<Expr>,
+    foreign: Vec<ForeignKey>,
+}
+
 pub struct Parser {
     script: String,
     tokens: Vec<Token>,
@@ -257,12 +265,14 @@ impl Parser {
                 self.need_key("TABLE")?;
                 let name = self.name()?;
                 self.need_sym("(")?;
-                let columns = self.list(Parser::column_def)?;
+                let mut table = TableParts::default();
+                self.list(|p| p.table_item(&mut table))?;
                 self.need_sym(")")?;
-                if columns.iter().filter(|c| c.primary).count() > 1 {
+                let TableParts { columns, checks, foreign } = table;
+                if columns.is_empty() || columns.iter().filter(|c| c.primary).count() > 1 {
                     return Err(Error::Syntax);
                 }
-                Ok(Statement::CreateTable { name, columns })
+                Ok(Statement::CreateTable { name, columns, checks, foreign })
             }
             "DROP" if self.key("VIEW") => Ok(Statement::DropView(self.name()?)),
             "DROP" if self.key("INDEX") => Ok(Statement::DropIndex(self.name()?)),
@@ -328,7 +338,83 @@ impl Parser {
         Ok(Statement::CreatePolicy { name, table, all, roles, cond })
     }
 
-    fn column_def(&mut self) -> Parsed<ColumnDef> {
+    /// An item of the list of CREATE TABLE: a column, or a CHECK or FOREIGN KEY of
+    /// the table.
+    fn table_item(&mut self, table: &mut TableParts) -> Parsed<()> {
+        if self.key("CHECK") {
+            let check = self.check()?;
+            table.checks.push(check);
+        } else if self.key("FOREIGN") {
+            self.need_key("KEY")?;
+            self.need_sym("(")?;
+            let columns = self.list(Parser::name)?;
+            self.need_sym(")")?;
+            let key = self.references(columns)?;
+            table.foreign.push(key);
+        } else {
+            let column = self.column_def(table)?;
+            table.columns.push(column);
+        }
+        Ok(())
+    }
+
+    /// `(cond)` after CHECK.
+    fn check(&mut self) -> Parsed<Expr> {
+        self.need_sym("(")?;
+        let cond = self.expr()?;
+        self.need_sym(")")?;
+        Ok(cond)
+    }
+
+    /// `REFERENCES parent [(p, ...)] [ON DELETE action] [ON UPDATE action]`, the
+    /// child columns given.
+    fn references(&mut self, columns: Vec<String>) -> Parsed<ForeignKey> {
+        self.need_key("REFERENCES")?;
+        let parent = self.name()?;
+        let parent_columns = self.name_list()?;
+        let mut key = ForeignKey {
+            columns,
+            parent,
+            parent_columns,
+            on_delete: Action::NoAction,
+            on_update: Action::NoAction,
+        };
+        let (mut delete, mut update) = (false, false);
+        while self.key("ON") {
+            let on_delete = self.key("DELETE");
+            if !on_delete {
+                self.need_key("UPDATE")?;
+            }
+            let seen = if on_delete { &mut delete } else { &mut update };
+            if std::mem::replace(seen, true) {
+                return Err(Error::Syntax);
+            }
+            let action = self.action()?;
+            if on_delete {
+                key.on_delete = action;
+            } else {
+                key.on_update = action;
+            }
+        }
+        Ok(key)
+    }
+
+    fn action(&mut self) -> Parsed<Action> {
+        if self.key("NO") {
+            self.need_key("ACTION")?;
+            Ok(Action::NoAction)
+        } else if self.key("RESTRICT") {
+            Ok(Action::Restrict)
+        } else if self.key("CASCADE") {
+            Ok(Action::Cascade)
+        } else {
+            self.need_key("SET")?;
+            self.need_key("NULL")?;
+            Ok(Action::SetNull)
+        }
+    }
+
+    fn column_def(&mut self, table: &mut TableParts) -> Parsed<ColumnDef> {
         let name = self.name()?;
         let ty = if self.key("INT") {
             Type::Int
@@ -349,6 +435,12 @@ impl Parser {
                 def.not_null = true;
             } else if self.key("UNIQUE") {
                 def.unique = true;
+            } else if self.key("CHECK") {
+                let check = self.check()?;
+                table.checks.push(check);
+            } else if self.is_key("REFERENCES") {
+                let key = self.references(vec![def.name.clone()])?;
+                table.foreign.push(key);
             } else if self.key("DEFAULT") {
                 let minus = self.sym("-");
                 def.default = Some(if minus && self.smallest() {

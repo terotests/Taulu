@@ -267,6 +267,29 @@ class Security {
     }
     return all
   }
+
+  ; Everything a statement, or a transaction pushed to a server, changed,
+  ; judged at its end as constraints see it, whatever the policies: "" when the
+  ; rows that it added or changed hold their CHECK conditions and the foreign
+  ; keys hold, else `constraint`, or `overflow` from a condition.
+  sfn judge:string (run:Run cat:Catalog ch:Changes checks:CheckMap) {
+    for ch.tables es:Edits i {
+      def t:Table (unwrap es.table)
+      def list:[PExpr] (checks.of(t.name))
+      if ((array_length list) > 0) {
+        for es.list ed:Edit j {
+          def r:Row (unwrap ed.row)
+          if (r.live && Evaluator.breaks(run list r)) {
+            if (run.error != "") { return run.error }
+            return "constraint"
+          }
+        }
+      }
+    }
+    if (false == cat.keysHold(ch)) { return "constraint" }
+    return ""
+  }
+
   sfn holds:boolean (run:Run conds:[PExpr] r:Row) {
     def env:Env (new Env)
     env.row = r

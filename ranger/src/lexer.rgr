@@ -21,7 +21,7 @@ class Lexer {
   def toks:[Token]
 
   Constructor () {
-    def kw:string "select distinct from where group by having union all except intersect order asc desc limit offset as cross join inner left outer on create table drop insert into values update set delete begin commit rollback int text null primary key not unique default and or is in between like case when then else end exists with recursive view over partition rows unbounded preceding current row following index role user policy for to using sync current_user"
+    def kw:string "select distinct from where group by having union all except intersect order asc desc limit offset as cross join inner left outer on create table drop insert into values update set delete begin commit rollback int text null primary key not unique default and or is in between like case when then else end exists with recursive view over partition rows unbounded preceding current row following index role user policy for to using sync current_user check references foreign cascade restrict action no"
     def fns:string "length upper lower substr abs coalesce nullif count sum avg min max row_number rank dense_rank ntile lag lead first_value last_value"
     def a:[string] (strsplit kw " ")
     for a w:string i {

@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use crate::ast::*;
 use crate::binder::Binder;
-use crate::catalog::{Catalog, Policy};
+use crate::catalog::{Catalog, Policy, Touch};
 use crate::evaluate::Ctx;
 use crate::exec;
 use crate::journal;
@@ -15,7 +15,7 @@ use crate::security::is_schema;
 use crate::sync;
 use crate::sync::Ledger;
 use crate::value;
-use crate::value::{Row, Value};
+use crate::value::{KeyTable, Row, Value};
 use crate::vfs;
 use crate::vfs::Disk;
 
@@ -78,6 +78,24 @@ fn done(ok: bool) -> Result<string, string> {
     } else {
         Err(fail("transaction"))
     }
+}
+
+/// `overflow` when a CHECK of the rows could not be computed, else
+/// `constraint` when a row breaks one.
+fn keep_checks(ctx: &mut Ctx, cat: &Catalog, checks: &Vec<PExpr>, rows: &Vec<Row>) -> Result<bool, string> {
+    let mut kept = true;
+    if checks.len() > 0 {
+        for r in rows.iter() {
+            kept = ctx.keeps(cat, checks, r) && kept;
+        }
+    }
+    if ctx.failed() {
+        return Err(ctx.error.clone());
+    }
+    if !kept {
+        return Err(fail("constraint"));
+    }
+    Ok(true)
 }
 
 fn context(b: &Binder) -> Ctx {
@@ -236,9 +254,7 @@ impl Engine {
     /// The ops of a statement that has just succeeded.
     fn ops(&self, s: &Statement, text: &str) -> string {
         match s {
-            Statement::Insert(i) => journal::row_ops(&i.table, &self.cat.changes()),
-            Statement::Update(u) => journal::row_ops(&u.table, &self.cat.changes()),
-            Statement::Delete(d) => journal::row_ops(&d.table, &self.cat.changes()),
+            Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => journal::row_ops(&self.cat, &self.cat.changes()),
             _ => {
                 if is_schema(s) {
                     journal::schema_op(text)
@@ -409,7 +425,8 @@ impl Engine {
     fn sync_with(&mut self, server: &mut Engine) -> Result<string, string> {
         let pending = if self.ledger.copy > 0 { vfs::read(&self.disk, self.ledger.from) } else { String::new() };
         let access = server.access();
-        let x = sync::exchange(&self.ledger, &pending, &mut server.cat, &mut server.ledger, &access)?;
+        let checks = Binder::new().all_checks(&server.cat);
+        let x = sync::exchange(&self.ledger, &pending, &mut server.cat, &mut server.ledger, &access, &checks)?;
         if sync::deliver(&x, &server.disk, server.end, &self.disk, self.end) < 0 {
             return Err(storage());
         }
@@ -431,6 +448,19 @@ impl Engine {
                 }
                 let cols = Binder::new().table_columns(c)?;
                 self.cat.create_table(&c.name, cols);
+                // made first, so that a foreign key may refer to its own table;
+                // a failed statement takes it back
+                let t = self.cat.table(&c.name);
+                for i in 0..c.cols.len() {
+                    if c.cols[i].primary {
+                        self.cat.tables[t as usize].primary = i as int;
+                    }
+                }
+                let foreign = Binder::new().constraints(&self.cat, t, c)?;
+                for cond in c.checks.iter() {
+                    self.cat.tables[t as usize].checks.push(Rc::clone(cond));
+                }
+                self.cat.refer(t, foreign);
                 done(true)
             }
             Statement::CreateView(c) => {
@@ -449,8 +479,12 @@ impl Engine {
                 done(true)
             }
             Statement::DropTable(name) => {
-                if self.cat.own_table(name) < 0 {
+                let t = self.cat.own_table(name);
+                if t < 0 {
                     return Err(fail("table"));
+                }
+                if self.cat.referenced(t) {
+                    return Err(fail("constraint"));
                 }
                 self.cat.drop_name(name);
                 done(true)
@@ -471,7 +505,10 @@ impl Engine {
                 done(true)
             }
             Statement::DropIndex(name) => {
-                Binder::new().drop_index(&self.cat, name)?;
+                let index = Binder::new().drop_index(&self.cat, name)?;
+                if self.cat.index_in_use(index) {
+                    return Err(fail("constraint"));
+                }
                 self.cat.drop_index(name);
                 done(true)
             }
@@ -580,11 +617,14 @@ impl Engine {
             rows.push(value::row(v));
         }
         security::check_new(&mut ctx, &self.cat, &plan.check, &rows)?;
+        let checks = binder.checks(&self.cat, plan.table)?;
+        keep_checks(&mut ctx, &self.cat, &checks, &rows)?;
         for r in rows.iter() {
             if !self.cat.insert(plan.table, r) {
                 return Err(fail("constraint"));
             }
         }
+        self.follow_keys()?;
         Ok(format!("inserted {}\n", given.len()))
     }
 
@@ -610,9 +650,12 @@ impl Engine {
             return Err(ctx.error.clone());
         }
         security::check_new(&mut ctx, &self.cat, &plan.check, &rows)?;
+        let checks = binder.checks(&self.cat, plan.table)?;
+        keep_checks(&mut ctx, &self.cat, &checks, &rows)?;
         if !self.cat.update(plan.table, &slots, &rows) {
             return Err(fail("constraint"));
         }
+        self.follow_keys()?;
         Ok(format!("updated {}\n", slots.len()))
     }
 
@@ -628,6 +671,138 @@ impl Engine {
         for slot in slots.iter() {
             self.cat.delete(plan.table, *slot);
         }
+        self.follow_keys()?;
         Ok(format!("deleted {}\n", slots.len()))
+    }
+
+    // ---- foreign keys
+
+    /// After the rows of a statement are in place: runs the actions of the
+    /// foreign keys that refer to rows it removed or whose keys it changed,
+    /// then the actions on what those changed, until nothing more changes.
+    /// Then the rows an action changed must keep the CHECKs of their tables,
+    /// and everything the statement changed must keep every foreign key.
+    fn follow_keys(&mut self) -> Result<bool, string> {
+        if !self.cat.has_foreign() {
+            return Ok(true);
+        }
+        let start = self.cat.statement_start();
+        let mut from = start;
+        let mut acted = false;
+        while self.cat.log_size() > from {
+            let touched = self.cat.touched(from);
+            from = self.cat.log_size();
+            self.act(&touched)?;
+            acted = acted || self.cat.log_size() > from;
+        }
+        if acted {
+            let mut ctx = Ctx::new(0, 0, 0);
+            let mut tables: Vec<int> = Vec::new();
+            let mut rows: Vec<Vec<Row>> = Vec::new();
+            for t in self.cat.touched(start).iter() {
+                if t.alive {
+                    let mut i: usize = 0;
+                    while i < tables.len() && tables[i] != t.table {
+                        i += 1;
+                    }
+                    if i == tables.len() {
+                        tables.push(t.table);
+                        rows.push(vec![]);
+                    }
+                    rows[i].push(Rc::clone(&t.new));
+                }
+            }
+            for i in 0..tables.len() {
+                let checks = Binder::new().checks(&self.cat, tables[i])?;
+                keep_checks(&mut ctx, &self.cat, &checks, &rows[i])?;
+            }
+        }
+        if !self.cat.keys_hold(start) {
+            return Err(fail("constraint"));
+        }
+        Ok(true)
+    }
+
+    /// One round of actions: for each foreign key that refers to a table
+    /// whose rows `touched` removed or changed, the child rows of the keys
+    /// that are gone get the key's action.
+    fn act(&mut self, touched: &Vec<Touch>) -> Result<bool, string> {
+        let mut parents: Vec<int> = Vec::new();
+        for t in touched.iter() {
+            if t.had && !parents.contains(&t.table) {
+                parents.push(t.table);
+            }
+        }
+        for p in parents.iter() {
+            for c in self.cat.children(*p).iter() {
+                let child = c[0];
+                let f = c[1];
+                let mut deleted = KeyTable::new();
+                let mut updated = KeyTable::new();
+                let mut new_keys: Vec<Row> = Vec::new();
+                for t in touched.iter() {
+                    if t.had && t.table == *p {
+                        let old = self.cat.parent_key(child, f, &t.old);
+                        if !value::has_null(&old) {
+                            if !t.alive {
+                                deleted.add(&old);
+                            } else {
+                                let new = self.cat.parent_key(child, f, &t.new);
+                                if !value::same_row(&old, &new) && updated.insert(&old) {
+                                    new_keys.push(new);
+                                }
+                            }
+                        }
+                    }
+                }
+                let fk = &self.cat.tables[child as usize].foreign[f as usize];
+                let on_delete = fk.on_delete;
+                let on_update = fk.on_update;
+                self.act_on(child, f, &deleted, on_delete, true, &new_keys)?;
+                self.act_on(child, f, &updated, on_update, false, &new_keys)?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Gives the rows of table `child` that refer to `keys` by foreign key `f`
+    /// the action: CASCADE deletes them when `deleting`, or else gives them
+    /// `new_keys` (by the numbers of `keys`); SET NULL makes their key NULL.
+    fn act_on(&mut self, child: int, f: int, keys: &KeyTable, action: Action, deleting: bool, new_keys: &Vec<Row>) -> Result<bool, string> {
+        if keys.len() == 0 || action == Action::NoAction || action == Action::Restrict {
+            return Ok(true);
+        }
+        let slots = self.cat.referring(child, f, keys);
+        if deleting && action == Action::Cascade {
+            for s in slots.iter() {
+                self.cat.delete(child, *s);
+            }
+            return Ok(true);
+        }
+        let cols = self.cat.tables[child as usize].foreign[f as usize].cols.clone();
+        let mut rows: Vec<Row> = Vec::with_capacity(slots.len());
+        for s in slots.iter() {
+            let old = Rc::clone(&self.cat.tables[child as usize].rows[*s as usize]);
+            let mut v: Vec<Value> = Vec::with_capacity(old.v.len());
+            for x in old.v.iter() {
+                v.push(x.clone());
+            }
+            if action == Action::SetNull {
+                for c in cols.iter() {
+                    v[*c as usize] = Value::Null;
+                }
+            } else {
+                let n = keys.find(&self.cat.child_key(child, f, &old));
+                let new = &new_keys[n as usize];
+                for j in 0..cols.len() {
+                    v[cols[j] as usize] = new.v[j].clone();
+                }
+            }
+            rows.push(value::row(v));
+        }
+        if slots.len() > 0 && !self.cat.update(child, &slots, &rows) {
+            return Err(fail("constraint"));
+        }
+        Ok(true)
     }
 }

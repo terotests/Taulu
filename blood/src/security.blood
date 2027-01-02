@@ -1,5 +1,6 @@
 /// Who may do what: the statements only the owner runs, and the policies that say which rows of a
-/// table the session's user reads and changes.
+/// table the session's user reads and changes. Also what holds for every user: the CHECKs of new
+/// rows, and that the foreign keys hold once a statement has changed rows.
 namespace taulu
 
 /// What a guard is for: FOR SELECT policies let rows be read, FOR ALL policies read and changed.
@@ -42,15 +43,7 @@ pub fn guard(db: Catalog, table: u32, access: Access) -> Vec<Expr> fails { SqlEr
 
 /// The condition of a policy for the session's user; the row is that of the table alone.
 priv fn bind_policy(db: Catalog, table: u32, cond: Ex) -> Expr fails { SqlError } {
-    let b = Binder.new()
-    let scope = Scope.new()
-    let cols = table_cols(db, table)
-    for _ in cols { scope.used.push(false) }
-    scope.sources.push(ScopeSource { name: db.tables[table].name.clone(), offset: 0, cols })
-    b.scopes.push(move scope)
-    let (e, ty) = bind_expr(mut b, db, cond)?
-    need_type(ty, .Int)?
-    e
+    bind_row_cond(db, db.tables[table].name, table_cols(db, table), cond)?
 }
 
 /// CREATE POLICY with its errors: the table, the name, the roles, then the condition. The
@@ -76,4 +69,68 @@ pub fn check_rows(db: Catalog, table: u32, rows: Vec<Vec<Value>>) fails { SqlErr
     for row in rows {
         if !passes_all(change, row, db, mut run)? { fail denied() }
     }
+}
+
+/// Fails with `constraint` when one of `rows` breaks a CHECK of the table: its condition is 0 (NULL
+/// passes). Like a constraint, it holds for every user.
+pub fn check_constraints(db: Catalog, table: u32, rows: [Vec<Value>]) fails { SqlError } {
+    if db.tables[table].checks.is_empty() { return }
+    let conds: Vec<Expr> = []
+    for c in db.tables[table].checks { conds.push(bind_row_cond(db, db.tables[table].name, table_cols(db, table), c)?) }
+    let run = guard_run()
+    for row in rows {
+        for c in conds {
+            if eval(c, row, db, mut run)? == Value.Int(0) { fail SqlError { kind: .Constraint } }
+        }
+    }
+}
+
+/// A foreign key: the table that has it and its place among the table's.
+@derive(Copy)
+priv struct Link { child: u32, at: u64 }
+
+/// Whether every foreign key holds once a statement has added the rows `added` and removed the
+/// rows `removed` (an updated row is both): each added row that is still there and has no NULL in a
+/// key finds its parent, and no child row refers to a removed key that no row has any more.
+pub fn references_hold(mut c: Catalog, added: Vec<RowOf>, removed: Vec<RowOf>) -> bool {
+    let searched = false
+    let holds = parents_found(mut c, added, mut searched)
+    if searched { c.forget_places() }
+    if !holds { return false }
+    let links: Vec<Link> = []
+    for child in c.live_tables() {
+        for at in 0..c.tables[child].refs.len() { links.push(Link { child, at }) }
+    }
+    if links.is_empty() { return true }
+    let gone: Vec<Set<Vec<Value>>> = []
+    for _ in links { gone.push(Set.new()) }
+    for rm in removed {
+        for i in 0..links.len() {
+            let r = c.tables[links[i].child].refs[links[i].at]
+            if r.parent != rm.table { continue }
+            let .Some(key) = values_at(rm.row, r.parent_cols) else { continue }
+            if !c.tables[rm.table].holds(r.parent_cols, key) { let _ = gone[i].insert(key) }
+        }
+    }
+    for i in 0..links.len() {
+        if gone[i].is_empty() { continue }
+        let r = c.tables[links[i].child].refs[links[i].at]
+        if !c.tables[links[i].child].rows_with(r.cols, gone[i]).is_empty() { return false }
+    }
+    true
+}
+
+/// Whether each row of `added` that is still in its table finds the parents of its keys; `searched`
+/// tells whether rows were looked for by their values.
+priv fn parents_found(mut c: Catalog, added: Vec<RowOf>, mut searched: bool) -> bool {
+    for a in added {
+        let refs = c.tables[a.table].refs.clone()
+        for r in refs {
+            let .Some(key) = values_at(a.row, r.cols) else { continue }
+            if c.tables[r.parent].holds(r.parent_cols, key) { continue }
+            searched = true
+            if find_row(mut c.tables[a.table], a.row).is_some() { return false }
+        }
+    }
+    true
 }

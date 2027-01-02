@@ -1,17 +1,18 @@
 //! Each statement, transactions, locking and committing to the database file,
 //! and the printed result.
 
-use crate::ast::Statement;
+use crate::ast::{Action, Statement};
 use crate::binder;
 use crate::catalog::{Catalog, Policy, View};
-use crate::eval::{eval, eval_all, Env};
+use crate::eval::{check_row, eval, eval_all, Env};
 use crate::exec;
 use crate::journal::{Journal, Op};
 use crate::parser::Parser;
 use crate::plan::InsertSource;
 use crate::security;
 use crate::sync::{self, Copies};
-use crate::value::{Error, Row};
+use crate::value::{Error, FastBuild, Row, Value};
+use std::collections::{HashMap, VecDeque};
 use crate::vfs::Lock;
 use std::fmt::Write;
 use std::rc::Rc;
@@ -231,8 +232,9 @@ fn execute(
         catalog.set_statement(text);
     }
     match statement {
-        Statement::CreateTable { name, columns } => {
-            catalog.create_table(&name, binder::bind_columns(&columns)?)?;
+        Statement::CreateTable { name, columns, checks, foreign } => {
+            let (columns, constraints) = binder::bind_table(catalog, &name, &columns, &checks, &foreign)?;
+            catalog.create_constrained(&name, columns, constraints)?;
         }
         Statement::DropTable(name) => catalog.drop_table(&name)?,
         Statement::CreateView { name, columns, query } => {
@@ -284,17 +286,12 @@ fn execute(
                 given.iter().map(fill).collect()
             };
             security::check_new(&plan.guard, rows.iter(), catalog)?;
-            let added = log.is_some().then(|| rows.clone());
-            let count = catalog.insert(&table, rows)?;
-            if let (Some(log), Some(added)) = (log, added) {
-                log.extend(added.into_iter().map(|row| Op::Add(table.clone(), row)));
-            }
+            let count = Effects::run(catalog, log, |effects, catalog| effects.insert(catalog, &table, rows))?;
             return Ok(format!("inserted {}\n", count));
         }
         Statement::Update { table, set, filter } => {
             let plan = binder::bind_update(catalog, &table, &set, &filter)?;
             let mut changes = exec::matching(&table, &plan, catalog)?;
-            let old: Option<Vec<Row>> = log.is_some().then(|| changes.iter().map(|(_, r)| r.clone()).collect());
             for (_, row) in &mut changes {
                 let mut new = row.to_vec();
                 let env = Env { rows: std::slice::from_ref(row), outer: None, catalog };
@@ -304,22 +301,14 @@ fn execute(
                 *row = new.into();
             }
             security::check_new(&plan.guard, changes.iter().map(|(_, row)| row), catalog)?;
-            let new: Option<Vec<Row>> = log.is_some().then(|| changes.iter().map(|(_, r)| r.clone()).collect());
-            let count = catalog.update(&table, changes)?;
-            if let (Some(log), Some(old), Some(new)) = (log, old, new) {
-                log.extend(old.into_iter().map(|row| Op::Remove(table.clone(), row)));
-                log.extend(new.into_iter().map(|row| Op::Add(table.clone(), row)));
-            }
+            let count = Effects::run(catalog, log, |effects, catalog| effects.update(catalog, &table, changes))?;
             return Ok(format!("updated {}\n", count));
         }
         Statement::Delete { table, filter } => {
             let plan = binder::bind_update(catalog, &table, &[], &filter)?;
             let found = exec::matching(&table, &plan, catalog)?;
             let places: Vec<u32> = found.iter().map(|(p, _)| *p).collect();
-            let count = catalog.delete(&table, &places)?;
-            if let Some(log) = log {
-                log.extend(found.into_iter().map(|(_, row)| Op::Remove(table.clone(), row)));
-            }
+            let count = Effects::run(catalog, log, |effects, catalog| effects.delete(catalog, &table, &places))?;
             return Ok(format!("deleted {}\n", count));
         }
         Statement::Query(query) => {
@@ -332,6 +321,194 @@ fn execute(
         log.push(Op::Sql(text.to_string()));
     }
     Ok("ok\n".to_string())
+}
+
+/// A parent row whose key is gone, with what has to happen to the rows that refer to
+/// it: the table, whether it was deleted, and its values before and after.
+struct Gone {
+    table: String,
+    deleted: bool,
+    rows: Vec<(Row, Option<Row>)>,
+}
+
+type Key = Box<[Value]>;
+
+/// What one INSERT, UPDATE or DELETE changes in every table, with the actions of the
+/// foreign keys, judged as a whole at its end: NOT NULL and UNIQUE as each table
+/// changes, the CHECKs and the foreign keys after the last change.
+#[derive(Default)]
+struct Effects {
+    /// The changes for the file, when they are kept.
+    ops: Option<Vec<Op>>,
+    /// The rows added or changed: their table and place.
+    touched: Vec<(String, u32)>,
+    /// The rows deleted and the values of changed rows before.
+    removed: Vec<(String, Row)>,
+    /// The parent rows whose actions have not run yet.
+    waiting: VecDeque<Gone>,
+    /// For a foreign key of a table (its place among them), the places of the rows
+    /// with each key; made when an action first needs it, with places that may have
+    /// changed since, which are checked when they are used.
+    children: HashMap<(String, usize), HashMap<Key, Vec<u32>, FastBuild>>,
+}
+
+impl Effects {
+    /// Makes the changes of a statement with `change` and all they cause, or none when
+    /// anything fails; adds them to the log. Gives what `change` gives.
+    fn run(
+        catalog: &mut Catalog,
+        log: Option<&mut Vec<Op>>,
+        change: impl FnOnce(&mut Effects, &mut Catalog) -> Result<usize, Error>,
+    ) -> Result<usize, Error> {
+        let mut effects = Effects { ops: log.is_some().then(Vec::new), ..Effects::default() };
+        let savepoint = catalog.savepoint();
+        let result = change(&mut effects, catalog).and_then(|count| effects.finish(catalog).map(|_| count));
+        match result {
+            Ok(count) => {
+                catalog.keep(savepoint)?;
+                if let (Some(log), Some(ops)) = (log, effects.ops) {
+                    log.extend(ops);
+                }
+                Ok(count)
+            }
+            Err(kind) => catalog.undo_to(savepoint).and(Err(kind)),
+        }
+    }
+
+    fn insert(&mut self, catalog: &mut Catalog, table: &str, rows: Vec<Row>) -> Result<usize, Error> {
+        let from = catalog.table(table)?.end();
+        let added = self.ops.is_some().then(|| rows.clone());
+        let count = catalog.insert(table, rows)?;
+        if let (Some(ops), Some(added)) = (&mut self.ops, added) {
+            ops.extend(added.into_iter().map(|row| Op::Add(table.to_string(), row)));
+        }
+        self.touched.extend((from..from + count as u32).map(|place| (table.to_string(), place)));
+        Ok(count)
+    }
+
+    /// `changes` are in the order of their places.
+    fn update(&mut self, catalog: &mut Catalog, table: &str, changes: Vec<(u32, Row)>) -> Result<usize, Error> {
+        let t = catalog.table(table)?;
+        let old: Vec<Row> = changes.iter().filter_map(|(place, _)| t.row(*place).cloned()).collect();
+        let new: Vec<(u32, Row)> = changes.clone();
+        let count = catalog.update(table, changes)?;
+        if let Some(ops) = &mut self.ops {
+            ops.extend(old.iter().map(|row| Op::Remove(table.to_string(), row.clone())));
+            ops.extend(new.iter().map(|(_, row)| Op::Add(table.to_string(), row.clone())));
+        }
+        for ((name, place), children) in &mut self.children {
+            if name == table {
+                let key = catalog.foreign_key(name, *place)?;
+                for (place, row) in &new {
+                    if let Some(values) = key.key(row) {
+                        children.entry(values).or_default().push(*place);
+                    }
+                }
+            }
+        }
+        self.touched.extend(new.iter().map(|(place, _)| (table.to_string(), *place)));
+        self.removed.extend(old.iter().map(|row| (table.to_string(), row.clone())));
+        let rows = old.into_iter().zip(new.into_iter().map(|(_, row)| Some(row))).collect();
+        self.waiting.push_back(Gone { table: table.to_string(), deleted: false, rows });
+        Ok(count)
+    }
+
+    fn delete(&mut self, catalog: &mut Catalog, table: &str, places: &[u32]) -> Result<usize, Error> {
+        let t = catalog.table(table)?;
+        let old: Vec<Row> = places.iter().filter_map(|place| t.row(*place).cloned()).collect();
+        let count = catalog.delete(table, places)?;
+        if let Some(ops) = &mut self.ops {
+            ops.extend(old.iter().map(|row| Op::Remove(table.to_string(), row.clone())));
+        }
+        self.removed.extend(old.iter().map(|row| (table.to_string(), row.clone())));
+        let rows = old.into_iter().map(|row| (row, None)).collect();
+        self.waiting.push_back(Gone { table: table.to_string(), deleted: true, rows });
+        Ok(count)
+    }
+
+    /// Runs the actions of the foreign keys until nothing is left to change, then
+    /// judges the CHECKs of the new rows and the foreign keys.
+    fn finish(&mut self, catalog: &mut Catalog) -> Result<(), Error> {
+        while let Some(gone) = self.waiting.pop_front() {
+            for (child, place) in catalog.referring(&gone.table) {
+                self.act(catalog, &gone, &child, place)?;
+            }
+        }
+        let mut added = Vec::new();
+        for (name, place) in &self.touched {
+            let table = catalog.table(name)?;
+            let Some(row) = table.row(*place) else { continue };
+            check_row(table, row, catalog)?;
+            if !table.constraints.foreign.is_empty() {
+                added.push((name.clone(), row.clone()));
+            }
+        }
+        catalog.check_references(&added, &self.removed)
+    }
+
+    /// Carries out the action of a foreign key of `child` (at `place` among them) for
+    /// the parent rows that are gone.
+    fn act(&mut self, catalog: &mut Catalog, gone: &Gone, child: &str, place: usize) -> Result<(), Error> {
+        let key = catalog.foreign_key(child, place)?.clone();
+        let action = if gone.deleted { key.on_delete } else { key.on_update };
+        if matches!(action, Action::NoAction | Action::Restrict) {
+            return Ok(());
+        }
+        // The key each gone parent row had, and the one it has now.
+        let mut moved: HashMap<Key, Option<Key>, FastBuild> = HashMap::default();
+        for (old, new) in &gone.rows {
+            let Some(was) = key.parent_key(old) else { continue };
+            let now = new.as_ref().map(|row| key.parent_columns.iter().map(|&c| row[c].clone()).collect::<Key>());
+            if now.as_ref() != Some(&was) {
+                moved.insert(was, now);
+            }
+        }
+        if moved.is_empty() {
+            return Ok(());
+        }
+        let table = catalog.table(child)?;
+        let children = self.children.entry((child.to_string(), place)).or_insert_with(|| {
+            let mut children: HashMap<Key, Vec<u32>, FastBuild> = HashMap::default();
+            for (place, row) in table.rows() {
+                if let Some(values) = key.key(row) {
+                    children.entry(values).or_default().push(place);
+                }
+            }
+            children
+        });
+        let mut found: Vec<(u32, &Key)> = Vec::new();
+        for (was, _) in moved.iter() {
+            for &p in children.get(was).map_or(&[][..], |p| p.as_slice()) {
+                if table.row(p).and_then(|row| key.key(row)).as_ref() == Some(was) {
+                    found.push((p, was));
+                }
+            }
+        }
+        found.sort_by_key(|(p, _)| *p);
+        found.dedup_by_key(|(p, _)| *p);
+        if action == Action::Cascade && gone.deleted {
+            let places: Vec<u32> = found.iter().map(|(p, _)| *p).collect();
+            return self.delete(catalog, child, &places).map(|_| ());
+        }
+        let mut changes = Vec::new();
+        for (p, was) in found {
+            let Some(row) = table.row(p) else { continue };
+            let mut new = row.to_vec();
+            for (i, &c) in key.columns.iter().enumerate() {
+                new[c] = match (&action, moved.get(was)) {
+                    (Action::Cascade, Some(Some(now))) => now[i].clone(),
+                    _ => Value::Null,
+                };
+            }
+            if *new != **row {
+                changes.push((p, new.into()));
+            }
+        }
+        if !changes.is_empty() {
+            self.update(catalog, child, changes)?;
+        }
+        Ok(())
+    }
 }
 
 fn table_text(names: &[String], rows: &[Row]) -> String {

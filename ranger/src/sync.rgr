@@ -37,15 +37,19 @@ class Copies {
 }
 
 ; A database in memory.
+; `checks`: the CHECK conditions of its tables, bound by the engine before
+; transactions are tried on it.
 class Database {
   def cat:Catalog
   def sec:Security
   def copies:Copies
+  def checks:CheckMap
 
   Constructor () {
     cat = (new Catalog)
     sec = (new Security)
     copies = (new Copies)
+    checks = (new CheckMap)
   }
 }
 
@@ -154,16 +158,22 @@ class Sync {
 
   ; Tries the ops of a transaction on the server as a user, in order. "" when
   ; all of them were done; otherwise the reason, and then nothing has changed.
+  ; CHECK and the foreign keys are judged on what the whole transaction did.
   sfn try:string (db:Database user:string rec:JournalRecord) {
     def run:Run (new Run(user))
     def sec:Security (unwrap db.sec)
     def rules:AccessMap (sec.accessOf(user))
     def cat:Catalog (unwrap db.cat)
+    def ch:Changes (new Changes)
     cat.begin()
+    cat.watch = ch
     def reason:string ""
     for rec.ops op:JournalOp i {
       if ((reason == "") && Journal.isRow(op)) { reason = (Sync.tryOp(cat run rules op)) }
     }
+    def none@(optional):Changes
+    cat.watch = none
+    if ((reason == "") && (Security.judge(run cat ch (unwrap db.checks)) != "")) { reason = "constraint" }
     if (reason == "") { cat.commit() } { cat.rollback() }
     return reason
   }

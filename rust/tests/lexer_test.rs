@@ -46,3 +46,4 @@ case!(leading_zeros_are_allowed, tokenize("007 000"), vec![Int(7), Int(0)]);
 case!(one_past_the_largest_int_is_big_and_may_be_the_smallest, tokenize("9223372036854775808 0009223372036854775808"), vec![Token::Big(true), Token::Big(true)]);
 case!(larger_integers_are_big, tokenize("9223372036854775809 18446744073709551616 99999999999999999999999"), vec![Token::Big(false); 3]);
 case!(a_long_run_of_digits_with_a_letter_is_bad, tokenize("99999999999999999999a"), vec![Bad]);
+case!(the_words_of_constraints_are_keywords, tokenize("check References foreign KEY cascade restrict no action set"), vec![Key("CHECK"), Key("REFERENCES"), Key("FOREIGN"), Key("KEY"), Key("CASCADE"), Key("RESTRICT"), Key("NO"), Key("ACTION"), Key("SET")]);

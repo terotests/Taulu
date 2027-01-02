@@ -210,17 +210,72 @@ priv fn statement(mut p: Parser) -> Statement fails { SqlError } {
     .Rollback
 }
 
+/// The column list of CREATE TABLE: columns, and CHECK and FOREIGN KEY among and after them.
 priv fn create_table(mut p: Parser) -> Statement fails { SqlError } {
     let name = need_name(mut p)?
     need_sym(mut p, "(")?
     let cols: Vec<ColumnDef> = []
+    let checks: Vec<Ex> = []
+    let keys: Vec<ForeignKey> = []
     loop {
-        cols.push(column_def(mut p)?)
+        if eat_word(mut p, "check") {
+            checks.push(check_cond(mut p)?)
+        } else if eat_word(mut p, "foreign") {
+            need_word(mut p, "key")?
+            let own = names_in_parens(mut p)?
+            need_word(mut p, "references")?
+            keys.push(references(mut p, own)?)
+        } else {
+            cols.push(column_def(mut p, mut checks, mut keys)?)
+        }
         if !eat_sym(mut p, ",") { break }
     }
     need_sym(mut p, ")")?
-    if cols.count({ c => c.primary }) > 1 { fail syntax() }
-    .CreateTable { name, cols }
+    if cols.is_empty() || cols.count({ c => c.primary }) > 1 { fail syntax() }
+    .CreateTable { name, cols, checks, keys }
+}
+
+/// `(cond)` after CHECK. A subquery in it is found later, as in CREATE POLICY.
+priv fn check_cond(mut p: Parser) -> Ex fails { SqlError } {
+    need_sym(mut p, "(")?
+    let cond = expr(mut p, 0)?
+    need_sym(mut p, ")")?
+    cond
+}
+
+/// `parent [(p, ...)] [ON DELETE action] [ON UPDATE action]` after REFERENCES; the ONs in either
+/// order, each at most once.
+priv fn references(mut p: Parser, cols: Vec<str>) -> ForeignKey fails { SqlError } {
+    let parent = need_name(mut p)?
+    let parent_cols: Vec<str> = if is_sym(p, "(") { names_in_parens(mut p)? } else { [] }
+    let key = ForeignKey { cols: cols.clone(), parent, parent_cols, on_delete: .NoAction, on_update: .NoAction }
+    let seen_delete = false
+    let seen_update = false
+    while eat_word(mut p, "on") {
+        if eat_word(mut p, "delete") {
+            if seen_delete { fail syntax() }
+            seen_delete = true
+            key.on_delete = action(mut p)?
+        } else {
+            need_word(mut p, "update")?
+            if seen_update { fail syntax() }
+            seen_update = true
+            key.on_update = action(mut p)?
+        }
+    }
+    key
+}
+
+priv fn action(mut p: Parser) -> Action fails { SqlError } {
+    if eat_word(mut p, "no") {
+        need_word(mut p, "action")?
+        return .NoAction
+    }
+    if eat_word(mut p, "restrict") { return .Restrict }
+    if eat_word(mut p, "cascade") { return .Cascade }
+    need_word(mut p, "set")?
+    need_word(mut p, "null")?
+    .SetNull
 }
 
 /// `[UNIQUE] INDEX name ON table (column, ...)` after CREATE; INDEX is still to come after UNIQUE.
@@ -252,7 +307,8 @@ priv fn create_policy(mut p: Parser) -> Statement fails { SqlError } {
     .CreatePolicy { name, table, reads_only, roles, cond }
 }
 
-priv fn column_def(mut p: Parser) -> ColumnDef fails { SqlError } {
+/// A column with its constraints; its CHECKs and REFERENCES go to those of the table.
+priv fn column_def(mut p: Parser, mut checks: Vec<Ex>, mut keys: Vec<ForeignKey>) -> ColumnDef fails { SqlError } {
     let name = need_name(mut p)?
     let ty: Ty = .Int
     if !eat_word(mut p, "int") {
@@ -273,6 +329,10 @@ priv fn column_def(mut p: Parser) -> ColumnDef fails { SqlError } {
             c.unique = true
         } else if eat_word(mut p, "default") {
             c.default = default_literal(mut p)?
+        } else if eat_word(mut p, "check") {
+            checks.push(check_cond(mut p)?)
+        } else if eat_word(mut p, "references") {
+            keys.push(references(mut p, [c.name.clone()])?)
         } else {
             break
         }

@@ -71,3 +71,10 @@ case!(a_session_is_admin_by_default, session_user(None, None), Ok("admin".to_str
 case!(a_session_is_the_user_asked_for_in_lower_case, session_user(Some("Ann"), None), Ok("ann".to_string()));
 case!(a_copy_gives_its_user, (session_user(None, Some("ann")), session_user(Some("ANN"), Some("ann"))), (Ok("ann".to_string()), Ok("ann".to_string())));
 case!(a_copy_of_another_user_is_permission, (session_user(Some("bo"), Some("ann")), session_user(Some("admin"), Some("ann"))), (Err(Error::Permission), Err(Error::Permission)));
+
+// CHECK
+case!(checks_are_judged_for_every_user, {
+    let mut c = catalog("CREATE ROLE r; CREATE TABLE k (a INT CHECK (a > 0)); CREATE POLICY none ON k TO r USING (0); CREATE USER zed;");
+    c.set_user("zed");
+    (check_constraints(&c, "k", &vec![Value::Int(1)].into()), check_constraints(&c, "k", &vec![Value::Int(0)].into()))
+}, (Ok(()), Err(Error::Constraint)));

@@ -164,6 +164,23 @@ class PExprList {
   def items:[PExpr]
 }
 
+; The CHECK conditions of tables, bound over the row of each, by its name.
+class CheckMap {
+  def tables:[string:PExprList]
+
+  fn put:void (table:string list:[PExpr]) {
+    def l:PExprList (new PExprList)
+    l.items = list
+    set tables ("t:" + table) l
+  }
+  fn of:[PExpr] (table:string) {
+    def none:[PExpr]
+    if (false == (has tables ("t:" + table))) { return none }
+    def l:PExprList (unwrap (get tables ("t:" + table)))
+    return l.items
+  }
+}
+
 ; places[i] is the column of the i-th value.
 class InsertPlan {
   def table:Table

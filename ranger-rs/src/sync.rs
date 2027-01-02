@@ -14,7 +14,7 @@ use crate::catalog::{Catalog, Column, Table};
 use crate::evaluate::Ctx;
 use crate::journal;
 use crate::journal::{Applier, Op, Reader};
-use crate::plan::{fail, Access};
+use crate::plan::{fail, Access, PExpr};
 use crate::security;
 use crate::value;
 use crate::value::{Row, Ty, Value};
@@ -184,14 +184,18 @@ impl Trial {
     }
 
     /// Applies the `+` and `-` ops of a record, all or none; "" or why not.
-    fn transaction(&mut self, cat: &mut Catalog, access: &Access, ops: &Vec<Op>) -> string {
+    /// The foreign keys are judged on all of them together.
+    fn transaction(&mut self, cat: &mut Catalog, access: &Access, checks: &Vec<Vec<PExpr>>, ops: &Vec<Op>) -> string {
         cat.begin_statement();
         self.done = vec![];
         let mut reason = String::new();
         for op in ops.iter() {
             if reason == "" && (op.kind == journal::ADD || op.kind == journal::REMOVE) {
-                reason = self.change(cat, access, op);
+                reason = self.change(cat, access, checks, op);
             }
+        }
+        if reason == "" && !cat.keys_hold(cat.statement_start()) {
+            reason = "constraint".to_string();
         }
         if reason != "" {
             let mut i = self.done.len();
@@ -210,7 +214,7 @@ impl Trial {
     }
 
     /// Applies one op; "" or why not.
-    fn change(&mut self, cat: &mut Catalog, access: &Access, op: &Op) -> string {
+    fn change(&mut self, cat: &mut Catalog, access: &Access, checks: &Vec<Vec<PExpr>>, op: &Op) -> string {
         let table = cat.own_table(&op.table);
         if table < 0 || !fits(&cat.tables[table as usize], &op.row) {
             return "conflict".to_string();
@@ -231,7 +235,10 @@ impl Trial {
             return "permission".to_string();
         }
         if add {
-            if !cat.insert(table, &op.row) {
+            // an overflow in a CHECK breaks it too
+            self.ctx.error = String::new();
+            let kept = (table as usize) >= checks.len() || self.ctx.keeps(cat, &checks[table as usize], &op.row);
+            if !kept || self.ctx.failed() || !cat.insert(table, &op.row) {
                 return "constraint".to_string();
             }
             self.applier.give(cat, table, slot, &op.row);
@@ -257,9 +264,10 @@ pub struct Pushed {
     pub records: string,
 }
 
-/// Tries the pending records of a copy in order as the user of `access`. A
+/// Tries the pending records of a copy in order as the user of `access`;
+/// `checks` are the CHECK conditions of the tables by their number. A
 /// transaction that was decided before is not tried again.
-pub fn push(cat: &mut Catalog, ledger: &mut Ledger, access: &Access, pending: &str) -> Pushed {
+pub fn push(cat: &mut Catalog, ledger: &mut Ledger, access: &Access, checks: &Vec<Vec<PExpr>>, pending: &str) -> Pushed {
     let mut out = Pushed { accepted: 0, returned: vec![], records: String::new() };
     let mut reader = Reader::new(pending, 0);
     let mut trial = Trial::new();
@@ -279,7 +287,7 @@ pub fn push(cat: &mut Catalog, ledger: &mut Ledger, access: &Access, pending: &s
         let reason = match ledger.outcome(copy, seq) {
             Some(before) => before,
             None => {
-                let now = trial.transaction(cat, access, &ops);
+                let now = trial.transaction(cat, access, checks, &ops);
                 ledger.note(cat, &ops[0], 0);
                 let mut payload = transaction_op(copy, seq);
                 if now == "" {
@@ -345,7 +353,7 @@ pub struct Exchange {
 /// One SYNC of the copy `own`, whose pending records are `pending`, with a
 /// server. A file that is no copy yet is registered as one for the user of
 /// `access`. `storage` when the server does not know the copy.
-pub fn exchange(own: &Ledger, pending: &str, cat: &mut Catalog, server: &mut Ledger, access: &Access) -> Result<Exchange, string> {
+pub fn exchange(own: &Ledger, pending: &str, cat: &mut Catalog, server: &mut Ledger, access: &Access, checks: &Vec<Vec<PExpr>>) -> Result<Exchange, string> {
     let mut copy = own.copy;
     let mut records = String::new();
     if copy == 0 {
@@ -355,7 +363,7 @@ pub fn exchange(own: &Ledger, pending: &str, cat: &mut Catalog, server: &mut Led
     } else if copy > server.copies.len() as int || server.copies[copy as usize - 1] != access.user {
         return Err(fail("storage"));
     }
-    let pushed = push(cat, server, access, pending);
+    let pushed = push(cat, server, access, checks, pending);
     records.push_str(&pushed.records);
     let copied = journal::record(&snapshot(cat, access, copy, own.seq, &pushed.returned));
     Ok(Exchange { records: records, snapshot: copied, accepted: pushed.accepted, rejected: pushed.returned.len() as int })

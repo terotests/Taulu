@@ -82,6 +82,9 @@ class BinderTest {
     BinderTest.plans(t)
     BinderTest.indexes(t)
     BinderTest.policies(t)
+    BinderTest.foreignKeys(t)
+    BinderTest.checks(t)
+    BinderTest.dropping(t)
   }
 
   sfn policies:void (t:Check) {
@@ -384,5 +387,94 @@ class BinderTest {
     BinderTest.is(t "SELECT * FROM ix" "table")
     BinderTest.is(t "INSERT INTO ix VALUES (1)" "table")
     BinderTest.is(t "DELETE FROM ix" "table")
+  }
+
+  ; The fixture with a UNIQUE index uk on u (v, k), and the tables
+  ;   kid (a INT REFERENCES t, b INT, c INT, FOREIGN KEY (b, c) REFERENCES u (k, v))
+  ;   me (id INT PRIMARY KEY, up INT REFERENCES me)
+  sfn family:Fixture () {
+    def f:Fixture (BinderTest.fixture())
+    f.index("CREATE UNIQUE INDEX uk ON u (v, k)")
+    BinderTest.made(f "CREATE TABLE kid (a INT REFERENCES t, b INT, c INT, FOREIGN KEY (b, c) REFERENCES u (k, v))")
+    BinderTest.made(f "CREATE TABLE me (id INT PRIMARY KEY, up INT REFERENCES me)")
+    return f
+  }
+  sfn made:void (f:Fixture sql:string) {
+    def c:Catalog (unwrap f.cat)
+    def b:Binder (new Binder(c))
+    def tb:Table (b.createTable(Fixture.parse(sql)))
+    if (b.error != "") { print ("the table is not made: " + sql) }
+    c.addTable(tb)
+  }
+  ; The error of CREATE TABLE or DROP with the family, "ok" when there is none.
+  sfn inFamily:string (sql:string) {
+    def f:Fixture (BinderTest.family())
+    def c:Catalog (unwrap f.cat)
+    def b:Binder (new Binder(c))
+    def st:Stmt (Fixture.parse(sql))
+    if (st.kind == SK.CreateTable) { b.createTable(st) } { b.drop(st) }
+    if (b.error == "") { return "ok" }
+    return b.error
+  }
+  sfn family1:void (t:Check sql:string expected:string) {
+    t.equal((sql + " gives " + expected) BinderTest.inFamily(sql) expected)
+  }
+
+  sfn foreignKeys:void (t:Check) {
+    BinderTest.is(t "CREATE TABLE c (a INT REFERENCES t)" "ok")
+    BinderTest.is(t "CREATE TABLE c (a INT REFERENCES t (id) ON DELETE CASCADE)" "ok")
+    BinderTest.is(t "CREATE TABLE c (id INT PRIMARY KEY, up INT REFERENCES c)" "ok")
+    BinderTest.is(t "CREATE TABLE c (id INT UNIQUE, up INT, FOREIGN KEY (up) REFERENCES c (id))" "ok")
+    BinderTest.is(t "CREATE TABLE c (a INT REFERENCES nope)" "table")
+    BinderTest.is(t "CREATE TABLE c (a INT REFERENCES w)" "table")
+    BinderTest.is(t "CREATE TABLE c (a INT REFERENCES ix)" "table")
+    BinderTest.is(t "CREATE TABLE c (a INT REFERENCES taulu_pending (n))" "table")
+    BinderTest.is(t "CREATE TABLE c (a INT, FOREIGN KEY (b) REFERENCES t)" "column")
+    BinderTest.is(t "CREATE TABLE c (a INT REFERENCES t (nope))" "column")
+    BinderTest.is(t "CREATE TABLE c (a INT, b INT, FOREIGN KEY (a, a) REFERENCES u (k, v))" "column")
+    BinderTest.is(t "CREATE TABLE c (a INT, b INT, FOREIGN KEY (a, b) REFERENCES u (k, k))" "column")
+    BinderTest.is(t "CREATE TABLE c (a INT, b INT, FOREIGN KEY (a, b) REFERENCES t (id))" "column")
+    BinderTest.is(t "CREATE TABLE c (a INT, b INT, FOREIGN KEY (a, b) REFERENCES t)" "column")
+    BinderTest.is(t "CREATE TABLE c (a INT REFERENCES u)" "column")
+    BinderTest.is(t "CREATE TABLE c (id INT, up INT REFERENCES c)" "column")
+    BinderTest.is(t "CREATE TABLE c (a TEXT REFERENCES t)" "type")
+    BinderTest.is(t "CREATE TABLE c (a INT REFERENCES t (s))" "type")
+    BinderTest.is(t "CREATE TABLE c (a INT REFERENCES t (g))" "constraint")
+    BinderTest.is(t "CREATE TABLE c (a INT REFERENCES u (k))" "constraint")
+    BinderTest.is(t "CREATE TABLE c (id INT, up INT REFERENCES c (id))" "constraint")
+    BinderTest.is(t "CREATE TABLE c (a INT REFERENCES t (nope), b INT REFERENCES nope)" "table")
+    BinderTest.is(t "CREATE TABLE c (a TEXT REFERENCES t, b INT REFERENCES t (nope))" "column")
+    BinderTest.is(t "CREATE TABLE c (a INT REFERENCES t (g), b TEXT REFERENCES t)" "type")
+    BinderTest.family1(t "CREATE TABLE c (a INT, b INT, FOREIGN KEY (a, b) REFERENCES u (k, v))" "ok")
+    BinderTest.family1(t "CREATE TABLE c (a INT, b INT, FOREIGN KEY (b, a) REFERENCES u (v, k))" "ok")
+    BinderTest.family1(t "CREATE TABLE c (a INT REFERENCES u (v))" "constraint")
+    BinderTest.family1(t "CREATE TABLE c (a INT, b INT, c INT, FOREIGN KEY (a, b, c) REFERENCES u (k, v, k))" "column")
+  }
+
+  sfn checks:void (t:Check) {
+    BinderTest.is(t "CREATE TABLE c (a INT CHECK (a > b), b INT)" "ok")
+    BinderTest.is(t "CREATE TABLE c (a INT, s TEXT, CHECK (c.a > 0 AND UPPER(s) <> 'X' OR s LIKE 'a%'))" "ok")
+    BinderTest.is(t "CREATE TABLE c (a INT CHECK (CASE WHEN a > 0 THEN 1 ELSE a IS NULL END))" "ok")
+    BinderTest.is(t "CREATE TABLE c (a INT CHECK (NULL))" "ok")
+    BinderTest.is(t "CREATE TABLE c (a INT CHECK (CURRENT_USER = 'admin'))" "ok")
+    BinderTest.is(t "CREATE TABLE c (a INT CHECK (b > 0))" "column")
+    BinderTest.is(t "CREATE TABLE c (a INT CHECK (t.a > 0))" "column")
+    BinderTest.is(t "CREATE TABLE c (a INT CHECK (id > 0))" "column")
+    BinderTest.is(t "CREATE TABLE c (a TEXT CHECK (a))" "type")
+    BinderTest.is(t "CREATE TABLE c (a TEXT CHECK (a > 1))" "type")
+    BinderTest.is(t "CREATE TABLE c (a INT, CHECK (COUNT(*) > 0))" "aggregate")
+    BinderTest.is(t "CREATE TABLE c (a INT, CHECK (SUM(a) > 0))" "aggregate")
+    BinderTest.is(t "CREATE TABLE c (a INT, CHECK (ROW_NUMBER() OVER () > 0))" "aggregate")
+    BinderTest.is(t "CREATE TABLE t (a INT CHECK (b > 0))" "table")
+  }
+
+  sfn dropping:void (t:Check) {
+    BinderTest.family1(t "DROP TABLE t" "constraint")
+    BinderTest.family1(t "DROP TABLE u" "constraint")
+    BinderTest.family1(t "DROP INDEX uk" "constraint")
+    BinderTest.family1(t "DROP TABLE kid" "ok")
+    BinderTest.family1(t "DROP INDEX ix" "ok")
+    BinderTest.family1(t "DROP TABLE me" "ok")
+    BinderTest.family1(t "DROP TABLE nope" "table")
   }
 }

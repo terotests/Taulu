@@ -32,6 +32,9 @@ class CatalogTest {
   }
 
   sfn all:void (t:Check) {
+    CatalogTest.foreignKeys(t)
+    CatalogTest.judging(t)
+    CatalogTest.holding(t)
     CatalogTest.constraints(t)
     CatalogTest.changes(t)
     CatalogTest.transactions(t)
@@ -375,5 +378,169 @@ class CatalogTest {
     t.yes("ROLLBACK brings back the indexes of a dropped table" c.exists("i"))
     c.drop("x")
     t.no("the names of a dropped table's indexes are free" c.exists("i"))
+  }
+
+  ; p (id INT PRIMARY KEY, a INT, b TEXT) with a UNIQUE index on (b, a), and
+  ; c (x INT, y TEXT, z INT) whose (x) refers to p (id), (y, z) to p (b, a).
+  sfn family:Catalog () {
+    def c:Catalog (new Catalog)
+    def p:Table (Fixture.table("CREATE TABLE p (id INT PRIMARY KEY, a INT, b TEXT)"))
+    c.addTable(p)
+    def ix:Index (new Index)
+    ix.name = "pba"
+    ix.table = "p"
+    ix.unique = true
+    push ix.cols 2
+    push ix.cols 1
+    c.addIndex(p ix true)
+    def ch:Table (Fixture.table("CREATE TABLE c (x INT, y TEXT, z INT)"))
+    push ch.foreign (CatalogTest.key("0" "p" "0" ""))
+    push ch.foreign (CatalogTest.key("1,2" "p" "2,1" "pba"))
+    c.addTable(ch)
+    Fixture.fill(c p "1,10,a;2,20,b")
+    return c
+  }
+  sfn ints:[int] (text:string) {
+    def out:[int]
+    def parts:[string] (strsplit text ",")
+    for parts x:string i {
+      push out (unwrap (str2int x))
+    }
+    return out
+  }
+  sfn key:ForeignKey (cols:string parent:string pcols:string via:string) {
+    def fk:ForeignKey (new ForeignKey)
+    fk.cols = (CatalogTest.ints(cols))
+    fk.parent = parent
+    fk.pcols = (CatalogTest.ints(pcols))
+    fk.via = via
+    def ix:Index (new Index)
+    ix.cols = fk.cols
+    fk.rows = ix
+    return fk
+  }
+  sfn tableIn:Table (c:Catalog name:string) {
+    def e:Entry (c.find(name))
+    return (unwrap e.table)
+  }
+  sfn keyOf:ForeignKey (c:Catalog table:string at:int) {
+    def e:Entry (c.find(table))
+    def t:Table (unwrap e.table)
+    return (itemAt t.foreign at)
+  }
+  ; How many live rows refer to these values by the key.
+  sfn referring:int (fk:ForeignKey vals:[Value]) {
+    def ix:Index (unwrap fk.rows)
+    return (array_length (ix.find(vals)))
+  }
+  sfn values:[Value] (text:string) {
+    def out:[Value]
+    def parts:[string] (strsplit text ",")
+    for parts x:string i {
+      def n@(optional):int (str2int x)
+      if (null? n) { push out (Val.text(x)) } { push out (Val.int((unwrap n))) }
+    }
+    return out
+  }
+
+  sfn foreignKeys:void (t:Check) {
+    def c:Catalog (CatalogTest.family())
+    def ch:Table (CatalogTest.tableIn(c "c"))
+    def byId:ForeignKey (CatalogTest.keyOf(c "c" 0))
+    def byIndex:ForeignKey (CatalogTest.keyOf(c "c" 1))
+    t.yes("a parent is found by its PRIMARY KEY" c.hasParent(byId CatalogTest.values("2")))
+    t.no("a key that no parent has finds none" c.hasParent(byId CatalogTest.values("3")))
+    t.yes("a parent is found by a UNIQUE index whose columns come in another order" c.hasParent(byIndex CatalogTest.values("b,20")))
+    t.no("the values of a key go together" c.hasParent(byIndex CatalogTest.values("a,20")))
+    Fixture.fill(c ch "1,a,10;1,a,10;2,,20;,b,20")
+    t.int("the rows of a table are kept by their key" CatalogTest.referring(byId CatalogTest.values("1")) 2)
+    t.int("a row with NULL in one key still refers by the other" CatalogTest.referring(byIndex CatalogTest.values("b,20")) 1)
+    def withNull:[Value]
+    push withNull (Val.nul())
+    push withNull (Val.int(20))
+    t.int("a key with NULL in it finds no rows" CatalogTest.referring(byIndex withNull) 0)
+    def rows:[Row]
+    push rows (itemAt ch.rows 0)
+    c.remove(ch rows)
+    t.int("a removed row no longer refers" CatalogTest.referring(byId CatalogTest.values("1")) 1)
+    def moved:[Row]
+    push moved (itemAt ch.rows 1)
+    c.update(ch moved Fixture.rows(ch "2,b,20"))
+    t.int("a changed row refers by its new key" CatalogTest.referring(byId CatalogTest.values("2")) 2)
+    t.int("and no longer by its old one" CatalogTest.referring(byId CatalogTest.values("1")) 0)
+    def refs:[Reference] (c.referring("p"))
+    t.int("the foreign keys that refer to a table are found" (array_length refs) 2)
+    t.int("a table that nothing refers to has none" (array_length (c.referring("c"))) 0)
+  }
+
+  ; Applies a change as a statement does, noting it, and judges the foreign keys.
+  sfn judged:boolean (c:Catalog table:string op:string at:int text:string) {
+    def e:Entry (c.find(table))
+    def t:Table (unwrap e.table)
+    def w:Changes (new Changes)
+    c.watch = w
+    def rows:[Row]
+    if (op == "+") { Fixture.fill(c t text) }
+    if (op == "-") {
+      push rows (itemAt t.rows at)
+      c.remove(t rows)
+    }
+    if (op == "=") {
+      push rows (itemAt t.rows at)
+      c.update(t rows Fixture.rows(t text))
+    }
+    def none@(optional):Changes
+    c.watch = none
+    return c.keysHold(w)
+  }
+
+  sfn judging:void (t:Check) {
+    t.yes("a row whose parents exist is fine" CatalogTest.judged(CatalogTest.family() "c" "+" 0 "1,a,10"))
+    t.no("a row without its parent breaks the key" CatalogTest.judged(CatalogTest.family() "c" "+" 0 "3,,0"))
+    t.no("a row whose other key has no parent breaks it" CatalogTest.judged(CatalogTest.family() "c" "+" 0 "1,b,0"))
+    t.yes("a key with a NULL is never checked" CatalogTest.judged(CatalogTest.family() "c" "+" 0 ",zz,"))
+    def c:Catalog (CatalogTest.family())
+    Fixture.fill(c (CatalogTest.tableIn(c "c")) "1,a,10")
+    t.no("removing a parent that a row refers to breaks the key" CatalogTest.judged(c "p" "-" 0 ""))
+    t.no("changing the key of such a parent breaks it" CatalogTest.judged(c "p" "=" 0 "5,10,a"))
+    t.yes("changing another column of it does not" CatalogTest.judged(c "p" "=" 0 "1,10,a"))
+    t.yes("removing a parent that nothing refers to is fine" CatalogTest.judged(c "p" "-" 1 ""))
+    def w:Changes (new Changes)
+    def r:Row (new Row)
+    r.id = 7
+    push r.v (Val.int(1))
+    def pt:Table (CatalogTest.tableIn(c "p"))
+    w.touch(pt r false)
+    def later:Row (new Row)
+    later.v = (CatalogTest.values("2"))
+    r.v = later.v
+    w.touch(pt r false)
+    def es:Edits (itemAt w.tables 0)
+    def first:Edit (itemAt es.list 0)
+    t.equal("a row changed twice keeps the values it had first" ((to_string (array_length es.list)) + ":" + Val.show((itemAt first.old 0))) "1:1")
+  }
+
+  sfn holding:void (t:Check) {
+    def c:Catalog (CatalogTest.family())
+    def p:Table (CatalogTest.tableIn(c "p"))
+    def ch:Table (CatalogTest.tableIn(c "c"))
+    def mark:int (c.hold())
+    Fixture.fill(c ch "1,a,0")
+    def rows:[Row]
+    push rows (itemAt p.rows 1)
+    c.remove(p rows)
+    c.undoTo(mark)
+    c.letGo()
+    t.equal("undoing to a mark brings back every table" (Fixture.show(p.rows) + "|" + Fixture.show(ch.rows)) "1,10,a;2,20,b|")
+    t.int("and empties the log outside a transaction" (array_length c.log) 0)
+    c.begin()
+    Fixture.fill(c ch "1,a,0")
+    def at:int (c.hold())
+    Fixture.fill(c ch "2,b,0")
+    c.undoTo(at)
+    c.letGo()
+    t.yes("inside a transaction a mark keeps what came before it" (c.inTransaction && ((array_length c.log) == 1)))
+    c.rollback()
+    t.equal("and ROLLBACK still undoes that" Fixture.show(ch.rows) "")
   }
 }

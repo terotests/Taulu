@@ -265,3 +265,77 @@ test "engine: roles, users and policies are kept in the file as written" {
 test "engine: a view whose table is gone is read from the file" {
     provide { std.sys.Host } { assert stored(["CREATE TABLE t (a INT); CREATE VIEW v AS SELECT * FROM t; DROP TABLE t;", "CREATE VIEW v AS SELECT 1; CREATE TABLE t (a INT); SELECT * FROM v;"]) == "ok/ok/ok | error: table/ok/a/(0 rows)" }
 }
+
+/// What the statements print after `p (id key, name TEXT UNIQUE)` with rows 1 to 3 and the child table `c` made by `child`, with rows 1 to 3 that refer to 1, 1 and 2.
+priv fn with_child(child: str, script: str) -> str {
+    let all = printed("CREATE TABLE p (id INT PRIMARY KEY, name TEXT UNIQUE); INSERT INTO p VALUES (1, 'a'), (2, 'b'), (3, 'c'); CREATE TABLE c (id INT PRIMARY KEY, pid INT $child); INSERT INTO c VALUES (1, 1), (2, 1), (3, 2); $script")
+    all.replace("ok/inserted 3/ok/inserted 3/", "")
+}
+
+priv const CHILDREN: str = "SELECT id, pid FROM c ORDER BY id;"
+
+test "engine: a new row that breaks a CHECK changes nothing" {
+    assert printed("CREATE TABLE t (a INT CHECK (a > 0), b INT, CHECK (b < 10)); INSERT INTO t VALUES (1, 1), (0, 1); INSERT INTO t VALUES (1, 10); INSERT INTO t VALUES (NULL, NULL); SELECT COUNT(*) FROM t;") == "ok/error: constraint/error: constraint/inserted 1/?/1/(1 rows)"
+}
+test "engine: an UPDATE that breaks a CHECK changes nothing" { assert printed("CREATE TABLE t (a INT, CHECK (a <> 3)); INSERT INTO t VALUES (1), (2); UPDATE t SET a = a + 1; SELECT a FROM t ORDER BY a;") == "ok/inserted 2/error: constraint/a/1/2/(2 rows)" }
+test "engine: an overflow in a CHECK is an overflow" { assert printed("CREATE TABLE t (a INT CHECK (a + 1 > 0)); INSERT INTO t VALUES (9223372036854775807);") == "ok/error: overflow" }
+test "engine: CREATE TABLE errors of constraints" {
+    assert printed("CREATE TABLE p (id INT PRIMARY KEY, n TEXT); CREATE TABLE c (a INT CHECK (b > 0)); CREATE TABLE c (a INT REFERENCES q); CREATE TABLE c (a TEXT REFERENCES p); CREATE TABLE c (a TEXT REFERENCES p (n)); SELECT * FROM c;") == "ok/error: column/error: table/error: type/error: constraint/error: table"
+}
+test "engine: a child row needs its parent, unless its key has a NULL" {
+    assert with_child("REFERENCES p", "INSERT INTO c VALUES (4, 9); INSERT INTO c VALUES (4, NULL); UPDATE c SET pid = 7 WHERE id = 1; $CHILDREN") == "error: constraint/inserted 1/error: constraint/id|pid/1|1/2|1/3|2/4|NULL/(4 rows)"
+}
+test "engine: NO ACTION and RESTRICT keep a parent that has children" {
+    assert with_child("REFERENCES p ON DELETE RESTRICT", "DELETE FROM p WHERE id = 1; UPDATE p SET id = 9 WHERE id = 2; DELETE FROM p WHERE id = 3; SELECT COUNT(*) FROM p;") == "error: constraint/error: constraint/deleted 1/?/2/(1 rows)"
+}
+test "engine: keys that change places keep their children" { assert with_child("REFERENCES p", "UPDATE p SET id = 3 - id WHERE id < 3; UPDATE p SET id = id;") == "updated 2/updated 3" }
+test "engine: ON DELETE CASCADE deletes the children and counts only the parents" {
+    assert with_child("REFERENCES p ON DELETE CASCADE", "DELETE FROM p WHERE id = 1; $CHILDREN") == "deleted 1/id|pid/3|2/(1 rows)"
+}
+test "engine: ON UPDATE CASCADE gives the children the new key" {
+    assert with_child("REFERENCES p ON UPDATE CASCADE", "UPDATE p SET id = id * 10; $CHILDREN") == "updated 3/id|pid/1|10/2|10/3|20/(3 rows)"
+}
+test "engine: SET NULL empties the key of the children" {
+    assert with_child("REFERENCES p ON DELETE SET NULL ON UPDATE SET NULL", "UPDATE p SET id = 5 WHERE id = 2; DELETE FROM p WHERE id = 1; $CHILDREN") == "updated 1/deleted 1/id|pid/1|NULL/2|NULL/3|NULL/(3 rows)"
+}
+test "engine: an action that breaks a constraint changes nothing" {
+    assert with_child("NOT NULL REFERENCES p ON DELETE SET NULL", "DELETE FROM p WHERE id = 1; SELECT COUNT(*) FROM p;") == "error: constraint/?/3/(1 rows)"
+    assert with_child("CHECK (pid < 5) REFERENCES p ON UPDATE CASCADE", "UPDATE p SET id = 7 WHERE id = 1; UPDATE p SET id = 4 WHERE id = 1; $CHILDREN") == "error: constraint/updated 1/id|pid/1|4/2|4/3|2/(3 rows)"
+}
+test "engine: a foreign key may refer to a UNIQUE column or index" {
+    assert with_child("REFERENCES p, n TEXT REFERENCES p (name) ON UPDATE CASCADE", "INSERT INTO c VALUES (5, 1, 'a'); UPDATE p SET name = 'z' WHERE id = 1; SELECT n FROM c WHERE id = 5;").ends_with("inserted 1/updated 1/n/z/(1 rows)")
+}
+test "engine: actions cascade through tables" {
+    let s = "CREATE TABLE g (x INT REFERENCES c ON DELETE CASCADE); INSERT INTO g VALUES (1), (2), (3); DELETE FROM p WHERE id = 1; SELECT x FROM g;"
+    assert with_child("REFERENCES p ON DELETE CASCADE", s) == "ok/inserted 3/deleted 1/x/3/(1 rows)"
+}
+test "engine: a table may refer to itself, in one statement in any order" {
+    let s = "CREATE TABLE t (id INT PRIMARY KEY, up INT REFERENCES t ON DELETE CASCADE); INSERT INTO t VALUES (2, 1), (1, NULL), (3, 2), (4, 4); INSERT INTO t VALUES (5, 6); DELETE FROM t WHERE id = 1; SELECT * FROM t;"
+    assert printed(s) == "ok/inserted 4/error: constraint/deleted 1/id|up/4|4/(1 rows)"
+}
+test "engine: a cycle of cascades stops" {
+    let s = "CREATE TABLE t (id INT PRIMARY KEY, up INT REFERENCES t ON UPDATE CASCADE); INSERT INTO t VALUES (1, 2), (2, 1); UPDATE t SET id = 5 WHERE id = 1; SELECT * FROM t ORDER BY id;"
+    assert printed(s) == "ok/inserted 2/updated 1/id|up/2|5/5|2/(2 rows)"
+}
+test "engine: DROP of a parent fails, of the child first is fine" {
+    assert with_child("REFERENCES p", "DROP TABLE p; DROP TABLE c; DROP TABLE p;") == "error: constraint/ok/ok"
+}
+test "engine: the UNIQUE index of a foreign key stays" {
+    assert printed("CREATE TABLE p (a INT, b INT); CREATE UNIQUE INDEX i ON p (a, b); CREATE TABLE c (x INT, y INT, FOREIGN KEY (y, x) REFERENCES p (b, a)); DROP INDEX i; DROP TABLE c; DROP INDEX i;") == "ok/ok/ok/error: constraint/ok/ok"
+}
+test "engine: ROLLBACK undoes the actions" {
+    assert with_child("REFERENCES p ON DELETE CASCADE", "BEGIN; DELETE FROM p; SELECT COUNT(*) FROM c; ROLLBACK; SELECT COUNT(*) FROM c;") == "ok/deleted 3/?/0/(1 rows)/ok/?/3/(1 rows)"
+}
+test "engine: actions change child rows whatever the policies" {
+    let s = "CREATE ROLE r; CREATE USER bob ROLE r; CREATE POLICY pp ON p TO r USING (1); CREATE POLICY pc ON c TO r USING (id = 9); SET USER bob; DELETE FROM p WHERE id < 3; SELECT COUNT(*) FROM p;"
+    // Had the hidden children stayed, the statement would have failed.
+    assert with_child("REFERENCES p ON DELETE CASCADE", s) == "ok/ok/ok/ok/ok/deleted 2/?/1/(1 rows)"
+}
+test "engine: constraints are kept in the file and hold when it is read again" {
+    let parts: Vec<str> = [
+        "CREATE TABLE p (id INT PRIMARY KEY); CREATE TABLE c (id INT CHECK (id > 0), pid INT REFERENCES p ON DELETE CASCADE); INSERT INTO p VALUES (1), (2); INSERT INTO c VALUES (1, 1), (2, 2);",
+        "INSERT INTO c VALUES (0, 1); INSERT INTO c VALUES (3, 9); DELETE FROM p WHERE id = 1;",
+        "SELECT * FROM c; DROP TABLE p;",
+    ]
+    provide { std.sys.Host } { assert stored(parts) == "ok/ok/inserted 2/inserted 2 | error: constraint/error: constraint/deleted 1 | id|pid/2|2/(1 rows)/error: constraint" }
+}

@@ -51,3 +51,4 @@ test "lexer: the largest INT" { assert show_toks("9223372036854775807") == "I:92
 test "lexer: leading zeros are allowed" { assert show_toks("007 0009223372036854775807") == "I:7 I:9223372036854775807 end" }
 test "lexer: 2^63 is too big, but may follow a minus" { assert show_toks("9223372036854775808 09223372036854775808") == "B:least B:least end" }
 test "lexer: past 2^63 is too big" { assert show_toks("9223372036854775809 99999999999999999999 123456789012345678901234567890") == "B B B end" }
+test "lexer: the words of CHECK and foreign keys are keywords" { assert show_toks("Check REFERENCES foreign Cascade restrict action no") == "W:check W:references W:foreign W:cascade W:restrict W:action W:no end" }

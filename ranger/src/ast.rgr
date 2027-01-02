@@ -128,6 +128,33 @@ class ColDef {
   def dflt:Value
 }
 
+; `REFERENCES parent [(p, ...)]` of a column, or `FOREIGN KEY (c, ...) REFERENCES ...`:
+; the columns, the parent and its columns (none: its PRIMARY KEY), and the actions
+; ON DELETE and ON UPDATE, see Actions.
+class ForeignDef {
+  def cols:[string]
+  def parent:string ""
+  def pcols:[string]
+  def onDelete:int 0
+  def onUpdate:int 0
+}
+
+; What a foreign key does to the rows that referred to a parent row that is gone.
+class Actions {
+  sfn noAction:int () {
+    return 0
+  }
+  sfn restrict:int () {
+    return 1
+  }
+  sfn cascade:int () {
+    return 2
+  }
+  sfn setNull:int () {
+    return 3
+  }
+}
+
 class ExprList {
   def items:[Expr]
 
@@ -168,6 +195,10 @@ class Stmt {
   def unique:boolean false
   def cols:[string]
   def defs:[ColDef]
+  ; CREATE TABLE: the CHECK conditions and the foreign keys, of the columns and
+  ; of the table alike
+  def checks:[Expr]
+  def foreign:[ForeignDef]
   def rows:[ExprList]
   def sets:[Expr]
   def query@(optional):Query

@@ -3,7 +3,8 @@ use std::rc::Rc;
 
 use crate::ast::Statement;
 use crate::binder::Binder;
-use crate::catalog::{Catalog, Column, Policy};
+use crate::ast::Action;
+use crate::catalog::{Catalog, Column, ForeignKey, Policy};
 use crate::journal;
 use crate::journal::Reader;
 use crate::parser::Parser;
@@ -99,7 +100,7 @@ fn rows(c: &Catalog, name: &str) -> string {
 fn pushed(list: Vec<&str>) -> (string, string, string) {
     let mut c = server();
     let a = access(&c, "ann");
-    let p = push(&mut c, &mut Ledger::new(), &a, &pending(&list));
+    let p = push(&mut c, &mut Ledger::new(), &a, &vec![], &pending(&list));
     (outcome(&p), rows(&c, "t"), rows(&c, "n"))
 }
 
@@ -149,8 +150,38 @@ fn a_broken_constraint_is_a_constraint_error() {
     c.create_index("u", t, vec![1], true, true);
     c.end_statement(true);
     let a = access(&c, "admin");
-    let p = push(&mut c, &mut Ledger::new(), &a, &pending(&vec!["+ n I5 T1:x\n+ n I6 T1:x\n", "+ t I2 T3:ann\n", "+ t I7 N\n"]));
+    let p = push(&mut c, &mut Ledger::new(), &a, &vec![], &pending(&vec!["+ n I5 T1:x\n+ n I6 T1:x\n", "+ t I2 T3:ann\n", "+ t I7 N\n"]));
     assert_eq!(outcome(&p), "0 1:constraint:s1 2:constraint:s2 3:constraint:s3");
+}
+
+/// The server with n (a) referring to t's id and the CHECK `a < 100` on n,
+/// after these transactions of ann are pushed.
+fn pushed_with_keys(list: Vec<&str>) -> string {
+    let mut c = server();
+    let n = c.table("n");
+    c.refer(n, vec![ForeignKey { cols: vec![0], parent: c.table("t"), key: 0, on_delete: Action::NoAction, on_update: Action::NoAction }]);
+    if let Ok(Statement::CreatePolicy(p)) = Parser::new("CREATE POLICY x ON t TO r USING (a < 100);").statement() {
+        c.tables[n as usize].checks.push(p.cond);
+    }
+    let checks = Binder::new().all_checks(&c);
+    let a = access(&c, "ann");
+    let p = push(&mut c, &mut Ledger::new(), &a, &checks, &pending(&list));
+    outcome(&p)
+}
+
+#[test]
+fn a_row_that_breaks_a_check_is_a_constraint_error() {
+    assert_eq!(pushed_with_keys(vec!["+ n I1 T1:x\n", "+ n I200 N\n"]), "1 2:constraint:s2");
+}
+
+#[test]
+fn a_broken_foreign_key_is_a_constraint_error() {
+    assert_eq!(pushed_with_keys(vec!["+ n I9 T1:x\n", "- t I1 T3:ann\n"]), "0 1:constraint:s1 2:constraint:s2");
+}
+
+#[test]
+fn a_foreign_key_is_judged_at_the_end_of_the_transaction() {
+    assert_eq!(pushed_with_keys(vec!["+ n I9 N\n+ t I9 T3:ann\n", "- n I1 N\n- n I1 N\n- t I1 T3:ann\n"]), "2");
 }
 
 #[test]
@@ -182,7 +213,7 @@ fn many_transactions_on_a_large_table_without_a_key_are_quick() {
         list.push(format!("- n I{} T1:x\n+ n I{} T1:y\n{}", i, i, if i % 2 == 0 { "- n I1 T1:z\n" } else { "" }));
     }
     let a = access(&c, "ann");
-    let p = push(&mut c, &mut Ledger::new(), &a, &pending(&list.iter().map(|s| s.as_str()).collect()));
+    let p = push(&mut c, &mut Ledger::new(), &a, &vec![], &pending(&list.iter().map(|s| s.as_str()).collect()));
     assert_eq!((p.accepted, p.returned.len()), (1500, 1500));
 }
 
@@ -192,7 +223,7 @@ fn many_transactions_on_a_large_table_without_a_key_are_quick() {
 fn the_server_writes_one_record_for_each_transaction() {
     let mut c = server();
     let a = access(&c, "ann");
-    let p = push(&mut c, &mut Ledger::new(), &a, &pending(&vec!["- t I1 T3:ann\n", "+ t I9 T3:bob\n"]));
+    let p = push(&mut c, &mut Ledger::new(), &a, &vec![], &pending(&vec!["- t I1 T3:ann\n", "+ t I9 T3:bob\n"]));
     assert_eq!(p.records, format!("{}{}", journal::record("W I1 I1\n- t I1 T3:ann\n"), journal::record("W I1 I2\nE T10:permission\n")));
 }
 
@@ -210,11 +241,11 @@ fn a_push_repeated_with_the_old_copy_changes_nothing() {
     let mut c = server();
     let a = access(&c, "ann");
     let list = pending(&vec!["- t I1 T3:ann\n", "- t I1 T3:ann\n", "+ t I1 T3:ann\n"]);
-    let first = push(&mut c, &mut Ledger::new(), &a, &list);
+    let first = push(&mut c, &mut Ledger::new(), &a, &vec![], &list);
     // a server that has read its file again
     let mut l = Ledger::new();
     note_all(&mut l, &mut c, &first.records);
-    let again = push(&mut c, &mut l, &a, &list);
+    let again = push(&mut c, &mut l, &a, &vec![], &list);
     assert_eq!((outcome(&again), again.records, rows(&c, "t")), (outcome(&first), "".to_string(), T.to_string()));
 }
 
@@ -288,7 +319,7 @@ fn the_first_sync_registers_a_copy_and_gives_a_snapshot() {
     let mut l = Ledger::new();
     l.copies.push("bob".to_string());
     let a = access(&c, "ann");
-    match exchange(&Ledger::new(), "", &mut c, &mut l, &a) {
+    match exchange(&Ledger::new(), "", &mut c, &mut l, &a, &vec![]) {
         Ok(x) => assert_eq!((x.records, x.snapshot.contains("\nB I2 T3:ann I0\n"), x.accepted, x.rejected), (journal::record("C I2 T3:ann\n"), true, 0, 0)),
         Err(e) => panic!("{}", e),
     }
@@ -303,7 +334,7 @@ fn a_copy_that_the_server_did_not_register_is_a_storage_error() {
     let a = access(&c, "ann");
     let mut other = Ledger::new();
     other.copies.push("bob".to_string());
-    assert_eq!((exchange(&own, "", &mut c, &mut Ledger::new(), &a).err(), exchange(&own, "", &mut c, &mut other, &a).err()), (Some("storage".to_string()), Some("storage".to_string())));
+    assert_eq!((exchange(&own, "", &mut c, &mut Ledger::new(), &a, &vec![]).err(), exchange(&own, "", &mut c, &mut other, &a, &vec![]).err()), (Some("storage".to_string()), Some("storage".to_string())));
 }
 
 #[test]

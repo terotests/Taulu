@@ -312,3 +312,82 @@ fn big_ints_survive_the_database_file() {
     run_file("CREATE TABLE b (k INT, v INT DEFAULT -9223372036854775808); INSERT INTO b VALUES (1, 9223372036854775807), (2, 9007199254740993);", &path);
     assert_eq!(run_file("INSERT INTO b (k) VALUES (3); SELECT v FROM b ORDER BY v;", &path).lines().skip(1).collect::<Vec<_>>().join(" "), "v -9223372036854775808 9007199254740993 9223372036854775807 (3 rows)");
 }
+
+// CHECK
+script!(a_row_that_breaks_a_check_is_a_constraint_error, "CREATE TABLE k (a INT CHECK (a > 0), b INT, CHECK (b IS NULL OR b > a)); INSERT INTO k VALUES (1, 2), (2, NULL); INSERT INTO k VALUES (3, 4), (0, 1); INSERT INTO k (b) VALUES (5); UPDATE k SET b = 1; SELECT * FROM k;",
+    "ok\ninserted 2\nerror: constraint\ninserted 1\nerror: constraint\na|b\n1|2\n2|NULL\nNULL|5\n(3 rows)\n");
+script!(an_overflow_in_a_check_is_overflow, "CREATE TABLE k (a INT CHECK (a * 2 > 0)); INSERT INTO k VALUES (9223372036854775807);", "ok\nerror: overflow\n");
+script!(a_check_error_is_found_before_the_table_is_made, "CREATE TABLE k (a INT CHECK (b > 0)); CREATE TABLE k (a INT CHECK (a)); SELECT * FROM k;", "error: column\nok\na\n(0 rows)\n");
+
+// Foreign keys
+const FAMILY: &str = "CREATE TABLE p (id INT PRIMARY KEY, name TEXT UNIQUE);
+    CREATE TABLE c (id INT PRIMARY KEY, pid INT REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, pname TEXT REFERENCES p (name) ON DELETE SET NULL);
+    CREATE TABLE g (id INT, cid INT REFERENCES c (id));
+    INSERT INTO p VALUES (1, 'a'), (2, 'b'), (3, 'c'); INSERT INTO c VALUES (10, 1, 'a'), (20, 2, 'c'), (30, NULL, 'b'); INSERT INTO g VALUES (100, 30);";
+
+/// What the statements print after `FAMILY`, then the rows of every table.
+fn in_family(script: &str) -> String {
+    let all = "SELECT * FROM p ORDER BY id; SELECT * FROM c ORDER BY id; SELECT * FROM g ORDER BY id;";
+    run(&format!("{}{}{}", FAMILY, script, all)).replacen("ok\nok\nok\ninserted 3\ninserted 3\ninserted 1\n", "", 1)
+}
+
+macro_rules! in_family {
+    ($name:ident, $script:expr, $want:expr) => {
+        case!($name, in_family($script), $want.to_string());
+    };
+}
+
+const P: &str = "id|name\n1|a\n2|b\n3|c\n(3 rows)\n";
+const C: &str = "id|pid|pname\n10|1|a\n20|2|c\n30|NULL|b\n(3 rows)\n";
+const G: &str = "id|cid\n100|30\n(1 rows)\n";
+
+in_family!(a_child_needs_its_parent, "INSERT INTO c VALUES (40, 9, NULL); INSERT INTO c VALUES (40, 1, 'z'); INSERT INTO g VALUES (1, 11); UPDATE c SET pid = 7 WHERE id = 10;",
+    format!("{}{}{}{}", "error: constraint\n".repeat(4), P, C, G));
+in_family!(a_null_in_the_key_is_not_checked, "INSERT INTO c VALUES (40, NULL, NULL); INSERT INTO g VALUES (1, NULL); DELETE FROM c WHERE id = 40; DELETE FROM g WHERE id = 1;",
+    format!("inserted 1\ninserted 1\ndeleted 1\ndeleted 1\n{}{}{}", P, C, G));
+in_family!(delete_cascades_and_sets_null_and_counts_its_own_rows, "DELETE FROM p WHERE id = 2;",
+    format!("deleted 1\nid|name\n1|a\n3|c\n(2 rows)\nid|pid|pname\n10|1|a\n30|NULL|NULL\n(2 rows)\n{}", G));
+in_family!(no_action_keeps_the_parent, "DELETE FROM c WHERE id = 30; UPDATE c SET id = 31 WHERE id = 30; DELETE FROM g; DELETE FROM c WHERE id = 30;",
+    format!("error: constraint\nerror: constraint\ndeleted 1\ndeleted 1\n{}id|pid|pname\n10|1|a\n20|2|c\n(2 rows)\nid|cid\n(0 rows)\n", P));
+in_family!(an_update_cascades_to_the_new_key, "UPDATE p SET id = id * 10; UPDATE p SET name = 'x' WHERE id = 30;",
+    "updated 3\nerror: constraint\nid|name\n10|a\n20|b\n30|c\n(3 rows)\nid|pid|pname\n10|10|a\n20|20|c\n30|NULL|b\n(3 rows)\nid|cid\n100|30\n(1 rows)\n");
+in_family!(an_update_of_a_key_without_an_action_keeps_the_children, "UPDATE p SET name = 'bb' WHERE id = 2; UPDATE p SET name = name; UPDATE p SET name = 'bb' WHERE id = 1;",
+    format!("error: constraint\nupdated 3\nerror: constraint\n{}{}{}", P, C, G));
+in_family!(keys_that_swap_keep_no_action_children, "UPDATE c SET id = 40 - id WHERE id <> 20; UPDATE c SET id = 40 - id WHERE id <> 20;",
+    format!("updated 2\nupdated 2\n{}{}{}", P, C, G));
+in_family!(a_cascade_that_breaks_a_constraint_changes_nothing, "INSERT INTO g VALUES (200, 20); DELETE FROM p WHERE id = 2;",
+    format!("inserted 1\nerror: constraint\n{}{}id|cid\n100|30\n200|20\n(2 rows)\n", P, C));
+in_family!(drop_table_of_a_parent_is_a_constraint, "DROP TABLE p; DROP TABLE g; DROP TABLE c; DROP TABLE p; SELECT 1 AS x;",
+    "error: constraint\nok\nok\nok\nx\n1\n(1 rows)\nerror: table\nerror: table\nerror: table\n");
+in_family!(a_failed_cascade_in_a_transaction_changes_nothing, "BEGIN; INSERT INTO p VALUES (4, 'd'); INSERT INTO g VALUES (200, 20); DELETE FROM p WHERE id = 3; DELETE FROM p; COMMIT;",
+    "ok\ninserted 1\ninserted 1\ndeleted 1\nerror: constraint\nok\nid|name\n1|a\n2|b\n4|d\n(3 rows)\nid|pid|pname\n10|1|a\n20|2|NULL\n30|NULL|b\n(3 rows)\nid|cid\n100|30\n200|20\n(2 rows)\n");
+in_family!(rollback_undoes_the_cascades, "BEGIN; DELETE FROM p WHERE id < 3; ROLLBACK;", format!("ok\ndeleted 2\nok\n{}{}{}", P, C, G));
+
+script!(a_table_may_refer_to_itself, "CREATE TABLE s (id INT PRIMARY KEY, up INT REFERENCES s ON DELETE CASCADE); INSERT INTO s VALUES (2, 1), (1, 1), (3, 2), (4, 3); INSERT INTO s VALUES (5, 6); UPDATE s SET id = 10, up = 10 WHERE id = 1; DELETE FROM s WHERE id = 2; SELECT * FROM s; DROP TABLE s;",
+    "ok\ninserted 4\nerror: constraint\nerror: constraint\ndeleted 1\nid|up\n1|1\n(1 rows)\nok\n");
+script!(a_cascade_through_a_cycle_ends, "CREATE TABLE s (id INT PRIMARY KEY, up INT REFERENCES s ON UPDATE CASCADE ON DELETE CASCADE); INSERT INTO s VALUES (1, 3), (2, 1), (3, 2); UPDATE s SET id = id + 10; SELECT * FROM s ORDER BY id; DELETE FROM s WHERE id = 11; SELECT COUNT(*) AS n FROM s;",
+    "ok\ninserted 3\nupdated 3\nid|up\n11|13\n12|11\n13|12\n(3 rows)\ndeleted 1\nn\n0\n(1 rows)\n");
+script!(set_null_on_a_not_null_column_fails, "CREATE TABLE p (id INT PRIMARY KEY); CREATE TABLE c (pid INT NOT NULL REFERENCES p ON DELETE SET NULL); INSERT INTO p VALUES (1); INSERT INTO c VALUES (1); DELETE FROM p;",
+    "ok\nok\ninserted 1\ninserted 1\nerror: constraint\n");
+script!(a_unique_index_key_refers_in_any_order_and_cannot_be_dropped, "CREATE TABLE p (a INT, b TEXT); CREATE UNIQUE INDEX pab ON p (b, a); INSERT INTO p VALUES (1, 'x'); CREATE TABLE c (x TEXT, y INT, FOREIGN KEY (y, x) REFERENCES p (a, b) ON UPDATE CASCADE); INSERT INTO c VALUES ('x', 1); INSERT INTO c VALUES ('y', 1); UPDATE p SET b = 'z'; SELECT * FROM c; DROP INDEX pab; DROP TABLE c; DROP INDEX pab;",
+    "ok\nok\ninserted 1\nok\ninserted 1\nerror: constraint\nupdated 1\nx|y\nz|1\n(1 rows)\nerror: constraint\nok\nok\n");
+script!(foreign_key_errors_of_create_table, "CREATE TABLE p (id INT PRIMARY KEY, n INT); CREATE VIEW v AS SELECT 1 AS k; CREATE TABLE c (a INT REFERENCES v); CREATE TABLE c (a INT REFERENCES p (zz)); CREATE TABLE c (a TEXT REFERENCES p); CREATE TABLE c (a INT REFERENCES p (n)); SELECT * FROM c;",
+    "ok\nok\nerror: table\nerror: column\nerror: type\nerror: constraint\nerror: table\n");
+script!(actions_change_rows_whatever_the_policies, "CREATE ROLE r; CREATE USER ann ROLE r; CREATE TABLE p (id INT PRIMARY KEY); CREATE TABLE k (pid INT REFERENCES p ON DELETE CASCADE);
+    CREATE POLICY look ON k FOR SELECT TO r USING (1); INSERT INTO p VALUES (1), (3); INSERT INTO k VALUES (1), (3); SET USER ann; DELETE FROM k; DELETE FROM p WHERE id = 1; SELECT * FROM k;",
+    "ok\nok\nok\nok\nok\ninserted 2\ninserted 2\nok\ndeleted 0\ndeleted 1\npid\n3\n(1 rows)\n");
+
+const FOREIGN_PARTS: [&str; 4] = [
+    "CREATE TABLE p (id INT PRIMARY KEY, n INT CHECK (n >= 0)); CREATE TABLE c (id INT, pid INT REFERENCES p ON DELETE CASCADE ON UPDATE SET NULL); INSERT INTO p VALUES (1, 1), (2, 2); INSERT INTO c VALUES (10, 1), (20, 2);",
+    "DELETE FROM p WHERE id = 1; INSERT INTO p VALUES (3, -1); BEGIN; UPDATE p SET id = 5; INSERT INTO c VALUES (30, 5); COMMIT;",
+    "SELECT * FROM c ORDER BY id; INSERT INTO c VALUES (40, 9); DROP TABLE p;",
+    "DROP TABLE c; DROP TABLE p; SELECT * FROM p;",
+];
+
+#[test]
+fn a_script_with_constraints_run_in_parts_against_one_file_gives_what_it_gives_in_one_run() {
+    let file = path("foreign-parts");
+    let parts: String = FOREIGN_PARTS.iter().map(|part| run_file(part, &file)).collect();
+    let whole = run(&FOREIGN_PARTS.join(""));
+    assert!(parts == whole, "\n  expected: {:?}\n  came:     {:?}", whole, parts);
+}

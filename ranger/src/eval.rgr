@@ -53,6 +53,21 @@ class Evaluator {
     return false
   }
 
+  ; Does the row break one of the CHECK conditions, is one of them 0? NULL
+  ; passes. An overflow breaks it too, with the error in run.
+  sfn breaks:boolean (run:Run checks:[PExpr] r:Row) {
+    def env:Env (new Env)
+    env.row = r
+    def n:int (array_length checks)
+    def i:int 0
+    while (i < n) {
+      def v:Value (Evaluator.value(run (itemAt checks i) env))
+      if ((run.error != "") || (Val.truth(v) == 0)) { return true }
+      i = (i + 1)
+    }
+    return false
+  }
+
   sfn arg:Value (run:Run e:PExpr i:int env:Env) {
     def a:PExpr (itemAt e.args i)
     return Evaluator.value(run a env)

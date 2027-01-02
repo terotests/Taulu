@@ -279,52 +279,130 @@ impl Parser {
         Ok(Statement::CreatePolicy(CreatePolicy { name: name, table: table, all: all, roles: roles, cond: Rc::new(cond) }))
     }
 
+    /// The columns, then `)`. A CHECK or FOREIGN KEY item is a constraint
+    /// of the table, which may stand between the columns and after them.
     fn create_table(&mut self) -> Result<Statement, string> {
         let name = self.name()?;
         need(self.symbol("("))?;
-        let mut cols: Vec<ColumnDef> = Vec::new();
+        let mut c = CreateTable { name: name, cols: vec![], checks: vec![], foreign: vec![] };
         let mut primary: int = 0;
         loop {
-            let col = self.name()?;
-            let ty = if self.word("int") {
-                Ty::Int
+            if self.word("foreign") {
+                need(self.word("key"))?;
+                need(self.is_symbol("("))?;
+                let cols = self.name_list()?;
+                let f = self.references(cols)?;
+                c.foreign.push(f);
+            } else if self.is_word("check") {
+                self.check(&mut c)?;
             } else {
-                need(self.word("text"))?;
-                Ty::Text
-            };
-            let mut def = ColumnDef { name: col, ty: ty, not_null: false, unique: false, default: Value::Null, negative_text: false };
-            loop {
-                if self.word("primary") {
-                    need(self.word("key"))?;
-                    def.not_null = true;
-                    def.unique = true;
+                let def = self.column_def(&mut c)?;
+                if def.primary {
                     primary += 1;
-                } else if self.word("not") {
-                    need(self.word("null"))?;
-                    def.not_null = true;
-                } else if self.word("unique") {
-                    def.unique = true;
-                } else if self.word("default") {
-                    let minus = self.symbol("-");
-                    let v = self.literal(minus)?;
-                    if let Value::Text(_) = &v {
-                        def.negative_text = minus;
-                    }
-                    def.default = v;
-                } else {
-                    break;
                 }
+                c.cols.push(def);
             }
-            cols.push(def);
             if !self.symbol(",") {
                 break;
             }
         }
         need(self.symbol(")"))?;
-        if primary > 1 {
+        if primary > 1 || c.cols.len() == 0 {
             return Err(syntax());
         }
-        Ok(Statement::CreateTable(CreateTable { name: name, cols: cols }))
+        Ok(Statement::CreateTable(c))
+    }
+
+    /// A column with its constraints; its CHECKs and REFERENCES go to the table.
+    fn column_def(&mut self, c: &mut CreateTable) -> Result<ColumnDef, string> {
+        let col = self.name()?;
+        let ty = if self.word("int") {
+            Ty::Int
+        } else {
+            need(self.word("text"))?;
+            Ty::Text
+        };
+        let mut def = ColumnDef { name: col, ty: ty, primary: false, not_null: false, unique: false, default: Value::Null, negative_text: false };
+        loop {
+            if self.word("primary") {
+                need(self.word("key"))?;
+                need(!def.primary)?;
+                def.primary = true;
+                def.not_null = true;
+                def.unique = true;
+            } else if self.word("not") {
+                need(self.word("null"))?;
+                def.not_null = true;
+            } else if self.word("unique") {
+                def.unique = true;
+            } else if self.word("default") {
+                let minus = self.symbol("-");
+                let v = self.literal(minus)?;
+                if let Value::Text(_) = &v {
+                    def.negative_text = minus;
+                }
+                def.default = v;
+            } else if self.is_word("check") {
+                self.check(c)?;
+            } else if self.is_word("references") {
+                let f = self.references(vec![def.name.clone()])?;
+                c.foreign.push(f);
+            } else {
+                break;
+            }
+        }
+        Ok(def)
+    }
+
+    /// `CHECK (cond)`.
+    fn check(&mut self, c: &mut CreateTable) -> Result<bool, string> {
+        need(self.word("check"))?;
+        need(self.symbol("("))?;
+        let cond = self.expr()?;
+        need(self.symbol(")"))?;
+        c.checks.push(Rc::new(cond));
+        Ok(true)
+    }
+
+    /// `REFERENCES parent [(cols)] [ON DELETE action] [ON UPDATE action]`,
+    /// the ON clauses in either order, each at most once.
+    fn references(&mut self, cols: Vec<string>) -> Result<ForeignDef, string> {
+        need(self.word("references"))?;
+        let parent = self.name()?;
+        let parent_cols = self.name_list()?;
+        let mut f = ForeignDef { cols: cols, parent: parent, parent_cols: parent_cols, on_delete: Action::NoAction, on_update: Action::NoAction };
+        let mut deletes = false;
+        let mut updates = false;
+        while self.word("on") {
+            if self.word("delete") {
+                need(!deletes)?;
+                deletes = true;
+                f.on_delete = self.action()?;
+            } else {
+                need(self.word("update"))?;
+                need(!updates)?;
+                updates = true;
+                f.on_update = self.action()?;
+            }
+        }
+        Ok(f)
+    }
+
+    /// `NO ACTION`, `RESTRICT`, `CASCADE` or `SET NULL`.
+    fn action(&mut self) -> Result<Action, string> {
+        if self.word("no") {
+            need(self.word("action"))?;
+            return Ok(Action::NoAction);
+        }
+        if self.word("restrict") {
+            return Ok(Action::Restrict);
+        }
+        if self.word("cascade") {
+            return Ok(Action::Cascade);
+        }
+        need(self.word("set"))?;
+        need(self.word("null"))?;
+        Ok(Action::SetNull)
     }
 
     fn insert(&mut self) -> Result<Statement, string> {

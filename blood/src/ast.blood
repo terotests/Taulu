@@ -88,10 +88,19 @@ pub enum Source {
 
 pub struct ColumnDef { name: str, ty: Ty, primary: bool, not_null: bool, unique: bool, default: Value }
 
+/// What a foreign key does to the child rows of a parent row that is deleted or whose key changes.
+@derive(Copy, Eq, Show)
+pub enum Action { NoAction, Restrict, Cascade, SetNull }
+
+/// `REFERENCES` or `FOREIGN KEY` as written: the child columns `cols` refer to `parent_cols` of
+/// `parent`, or to its PRIMARY KEY when `parent_cols` is empty.
+pub struct ForeignKey { cols: Vec<str>, parent: str, parent_cols: Vec<str>, on_delete: Action, on_update: Action }
+
 pub struct SetClause { col: str, e: Ex }
 
 pub enum Statement {
-    CreateTable { name: str, cols: Vec<ColumnDef> }
+    /// `checks` are the CHECK conditions and `keys` the foreign keys, of columns and of the table alike.
+    CreateTable { name: str, cols: Vec<ColumnDef>, checks: Vec<Ex>, keys: Vec<ForeignKey> }
     CreateView { name: str, cols: Vec<str>, q: Query }
     DropTable(str)
     DropView(str)

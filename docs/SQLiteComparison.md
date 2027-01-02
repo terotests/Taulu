@@ -22,7 +22,6 @@ Checked against `main` on 2027-01-02 (after round 6). The findings marked *tried
 | SQL | REAL, decimals, dates, BLOB | Money, measurements, times and files need workarounds | Limits applications |
 | SQL | Ordered indexes | Ranges and `ORDER BY` read and sort the whole table | Slow on large tables |
 | SQL | `ALTER TABLE` | Schema changes mean copying tables | Hard to evolve an app |
-| SQL | Foreign keys, `CHECK` | The application must keep the data consistent itself | Risk of bad data |
 | SQL | Other forms (below) | Queries must be rewritten | Inconvenience |
 | Planner | Join order, statistics | A query is as fast as the order it is written in | Slow queries, not wrong |
 | Robustness | Error detail, row and memory limits, interrupt | Hard to debug; a runaway query cannot be stopped | Operations |
@@ -148,12 +147,15 @@ between versions must create a new table, copy the rows and drop the old one, in
 and recreate views, indexes and policies. SQLite has `ADD COLUMN`, `RENAME COLUMN`, `RENAME TO` and
 `DROP COLUMN`.
 
-### Foreign keys and `CHECK`
+### Foreign keys and `CHECK` (added in round 8)
 
-`REFERENCES` and `CHECK (cond)` do not exist. Nothing stops an order for a customer that was deleted,
-or a negative amount. The application must check these itself, and every program that writes the
-database must do it the same way. SQLite enforces both (foreign keys after `PRAGMA foreign_keys = ON`),
-including `ON DELETE CASCADE`.
+Before round 8 nothing stopped an order for a customer that was deleted, or a negative amount. Now
+`CHECK (cond)` and foreign keys with `NO ACTION`, `RESTRICT`, `CASCADE` and `SET NULL` work in every
+build, always on (SQLite needs `PRAGMA foreign_keys = ON`). *Tried*: `tests/fkeys.py` compares with
+SQLite on hand-made cases and 100 random scripts in all 23 builds. The differences are on purpose:
+CREATE TABLE fails when the parent is missing or its columns are not a key (SQLite notices only when a
+row is written), DROP TABLE of a parent fails while a child refers to it (SQLite deletes the rows and
+runs the actions), and `RESTRICT` is judged at the end of the statement like `NO ACTION`.
 
 ### Other SQL forms SQLite has
 
@@ -241,7 +243,7 @@ What that comparison leaves out, from the sections above:
 2. Compaction (checkpoint), so the file and the opening time follow the size of the data.
 3. Errors with a position, and an interrupt. (One integer rule and a nesting limit are done.)
 4. A server process with authentication, so that row-level security and SYNC work across a network.
-5. `REAL`, dates, ordered indexes, `ALTER TABLE`, foreign keys and `CHECK`.
+5. `REAL`, dates, ordered indexes and `ALTER TABLE`. (Foreign keys and `CHECK` are done.)
 6. A page file and a planner, for databases that do not fit in memory and queries not written for
    the engine.
 

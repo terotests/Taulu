@@ -46,7 +46,47 @@ class SecurityTest {
     return Security.mayAdd((new Run(user)) (map.of("t")) Fixture.rows(tb text))
   }
 
+  ; Rows put into c of a database with foreign keys and CHECK as a statement
+  ; would, not checked; then the judgement of what they changed as a user.
+  sfn judged:string (user:string table:string rows:string) {
+    def en:Engine (new Engine)
+    def out:string (en.script("CREATE ROLE r; CREATE USER bob ROLE r; CREATE TABLE p (id INT PRIMARY KEY, o TEXT); CREATE TABLE c (a INT REFERENCES p, n INT CHECK (n > 0), m INT CHECK (m + 9223372036854775807 > 0)); INSERT INTO p VALUES (1, 'x'), (2, 'bob'); CREATE POLICY own ON p TO r USING (o = CURRENT_USER); INSERT INTO c VALUES (1, 1, NULL)"))
+    def c:Catalog (unwrap en.cat)
+    def e:Entry (c.find(table))
+    def tb:Table (unwrap e.table)
+    def w:Changes (new Changes)
+    c.watch = w
+    if (rows == "") {
+      def p:Table (SecurityTest.tableIn(c "p"))
+      def gone:[Row]
+      push gone (itemAt p.rows 0)
+      c.remove(p gone)
+    } {
+      Fixture.fill(c tb rows)
+    }
+    def b:Binder (new Binder(c))
+    def checks:CheckMap (new CheckMap)
+    checks.put("c" b.checks(SecurityTest.tableIn(c "c")))
+    def got:string (Security.judge((new Run(user)) c w checks))
+    if (got == "") { return "ok" }
+    return got
+  }
+  sfn tableIn:Table (c:Catalog name:string) {
+    def e:Entry (c.find(name))
+    return (unwrap e.table)
+  }
+  sfn constraints:void (t:Check) {
+    t.equal("rows that keep CHECK and their keys are fine" SecurityTest.judged("admin" "c" "2,5,") "ok")
+    t.equal("a row that breaks a CHECK is a constraint error" SecurityTest.judged("admin" "c" "2,0,") "constraint")
+    t.equal("a row without its parent is a constraint error" SecurityTest.judged("admin" "c" "3,5,") "constraint")
+    t.equal("a row with NULL in its key and conditions is fine" SecurityTest.judged("admin" "c" ",,") "ok")
+    t.equal("an overflow in a CHECK is overflow" SecurityTest.judged("admin" "c" "2,5,1") "overflow")
+    t.equal("a parent the user cannot read is still a parent" SecurityTest.judged("bob" "c" "1,5,") "ok")
+    t.equal("removing a parent that a row refers to is a constraint error" SecurityTest.judged("bob" "p" "") "constraint")
+  }
+
   sfn all:void (t:Check) {
+    SecurityTest.constraints(t)
     SecurityTest.rows(t)
     SecurityTest.statements(t)
     SecurityTest.names(t)

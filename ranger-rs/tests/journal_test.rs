@@ -115,7 +115,29 @@ fn row_ops_write_the_removed_rows_before_the_added_ones() {
     c.end_statement(true);
     c.begin_statement();
     c.update(0, &vec![0], &vec![pair(Value::Int(2), text("b"))]);
-    assert_eq!(row_ops("k", &c.changes()), "- k I1 T1:a\n+ k I2 T1:b\n");
+    assert_eq!(row_ops(&c, &c.changes()), "- k I1 T1:a\n+ k I2 T1:b\n");
+}
+
+#[test]
+fn row_ops_name_the_table_of_each_row() {
+    let mut c = catalog();
+    c.insert(0, &pair(Value::Int(1), text("a")));
+    c.end_statement(true);
+    c.begin_statement();
+    c.delete(0, 0);
+    c.insert(1, &pair(Value::Int(3), Value::Null));
+    assert_eq!(row_ops(&c, &c.changes()), "- k I1 T1:a\n+ n I3 N\n");
+}
+
+#[test]
+fn row_ops_write_a_row_changed_twice_once() {
+    let mut c = catalog();
+    c.insert(0, &pair(Value::Int(1), text("a")));
+    c.end_statement(true);
+    c.begin_statement();
+    c.update(0, &vec![0], &vec![pair(Value::Int(2), text("b"))]);
+    c.update(0, &vec![0], &vec![pair(Value::Int(3), text("c"))]);
+    assert_eq!(row_ops(&c, &c.changes()), "- k I1 T1:a\n+ k I3 T1:c\n");
 }
 
 // ---- reading
@@ -266,26 +288,26 @@ fn applying_what_a_transaction_wrote_gives_the_same_tables() {
     for i in 0..6 {
         a.insert(0, &pair(Value::Int(i), text(&format!("v{}", i))));
     }
-    payload.push_str(&row_ops("k", &a.changes()));
+    payload.push_str(&row_ops(&a, &a.changes()));
     a.end_statement(true);
     a.begin_statement();
     for i in 0..6 {
         a.insert(1, &pair(Value::Int(i % 2), Value::Null));
     }
-    payload.push_str(&row_ops("n", &a.changes()));
+    payload.push_str(&row_ops(&a, &a.changes()));
     a.end_statement(true);
     a.begin_statement();
     a.delete(0, 2);
-    payload.push_str(&row_ops("k", &a.changes()));
+    payload.push_str(&row_ops(&a, &a.changes()));
     a.end_statement(true);
     a.begin_statement();
     a.delete(1, 0);
     a.delete(1, 3);
-    payload.push_str(&row_ops("n", &a.changes()));
+    payload.push_str(&row_ops(&a, &a.changes()));
     a.end_statement(true);
     a.begin_statement();
     a.update(0, &vec![0, 1], &vec![pair(Value::Int(1), text("one")), pair(Value::Int(10), text("ä"))]);
-    payload.push_str(&row_ops("k", &a.changes()));
+    payload.push_str(&row_ops(&a, &a.changes()));
     a.end_statement(true);
     a.commit();
     apply_file(&mut b, &file(vec![&payload]));

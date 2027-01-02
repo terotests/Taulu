@@ -184,6 +184,32 @@ round's tests are left out of that folder.
 | Lines added, with unit tests | 600 | 714 | 1,226 | 394 |
 | Unit tests | 892 | 1,312 | 755 | 907 |
 
+## Round 8: CHECK and foreign keys
+
+One agent per language ([the task](rounds/8-check-foreign-keys.md)), starting from round 7: `CHECK`
+constraints and foreign keys with `NO ACTION`, `RESTRICT`, `CASCADE` and `SET NULL`, cascading through
+any number of tables and judged at the end of the statement. The new tests (`tests/fkeys.py`, against
+SQLite with `PRAGMA foreign_keys = ON`) were kept out of the agents' folders this time.
+
+| | Blood | Ranger .rgr | Ranger .rs | Rust |
+| --- | --- | --- | --- | --- |
+| Hand-made cases wrong, first run | 0 of 23 | 0 of 23 | 0 of 23 | 0 of 23 |
+| Random scripts wrong (100, against SQLite) | 0 | 0 | 0 | 0 |
+
+All builds but one were right the first time. The `.rgr` source compiled to PHP lost every cascade:
+`ChildPlan.of(plans t)` pushes a new plan into `plans`, and PHP passes arrays by value, so the caller
+never saw it. That was a fault of Ranger's PHP output, fixed in the compiler (a parameter the function
+changes is taken by reference), not in the source.
+
+| | Blood | Ranger .rgr | Ranger .rs | Rust |
+| --- | --- | --- | --- | --- |
+| Net tokens | 185,000 | 198,000 | 203,000 | 201,000 |
+| Time | 11 min | 15 min | 13 min | 11 min |
+| Tool calls | 52 | 70 | 72 | 58 |
+| Lines added, engine | 516 | 712 | 754 | 655 |
+| Lines added, with unit tests | 796 | 1,166 | 1,336 | 919 |
+| Unit tests | 955 | 1,466 | 830 | 977 |
+
 ## All rounds
 
 Net tokens with Rust as 1. Round 0 is the mean of five agents, the others one agent each, so
@@ -199,3 +225,4 @@ small differences can be chance.
 | 5: indexes | 1.3 | 1.2 | 1.2 | 1 |
 | 6: row-level security, offline copies | 1.1 | 1.2 | 1.2 | 1 |
 | 7: 64-bit integers, overflow, depth | 1.4 | 1.6 | 1.9 | 1 |
+| 8: CHECK, foreign keys | 0.9 | 1.0 | 1.0 | 1 |

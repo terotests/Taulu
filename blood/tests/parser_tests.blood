@@ -393,3 +393,28 @@ test "parser: the depth of one statement does not carry to the next" {
     assert next_statement(mut p)?.is_some()
 }
 test "parser: 501 levels in UPDATE are a syntax error" { assert parse_word("UPDATE t SET a = ${nested(501, "(", "1", ")")}") == "syntax" }
+
+/// The foreign keys of a CREATE TABLE: child columns, parent, parent columns and the two actions.
+priv fn keys_text(sql: str) -> str fails { SqlError } {
+    let s = parse_one(sql)?
+    let out: Vec<str> = []
+    if s is .CreateTable { keys, .. } {
+        for k in keys { out.push("${std.text.join(k.cols, ",")}>${k.parent}(${std.text.join(k.parent_cols, ",")}) ${std.text.show(k.on_delete)} ${std.text.show(k.on_update)}") }
+    }
+    std.text.join(out, "; ")
+}
+
+test "parser: CHECK of a column and of the table go to the table's conditions" {
+    let s = parse_one("CREATE TABLE t (a INT CHECK (a > 0) NOT NULL, CHECK (a < b), b INT)")?
+    assert s is .CreateTable { cols, checks, .. } && cols.len() == 2 && cols[0].not_null && checks.len() == 2 && show_ex(checks[0]) == "(a > 0)" && show_ex(checks[1]) == "(a < b)"
+}
+test "parser: CHECK needs parentheses" { assert parse_word("CREATE TABLE t (a INT CHECK a > 0)") == "syntax" }
+test "parser: a table of constraints only is an error" { assert parse_word("CREATE TABLE t (CHECK (1))") == "syntax" }
+test "parser: REFERENCES of a column without parent columns" { assert keys_text("CREATE TABLE t (a INT UNIQUE REFERENCES p NOT NULL)")? == "a>p() Action.NoAction Action.NoAction" }
+test "parser: FOREIGN KEY with parent columns" { assert keys_text("CREATE TABLE t (a INT, b INT, FOREIGN KEY (a, b) REFERENCES p (x, y))")? == "a,b>p(x,y) Action.NoAction Action.NoAction" }
+test "parser: ON DELETE and ON UPDATE in either order" {
+    assert keys_text("CREATE TABLE t (a INT REFERENCES p ON UPDATE CASCADE ON DELETE SET NULL, FOREIGN KEY (a) REFERENCES q ON DELETE RESTRICT ON UPDATE NO ACTION)")? == "a>p() Action.SetNull Action.Cascade; a>q() Action.Restrict Action.NoAction"
+}
+test "parser: each ON at most once" { assert parse_word("CREATE TABLE t (a INT REFERENCES p ON DELETE CASCADE ON DELETE CASCADE)") == "syntax" && parse_word("CREATE TABLE t (a INT REFERENCES p ON UPDATE CASCADE ON UPDATE RESTRICT)") == "syntax" }
+test "parser: an action is one of the four" { assert parse_word("CREATE TABLE t (a INT REFERENCES p ON DELETE NO)") == "syntax" && parse_word("CREATE TABLE t (a INT REFERENCES p ON DELETE SET DEFAULT)") == "syntax" }
+test "parser: FOREIGN needs KEY and a column list" { assert parse_word("CREATE TABLE t (a INT, FOREIGN (a) REFERENCES p)") == "syntax" && parse_word("CREATE TABLE t (a INT, FOREIGN KEY REFERENCES p)") == "syntax" }

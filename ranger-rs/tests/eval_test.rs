@@ -280,3 +280,50 @@ fn the_first_error_is_kept() {
 fn concatenation_writes_64_bit_integers() {
     assert_eq!(ev("(-9223372036854775807 - 1) || '', 9007199254740993 || 'x'"), "-9223372036854775808 9007199254740993x");
 }
+
+// ---- CHECK
+
+/// Whether the row (5, NULL, 'five') keeps the conditions, or the error.
+fn keeps(conds: &str) -> string {
+    let cat = catalog();
+    let mut checks = Vec::new();
+    for c in conds.split(';') {
+        match Parser::new(&format!("SELECT {} FROM t;", c)).statement() {
+            Ok(Statement::Select(q)) => match Binder::new().query(&cat, &q) {
+                Ok(p) => {
+                    for e in p.parts[0].select.items.iter() {
+                        checks.push(crate::plan::moved(e, 0));
+                    }
+                }
+                Err(e) => return e,
+            },
+            _ => return "syntax".to_string(),
+        }
+    }
+    let mut ctx = Ctx::new(0, 0, 0);
+    let kept = ctx.keeps(&cat, &checks, &row(vec![Value::Int(5), Value::Null, text("five")]));
+    if ctx.failed() {
+        return ctx.error;
+    }
+    format!("{}", kept)
+}
+
+#[test]
+fn a_check_that_is_true_is_kept() {
+    assert_eq!(keeps("a > 0;s = 'five'"), "true");
+}
+
+#[test]
+fn a_check_that_is_null_is_kept() {
+    assert_eq!(keeps("b > 0;a = 5"), "true");
+}
+
+#[test]
+fn a_check_that_is_zero_is_broken() {
+    assert_eq!(keeps("a > 0;a > 5"), "false");
+}
+
+#[test]
+fn an_overflow_in_a_check_is_an_error() {
+    assert_eq!(keeps("a * 9223372036854775807 > 0"), "overflow");
+}

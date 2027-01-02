@@ -544,3 +544,83 @@ test "catalog: rows are loaded alike with and without the places" {
     db.load_rows(0, rows_from("4|u"), [])
     assert sorted_rows(db) == "3|z;5|v"
 }
+
+/// `p (id key, u INT)` and `c (x INT, y INT)` whose `x` refers to `p (id)`, with rows, and `s (id key, up INT)` that refers to itself.
+priv fn linked_db() -> Catalog fails { SqlError } {
+    let db = Catalog.new()
+    make_table(mut db, "CREATE TABLE p (id INT PRIMARY KEY, u INT)", "1|10;2|20;3|NULL")?
+    make_table(mut db, "CREATE TABLE c (x INT, y INT)", "1|1;1|2;NULL|3;2|4")?
+    make_table(mut db, "CREATE TABLE s (id INT PRIMARY KEY, up INT)", "1|1")?
+    db.constrain(1, [], [Reference { cols: [0], parent: 0, parent_cols: [0], on_delete: .NoAction, on_update: .NoAction }])
+    db.constrain(2, [], [Reference { cols: [1], parent: 2, parent_cols: [0], on_delete: .Cascade, on_update: .NoAction }])
+    db
+}
+
+priv fn row_of(table: u32, s: str) -> RowOf { RowOf { table, row: vals(s) } }
+
+priv fn key_set(s: str) -> Set<Vec<Value>> {
+    let out: Set<Vec<Value>> = Set.new()
+    for r in rows_from(s) { let _ = out.insert(r.clone()) }
+    out
+}
+
+test "catalog: a statement that fails is undone as a whole, also outside a transaction" {
+    let db = keyed_db()?
+    let mark = db.mark()
+    db.insert_rows(0, rows_from("4|40|d"))?
+    db.delete_rows(0, [0, 1])
+    db.update_rows(0, [0], rows_from("9|90|z"))?
+    db.settle(mark, true)
+    assert sorted_rows(db) == "1|10|a;2|NULL|b;3|30|c" && keys_hold(db) && db.undo.is_empty() && !db.saving
+}
+test "catalog: a statement that succeeds outside a transaction leaves nothing to undo" {
+    let db = keyed_db()?
+    let mark = db.mark()
+    db.delete_rows(0, [0])
+    db.settle(mark, false)
+    assert db.undo.is_empty() && db.tables[0].rows.len() == 2
+}
+test "catalog: a failed statement inside a transaction leaves the ones before it" {
+    let db = keyed_db()?
+    db.begin()?
+    db.delete_rows(0, [0])
+    let mark = db.mark()
+    db.delete_rows(0, [0])
+    db.settle(mark, true)
+    assert db.tables[0].rows.len() == 2
+    db.rollback()?
+    assert sorted_rows(db) == "1|10|a;2|NULL|b;3|30|c"
+}
+test "catalog: a table that another refers to cannot be dropped" {
+    let db = linked_db()?
+    assert (try db.drop_entry("p", false)) is .Err(e) && e.kind == .Constraint
+}
+test "catalog: a table that refers only to itself can be dropped, and a parent after its child" {
+    let db = linked_db()?
+    db.drop_entry("s", false)?
+    db.drop_entry("c", false)?
+    db.drop_entry("p", false)?
+    assert db.entry("p").is_none()
+}
+test "catalog: the UNIQUE index a foreign key uses cannot be dropped while the key exists" {
+    let db = linked_db()?
+    db.create_index("pu", 0, [1], true, true)?
+    db.create_index("pu2", 0, [1], true, true)?
+    db.constrain(1, [], [Reference { cols: [1], parent: 0, parent_cols: [1], on_delete: .NoAction, on_update: .NoAction }])
+    db.drop_index("pu2")?
+    assert (try db.drop_index("pu")) is .Err(e) && e.kind == .Constraint
+    db.constrain(1, [], [])
+    db.drop_index("pu")?
+}
+test "catalog: the PRIMARY KEY, a UNIQUE column and a UNIQUE index are unique column sets" {
+    let db = linked_db()?
+    db.create_index("cx", 1, [1, 0], true, false)?
+    assert db.tables[0].is_unique([0]) && !db.tables[0].is_unique([1]) && db.tables[1].is_unique([0, 1]) && !db.tables[1].is_unique([0])
+}
+test "catalog: rows are found by the values of some columns, with or without an index" {
+    let db = linked_db()?
+    let without = db.tables[1].rows_with([0], key_set("1;2"))
+    db.create_index("cx", 1, [0], false, false)?
+    assert without == [0, 1, 3] && db.tables[1].rows_with([0], key_set("1;2")) == [0, 1, 3] && db.tables[0].rows_with([0], key_set("3;7")) == [2]
+    assert db.tables[0].holds([0], vals("2")) && !db.tables[0].holds([1], vals("30")) && db.tables[0].holds([1], vals("20"))
+}

@@ -31,8 +31,11 @@ There is no implicit conversion except in `||`.
 - `CREATE TABLE t (c TYPE [constraint...], ...)` prints `ok`. Constraints, in
   any order: `PRIMARY KEY` (implies NOT NULL and UNIQUE; at most one column),
   `NOT NULL`, `UNIQUE` (any number of NULLs is allowed), `DEFAULT literal` (the
-  literal may have a leading `-`).
-- `DROP TABLE t` prints `ok`. It also drops the indexes of `t`.
+  literal may have a leading `-`), `CHECK (cond)` and `REFERENCES`; `CHECK (cond)` and
+  `FOREIGN KEY (c, ...) REFERENCES ...` may also stand as items of the list
+  ([CHECK and foreign keys](#check-and-foreign-keys)).
+- `DROP TABLE t` prints `ok`. It also drops the indexes of `t`. It fails with `constraint`
+  while another table refers to `t`.
 - `INSERT INTO t [(c, ...)] VALUES (expr, ...), ...` and
   `INSERT INTO t [(c, ...)] SELECT ...` print `inserted N`. Columns not listed
   get their default, or NULL. A SELECT that reads `t` sees it as it was before.
@@ -51,6 +54,36 @@ There is no implicit conversion except in `||`.
 The name of an output column: its alias; otherwise, if the expression is just a
 column, that column's name; otherwise `?`. Names print in lower case. In a set
 operation the names come from the first SELECT.
+
+## CHECK and foreign keys
+
+- **CHECK (cond):** an INT condition over the table's columns, literals, operators, CASE and
+  functions that are not aggregates. A row whose condition is 0 fails the INSERT or UPDATE with
+  `constraint`; NULL passes. In CREATE TABLE: `column` for an unknown column, `type` for a
+  condition that is not INT, `aggregate` for an aggregate or window function, `syntax` for a
+  subquery.
+- **Foreign keys:** `c TYPE REFERENCES parent [(p)]` or `FOREIGN KEY (c, ...) REFERENCES parent
+  [(p, ...)]`, each with optional `ON DELETE action` and `ON UPDATE action` in either order;
+  action is `NO ACTION` (default), `RESTRICT`, `CASCADE` or `SET NULL`. Without `(p, ...)` the
+  parent's PRIMARY KEY is meant. The parent columns must be exactly a PRIMARY KEY, a UNIQUE
+  column or a UNIQUE index of the parent; each child column has its parent column's type.
+- **The rule:** after every statement, each child row whose key columns are all non-NULL has a
+  parent row with equal values. A table may refer to itself. Deleting a parent row or changing
+  its key gives each child row that referred to it the action: nothing (NO ACTION, RESTRICT:
+  the statement then fails if such a child remains), delete or take the new key (CASCADE), or
+  NULL (SET NULL). Actions cascade through any number of tables. Everything a statement changes
+  is judged together at its end (NOT NULL, UNIQUE, CHECK, foreign keys); if anything breaks it
+  fails with `constraint` and nothing changes. Writing the same key back runs no action.
+  `deleted N` and `updated N` count only the named table. Actions change child rows whatever
+  the user's policies.
+- **Errors in CREATE TABLE**, the first that applies: `table` (parent missing or a view),
+  `column` (unknown child or parent column, a column twice, lists of different length, no
+  PRIMARY KEY to refer to or one of another length), `type`, `constraint` (the parent columns
+  are not a PRIMARY KEY, UNIQUE column or UNIQUE index). DROP INDEX of a UNIQUE index a foreign
+  key uses fails with `constraint`.
+- The constraints are kept in the `CREATE TABLE` text of the database file and are not
+  checked again when a file is opened. On a SYNC server a pushed transaction that breaks one is
+  rejected with reason `constraint`.
 
 ## Indexes
 
@@ -612,7 +645,8 @@ also when no row would reach the problem. A statement never has more than one ki
   a column outside aggregates that is not grouped.
 - `arity`: wrong number of values, of columns in a set operation or a subquery
   used as a value or after IN, or of arguments; ORDER BY position out of range.
-- `constraint`: NOT NULL, UNIQUE, PRIMARY KEY or a UNIQUE index violated.
+- `constraint`: NOT NULL, UNIQUE, PRIMARY KEY, a UNIQUE index, CHECK or a foreign key violated;
+  DROP TABLE of a table another refers to; DROP INDEX of an index a foreign key uses.
 - `cardinality`: a subquery used as a value gave more than one row.
 - `overflow`: an integer literal or an evaluated INT result outside 64 bits ([Integers](#integers)).
 - `transaction`: BEGIN inside a transaction, COMMIT or ROLLBACK outside one.

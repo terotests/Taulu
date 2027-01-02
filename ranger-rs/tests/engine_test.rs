@@ -640,3 +640,151 @@ fn a_statement_deeper_than_the_limit_is_a_syntax_error_and_the_next_one_runs() {
     let script = format!("SELECT {}; SELECT 1{}; SELECT 1 AS a;", deep(600, "(SELECT ", "1", ")"), " + 1".repeat(20000));
     assert_eq!(run_deep(script), "error: syntax\nerror: syntax\na\n1\n(1 rows)\n");
 }
+
+// ---- CHECK and foreign keys
+
+const KEYS: &str = "CREATE TABLE p (id INT PRIMARY KEY, n TEXT UNIQUE); INSERT INTO p VALUES (1, 'a'), (2, 'b'), (3, 'c');";
+
+/// What the last statement prints, after `KEYS` and the statements before it.
+fn keyed(script: &str) -> string {
+    let out = run(&format!("{}{}", KEYS, script));
+    let before = match script.rfind("; ") {
+        Some(i) => run(&format!("{}{};", KEYS, &script[..i])),
+        None => run(KEYS),
+    };
+    out[before.as_bytes().len()..].trim_end().replace("\n", " ")
+}
+
+#[test]
+fn a_row_that_breaks_a_check_is_a_constraint_error() {
+    assert_eq!(keyed("CREATE TABLE k (a INT CHECK (a > 0)); INSERT INTO k VALUES (1), (0);"), "error: constraint");
+}
+
+#[test]
+fn a_check_that_is_null_lets_the_row_through() {
+    assert_eq!(keyed("CREATE TABLE k (a INT, b INT, CHECK (a > b)); INSERT INTO k VALUES (NULL, 1), (2, NULL);"), "inserted 2");
+}
+
+#[test]
+fn an_update_that_breaks_a_check_changes_nothing() {
+    assert_eq!(keyed("CREATE TABLE k (a INT CHECK (a < 3)); INSERT INTO k VALUES (1), (2); UPDATE k SET a = a + 1; SELECT SUM(a) FROM k;"), "? 3 (1 rows)");
+}
+
+#[test]
+fn an_overflow_in_a_check_is_an_overflow_error() {
+    assert_eq!(keyed("CREATE TABLE k (a INT CHECK (a * 2 > 0)); INSERT INTO k VALUES (9223372036854775807);"), "error: overflow");
+}
+
+#[test]
+fn a_check_applies_to_defaults_too() {
+    assert_eq!(keyed("CREATE TABLE k (a INT DEFAULT 0 CHECK (a <> 0), b INT); INSERT INTO k (b) VALUES (1);"), "error: constraint");
+}
+
+#[test]
+fn a_create_table_with_a_bad_constraint_makes_nothing() {
+    assert_eq!(keyed("CREATE TABLE k (a INT REFERENCES p (n)); CREATE TABLE k (a INT);"), "ok");
+}
+
+#[test]
+fn a_child_row_needs_its_parent() {
+    assert_eq!(keyed("CREATE TABLE k (a INT REFERENCES p); INSERT INTO k VALUES (1), (NULL); INSERT INTO k VALUES (4);"), "error: constraint");
+}
+
+#[test]
+fn an_update_of_a_child_needs_the_new_parent() {
+    assert_eq!(keyed("CREATE TABLE k (a TEXT REFERENCES p (n)); INSERT INTO k VALUES ('a'); UPDATE k SET a = 'z';"), "error: constraint");
+}
+
+#[test]
+fn deleting_a_parent_with_children_is_a_constraint_error_by_default() {
+    assert_eq!(keyed("CREATE TABLE k (a INT REFERENCES p); INSERT INTO k VALUES (1); DELETE FROM p WHERE id = 1;"), "error: constraint");
+}
+
+#[test]
+fn restrict_keeps_a_parent_key_from_changing() {
+    assert_eq!(keyed("CREATE TABLE k (a INT REFERENCES p ON UPDATE RESTRICT); INSERT INTO k VALUES (1); UPDATE p SET id = 5 WHERE id = 1;"), "error: constraint");
+}
+
+#[test]
+fn a_parent_without_children_may_go() {
+    assert_eq!(keyed("CREATE TABLE k (a INT REFERENCES p); INSERT INTO k VALUES (1); DELETE FROM p WHERE id > 1;"), "deleted 2");
+}
+
+#[test]
+fn writing_the_same_key_back_runs_no_action() {
+    assert_eq!(keyed("CREATE TABLE k (a INT REFERENCES p ON UPDATE SET NULL); INSERT INTO k VALUES (1); UPDATE p SET id = id, n = 'x' WHERE id = 1; SELECT a FROM k;"), "a 1 (1 rows)");
+}
+
+#[test]
+fn cascade_deletes_the_children_and_counts_only_the_parents() {
+    assert_eq!(keyed("CREATE TABLE k (a INT REFERENCES p ON DELETE CASCADE); INSERT INTO k VALUES (1), (1), (2); DELETE FROM p WHERE id = 1; SELECT a FROM k;"), "a 2 (1 rows)");
+}
+
+#[test]
+fn cascade_gives_the_children_the_new_key() {
+    assert_eq!(keyed("CREATE TABLE k (a INT REFERENCES p ON UPDATE CASCADE); INSERT INTO k VALUES (1), (2); UPDATE p SET id = 3 - id WHERE id < 3; SELECT a FROM k ORDER BY a;"), "a 1 2 (2 rows)");
+}
+
+#[test]
+fn cascade_follows_the_keys_that_changed_places() {
+    assert_eq!(keyed("CREATE TABLE k (a INT, b TEXT REFERENCES p (n) ON UPDATE CASCADE); INSERT INTO k VALUES (1, 'a'), (2, 'b'); UPDATE p SET n = CASE n WHEN 'a' THEN 'b' WHEN 'b' THEN 'a' ELSE n END; SELECT a, b FROM k ORDER BY a;"), "a|b 1|b 2|a (2 rows)");
+}
+
+#[test]
+fn set_null_empties_the_key_of_the_children() {
+    assert_eq!(keyed("CREATE TABLE k (a INT REFERENCES p ON DELETE SET NULL); INSERT INTO k VALUES (1), (2); DELETE FROM p WHERE id = 1; SELECT a FROM k ORDER BY a;"), "a NULL 2 (2 rows)");
+}
+
+#[test]
+fn an_action_that_breaks_a_constraint_fails_the_statement() {
+    assert_eq!(keyed("CREATE TABLE k (a INT NOT NULL REFERENCES p ON DELETE SET NULL); INSERT INTO k VALUES (1); DELETE FROM p WHERE id = 1; SELECT COUNT(*) FROM p;"), "? 3 (1 rows)");
+}
+
+#[test]
+fn a_row_an_action_changes_keeps_the_checks() {
+    assert_eq!(keyed("CREATE TABLE k (a INT REFERENCES p ON UPDATE CASCADE CHECK (a < 5)); INSERT INTO k VALUES (1); UPDATE p SET id = 9 WHERE id = 1;"), "error: constraint");
+}
+
+#[test]
+fn actions_cascade_through_tables() {
+    assert_eq!(keyed("CREATE TABLE k (id INT PRIMARY KEY, a INT REFERENCES p ON DELETE CASCADE); CREATE TABLE g (b INT REFERENCES k ON DELETE SET NULL); INSERT INTO k VALUES (10, 1); INSERT INTO g VALUES (10); DELETE FROM p WHERE id = 1; SELECT b FROM g;"), "b NULL (1 rows)");
+}
+
+#[test]
+fn a_table_may_refer_to_itself_in_any_order() {
+    assert_eq!(keyed("CREATE TABLE k (id INT PRIMARY KEY, up INT REFERENCES k ON DELETE CASCADE); INSERT INTO k VALUES (2, 1), (1, NULL), (3, 3), (4, 2); DELETE FROM k WHERE id = 1; SELECT id FROM k;"), "id 3 (1 rows)");
+}
+
+#[test]
+fn a_parent_cannot_be_dropped_while_a_child_refers_to_it() {
+    assert_eq!(keyed("CREATE TABLE k (a INT REFERENCES p); DROP TABLE p;"), "error: constraint");
+}
+
+#[test]
+fn a_parent_can_be_dropped_after_its_child() {
+    assert_eq!(keyed("CREATE TABLE k (a INT REFERENCES p); DROP TABLE k; DROP TABLE p;"), "ok");
+}
+
+#[test]
+fn a_table_that_refers_only_to_itself_can_be_dropped() {
+    assert_eq!(keyed("CREATE TABLE k (id INT PRIMARY KEY, up INT REFERENCES k); INSERT INTO k VALUES (1, 1); DROP TABLE k;"), "ok");
+}
+
+#[test]
+fn a_unique_index_in_use_cannot_be_dropped() {
+    assert_eq!(keyed("CREATE TABLE q (a INT, b INT); CREATE UNIQUE INDEX qi ON q (b, a); CREATE TABLE k (x INT, y INT, FOREIGN KEY (x, y) REFERENCES q (a, b)); DROP INDEX qi;"), "error: constraint");
+}
+
+#[test]
+fn actions_ignore_the_policies_of_the_user() {
+    let script = "CREATE TABLE k (a INT REFERENCES p ON DELETE CASCADE, o TEXT); CREATE ROLE r; CREATE USER ann ROLE r; CREATE POLICY own ON k TO r USING (o = CURRENT_USER); CREATE POLICY all_rows ON k FOR SELECT TO r USING (1); INSERT INTO k VALUES (1, 'bob'), (1, 'ann'); SET USER ann; DELETE FROM p WHERE id = 1; SELECT COUNT(*) FROM k;";
+    assert_eq!(keyed(script), "? 0 (1 rows)");
+}
+
+#[test]
+fn the_file_holds_what_the_actions_changed() {
+    let path = scratch("engine-keys");
+    let script = format!("{}CREATE TABLE k (a INT REFERENCES p ON DELETE CASCADE); INSERT INTO k VALUES (1), (2); DELETE FROM p WHERE id = 1;", KEYS);
+    on_file(&script, &path);
+    assert_eq!(on_file("SELECT a FROM k; SELECT COUNT(*) FROM p;", &path), "a\n2\n(1 rows)\n?\n2\n(1 rows)\n");
+}

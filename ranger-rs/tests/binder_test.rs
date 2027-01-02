@@ -707,3 +707,127 @@ fn a_system_table_is_read_but_not_changed() {
     let got = (check_on(&c, "SELECT n FROM sys;"), check_on(&c, "INSERT INTO sys VALUES (1);"), check_on(&c, "UPDATE sys SET n = 1;"), check_on(&c, "DELETE FROM sys;"), check_on(&c, "CREATE INDEX i ON sys (n);"));
     assert_eq!(got, ("ok".to_string(), "table".to_string(), "table".to_string(), "table".to_string(), "table".to_string()));
 }
+
+// ---- CHECK and foreign keys
+
+/// `ok`, or the error of the CHECKs and foreign keys of a CREATE TABLE, with
+/// the catalog's t having id as its PRIMARY KEY and u a UNIQUE index on (b, id).
+fn constrained(src: &str) -> string {
+    let mut c = catalog();
+    c.tables[0].primary = 0;
+    c.create_index("ub", 1, vec![1, 0], true, true);
+    let s = match Parser::new(src).statement() {
+        Ok(Statement::CreateTable(s)) => s,
+        _ => return "syntax".to_string(),
+    };
+    let cols = match Binder::new().table_columns(&s) {
+        Ok(cols) => cols,
+        Err(e) => return e,
+    };
+    c.create_table(&s.name, cols);
+    let t = c.table(&s.name);
+    for i in 0..s.cols.len() {
+        if s.cols[i].primary {
+            c.tables[t as usize].primary = i as int;
+        }
+    }
+    match Binder::new().constraints(&c, t, &s) {
+        Ok(_) => "ok".to_string(),
+        Err(e) => e,
+    }
+}
+
+#[test]
+fn a_check_may_use_every_column_of_its_table() {
+    assert_eq!(constrained("CREATE TABLE k (a INT CHECK (a < b AND k.b > 0), b INT, s TEXT, CHECK (LENGTH(s) > a OR s IS NULL));"), "ok");
+}
+
+#[test]
+fn a_check_of_an_unknown_column_is_a_column_error() {
+    assert_eq!(constrained("CREATE TABLE k (a INT CHECK (id > 0));"), "column");
+}
+
+#[test]
+fn a_check_that_is_no_int_is_a_type_error() {
+    assert_eq!((constrained("CREATE TABLE k (a TEXT CHECK (a));"), constrained("CREATE TABLE k (a INT CHECK (a + 'x' > 0));")), ("type".to_string(), "type".to_string()));
+}
+
+#[test]
+fn an_aggregate_or_window_function_in_a_check_is_an_aggregate_error() {
+    assert_eq!((constrained("CREATE TABLE k (a INT CHECK (MAX(a) > 0));"), constrained("CREATE TABLE k (a INT CHECK (RANK() OVER () = 1));")), ("aggregate".to_string(), "aggregate".to_string()));
+}
+
+#[test]
+fn a_subquery_in_a_check_is_a_syntax_error() {
+    assert_eq!(constrained("CREATE TABLE k (a INT CHECK (a IN (SELECT id FROM t)));"), "syntax");
+}
+
+#[test]
+fn the_checks_of_a_table_are_bound_in_order() {
+    let mut c = catalog();
+    for src in ["a > 0", "s <> 'x'"].iter() {
+        c.tables[0].checks.push(cond(src));
+    }
+    assert_eq!(Binder::new().checks(&c, 0).map(|l| l.len()), Ok(2));
+}
+
+#[test]
+fn a_foreign_key_may_refer_to_a_primary_key_a_unique_column_or_a_unique_index() {
+    assert_eq!((constrained("CREATE TABLE k (a INT REFERENCES t);"), constrained("CREATE TABLE k (a INT REFERENCES u (id));"), constrained("CREATE TABLE k (a INT, b INT, FOREIGN KEY (a, b) REFERENCES u (id, b));")), ("ok".to_string(), "ok".to_string(), "ok".to_string()));
+}
+
+#[test]
+fn a_foreign_key_may_refer_to_its_own_table() {
+    assert_eq!((constrained("CREATE TABLE k (id INT PRIMARY KEY, up INT REFERENCES k);"), constrained("CREATE TABLE k (n TEXT UNIQUE, up TEXT REFERENCES k (n));")), ("ok".to_string(), "ok".to_string()));
+}
+
+#[test]
+fn a_parent_that_is_no_table_is_a_table_error() {
+    assert_eq!((constrained("CREATE TABLE k (a INT REFERENCES nope);"), constrained("CREATE TABLE k (a INT REFERENCES v (x));")), ("table".to_string(), "table".to_string()));
+}
+
+#[test]
+fn unknown_or_repeated_key_columns_are_column_errors() {
+    let got = (constrained("CREATE TABLE k (a INT, FOREIGN KEY (z) REFERENCES t);"), constrained("CREATE TABLE k (a INT REFERENCES t (z));"), constrained("CREATE TABLE k (a INT, FOREIGN KEY (a, a) REFERENCES u (b, id));"), constrained("CREATE TABLE k (a INT, b INT, FOREIGN KEY (a, b) REFERENCES u (id, id));"));
+    assert_eq!(got, ("column".to_string(), "column".to_string(), "column".to_string(), "column".to_string()));
+}
+
+#[test]
+fn key_lists_of_different_lengths_are_a_column_error() {
+    assert_eq!((constrained("CREATE TABLE k (a INT, FOREIGN KEY (a) REFERENCES u (b, id));"), constrained("CREATE TABLE k (a INT, b INT, FOREIGN KEY (a, b) REFERENCES t);")), ("column".to_string(), "column".to_string()));
+}
+
+#[test]
+fn a_parent_without_primary_key_needs_its_columns_named() {
+    assert_eq!(constrained("CREATE TABLE k (a INT REFERENCES u);"), "column");
+}
+
+#[test]
+fn a_key_column_of_another_type_is_a_type_error() {
+    assert_eq!(constrained("CREATE TABLE k (a TEXT REFERENCES t);"), "type");
+}
+
+#[test]
+fn parent_columns_that_are_no_unique_key_are_a_constraint_error() {
+    assert_eq!((constrained("CREATE TABLE k (a INT REFERENCES t (a));"), constrained("CREATE TABLE k (a INT REFERENCES u (b));")), ("constraint".to_string(), "constraint".to_string()));
+}
+
+#[test]
+fn the_errors_of_foreign_keys_come_by_kind() {
+    let got = (constrained("CREATE TABLE k (a TEXT REFERENCES t (a), b INT REFERENCES nope);"), constrained("CREATE TABLE k (a TEXT REFERENCES t (a), b INT REFERENCES t (z));"), constrained("CREATE TABLE k (a INT REFERENCES t (a), b TEXT REFERENCES t);"));
+    assert_eq!(got, ("table".to_string(), "column".to_string(), "type".to_string()));
+}
+
+#[test]
+fn the_key_columns_follow_the_order_of_the_parent_index() {
+    let mut c = catalog();
+    c.create_index("ub", 1, vec![1, 0], true, true);
+    let s = match Parser::new("CREATE TABLE k (x INT, y INT, FOREIGN KEY (x, y) REFERENCES u (id, b) ON DELETE CASCADE);").statement() {
+        Ok(Statement::CreateTable(s)) => s,
+        _ => panic!("no table"),
+    };
+    let cols = Binder::new().table_columns(&s).unwrap_or(vec![]);
+    c.create_table("k", cols);
+    let f = Binder::new().constraints(&c, 2, &s).unwrap_or(vec![]);
+    assert_eq!(format!("{:?} {} {}", f[0].cols, f[0].parent, f[0].key), "[1, 0] 1 1");
+}

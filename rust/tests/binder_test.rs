@@ -10,8 +10,9 @@ fn catalog() -> Catalog {
     let mut parser = Parser::new(script);
     while let Some(Ok(statement)) = parser.next_statement() {
         match statement {
-            Statement::CreateTable { name, columns } => {
-                catalog.create_table(&name, bind_columns(&columns).unwrap()).unwrap()
+            Statement::CreateTable { name, columns, checks, foreign } => {
+                let (columns, constraints) = bind_table(&catalog, &name, &columns, &checks, &foreign).unwrap();
+                catalog.create_constrained(&name, columns, constraints).unwrap()
             }
             Statement::CreateView { name, columns, query } => {
                 catalog.create_view(&name, View { columns, query }).unwrap()
@@ -27,7 +28,9 @@ fn bind_in(catalog: &Catalog, sql: &str) -> Bound<(Vec<String>, Vec<Type>)> {
     let nothing = (Vec::new(), Vec::new());
     match Parser::new(sql).next_statement().unwrap()? {
         Statement::Query(q) => bind_query(catalog, &q).map(|q| (q.names, q.types)),
-        Statement::CreateTable { columns, .. } => bind_columns(&columns).map(|_| nothing),
+        Statement::CreateTable { name, columns, checks, foreign } => {
+            bind_table(catalog, &name, &columns, &checks, &foreign).map(|_| nothing)
+        }
         Statement::CreateView { columns, query, .. } => {
             bind_view(catalog, &View { columns, query }).map(|c| (c.names, c.types))
         }
@@ -272,3 +275,37 @@ case!(no_index_on_the_engines_tables, bind_index(&catalog(), "i", "taulu_pending
 fails!(an_order_by_position_of_the_largest_int_is_out_of_range, Arity, "SELECT a FROM t ORDER BY 9223372036854775807");
 case!(the_smallest_int_in_order_by_is_a_value, names("SELECT a FROM t ORDER BY -9223372036854775808"), "a");
 case!(the_smallest_int_is_an_int, types("SELECT -9223372036854775808"), Ok(vec![Type::Int]));
+
+// CHECK and foreign keys
+passes!(checks_and_foreign_keys_that_fit,
+    "CREATE TABLE n (x INT CHECK (x > 0 AND n.x < LENGTH('ab')), y INT REFERENCES t, CHECK (y IS NULL OR x < y), FOREIGN KEY (y) REFERENCES t (a))",
+    "CREATE TABLE n (id INT PRIMARY KEY, up INT REFERENCES n ON DELETE CASCADE, s TEXT UNIQUE, r TEXT REFERENCES n (s))",
+    "CREATE TABLE n (x INT CHECK (CASE WHEN x > 1 THEN 1 ELSE NULL END), y TEXT CHECK (y LIKE 'a%'), z INT CHECK (COALESCE(z, 0) >= 0))");
+fails!(a_check_on_an_unknown_column, Column, "CREATE TABLE n (x INT CHECK (y > 0))", "CREATE TABLE n (x INT, CHECK (zz IS NULL))");
+fails!(a_check_that_is_not_int, Type, "CREATE TABLE n (x TEXT CHECK (x))", "CREATE TABLE n (x INT CHECK (x || 'a'))", "CREATE TABLE n (x INT CHECK (x = 'a'))");
+fails!(a_check_with_an_aggregate_or_window_function, Aggregate, "CREATE TABLE n (x INT CHECK (COUNT(*) > 0))", "CREATE TABLE n (x INT CHECK (ROW_NUMBER() OVER () > 0))");
+fails!(a_check_with_a_subquery, Syntax, "CREATE TABLE n (x INT CHECK (x IN (SELECT a FROM t)))", "CREATE TABLE n (x INT CHECK (EXISTS (SELECT 1)))", "CREATE TABLE n (x INT CHECK ((SELECT 1) = x))");
+fails!(a_parent_that_is_no_table, Table, "CREATE TABLE n (x INT REFERENCES nope)", "CREATE TABLE n (x INT REFERENCES v)", "CREATE TABLE n (x INT REFERENCES taulu_pending)");
+fails!(foreign_key_columns_that_do_not_fit, Column,
+    "CREATE TABLE n (x INT, FOREIGN KEY (y) REFERENCES t)",
+    "CREATE TABLE n (x INT REFERENCES t (zz))",
+    "CREATE TABLE n (x INT, y INT, FOREIGN KEY (x, x) REFERENCES u (a, c))",
+    "CREATE TABLE n (x INT REFERENCES t (a, b))",
+    "CREATE TABLE n (x INT REFERENCES u)",
+    "CREATE TABLE n (x INT REFERENCES n)",
+    "CREATE TABLE n (x INT, y TEXT, FOREIGN KEY (x, y) REFERENCES t)");
+fails!(a_child_column_of_another_type, Type, "CREATE TABLE n (x TEXT REFERENCES t)", "CREATE TABLE n (x INT REFERENCES n (y), y TEXT UNIQUE)");
+fails!(parent_columns_that_are_no_key, Constraint, "CREATE TABLE n (x INT REFERENCES u (a))", "CREATE TABLE n (x TEXT REFERENCES t (b))", "CREATE TABLE n (x INT REFERENCES n (x))");
+fails!(a_missing_parent_comes_before_other_foreign_key_errors, Table, "CREATE TABLE n (x TEXT REFERENCES t (zz), y INT REFERENCES nope)");
+fails!(a_column_error_comes_before_a_type_error, Column, "CREATE TABLE n (x TEXT REFERENCES t, y INT REFERENCES t (zz))");
+fails!(a_type_error_comes_before_a_key_error, Type, "CREATE TABLE n (x INT REFERENCES u (a), y TEXT REFERENCES t)");
+fails!(a_taken_name_comes_first, Table, "CREATE TABLE t (x INT CHECK (y))", "CREATE TABLE v (x INT REFERENCES u (a))");
+
+fn foreign_of(sql: &str) -> Bound<Vec<(Vec<usize>, String, Vec<usize>, ast::Action, ast::Action)>> {
+    let Ok(Statement::CreateTable { name, columns, checks, foreign }) = Parser::new(sql).next_statement().unwrap() else { panic!("not a CREATE TABLE") };
+    let (_, constraints) = bind_table(&catalog(), &name, &columns, &checks, &foreign)?;
+    Ok(constraints.foreign.into_iter().map(|k| (k.columns, k.parent, k.parent_columns, k.on_delete, k.on_update)).collect())
+}
+
+case!(a_foreign_key_without_parent_columns_refers_to_the_primary_key, foreign_of("CREATE TABLE n (p INT, q INT, x INT, FOREIGN KEY (x) REFERENCES t ON UPDATE SET NULL)"), Ok(vec![(vec![2], "t".to_string(), vec![0], ast::Action::NoAction, ast::Action::SetNull)]));
+case!(a_foreign_key_may_refer_to_its_own_table, foreign_of("CREATE TABLE n (id INT PRIMARY KEY, up INT REFERENCES n ON DELETE CASCADE)"), Ok(vec![(vec![1], "n".to_string(), vec![0], ast::Action::Cascade, ast::Action::NoAction)]));

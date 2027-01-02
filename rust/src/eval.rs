@@ -1,7 +1,7 @@
 //! The value of a bound expression for a row, subqueries included.
 
 use crate::ast::{BinOp, Func};
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, Table};
 use crate::exec;
 use crate::functions;
 use crate::plan::{ColumnRef, Expr, SubResult, Subquery, ValueSet};
@@ -48,6 +48,18 @@ fn borrow<'x>(expr: &'x Expr, env: &'x Env, slot: &'x mut Value) -> Result<&'x V
 /// Whether the row passes the condition.
 pub fn passes(cond: &Expr, env: &Env) -> Result<bool, Error> {
     Ok(truth(cond, env)? == Some(true))
+}
+
+/// `constraint` when the row breaks a CHECK of the table: its condition is 0. A
+/// condition that is NULL lets the row through.
+pub fn check_row(table: &Table, row: &Row, catalog: &Catalog) -> Result<(), Error> {
+    let env = Env { rows: std::slice::from_ref(row), outer: None, catalog };
+    for check in &table.constraints.checks {
+        if truth(check, &env)? == Some(false) {
+            return Err(Error::Constraint);
+        }
+    }
+    Ok(())
 }
 
 pub fn all_pass(conds: &[Expr], env: &Env) -> Result<bool, Error> {

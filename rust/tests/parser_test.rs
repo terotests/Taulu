@@ -227,7 +227,7 @@ fn create_table_with_all_constraints() {
         def("a", Type::Text, false, true, Some((Value::text("x"), false))),
         def("b", Type::Int, false, false, Some((Value::Int(5), true))),
     ];
-    assert_eq!(parse(sql), Ok(Statement::CreateTable { name: "t".into(), columns }));
+    assert_eq!(parse(sql), Ok(Statement::CreateTable { name: "t".into(), columns, checks: vec![], foreign: vec![] }));
 }
 
 #[test]
@@ -370,3 +370,45 @@ case!(a_deep_where_in_update_is_too_deep, depth_error(&format!("UPDATE t SET a =
 case!(too_deep_before_a_big_literal_is_syntax, parse(&format!("SELECT 1{} + 99999999999999999999", " + 1".repeat(600))), Err(Error::Syntax));
 case!(the_depth_starts_again_with_each_statement, { let mut p = Parser::new(&format!("SELECT {}1{}; SELECT 1;", "(".repeat(600), ")".repeat(600))); (p.next_statement().map(|r| r.is_err()), p.next_statement().map(|r| r.is_ok())) }, (Some(true), Some(true)));
 case!(a_very_deep_statement_does_not_crash_the_parser, depth_error(&format!("SELECT {}1{}", "(".repeat(100000), ")".repeat(100000))), true);
+
+// CHECK and foreign keys
+#[test]
+fn checks_of_columns_and_of_the_table_are_gathered() {
+    let sql = "CREATE TABLE t (a INT CHECK (a > 0) NOT NULL, CHECK (a < b), b INT CHECK (b <> a))";
+    let Ok(Statement::CreateTable { columns, checks, .. }) = parse(sql) else { panic!("not a CREATE TABLE") };
+    let names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
+    let checks: Vec<String> = checks.iter().map(show).collect();
+    assert_eq!((names, columns[0].not_null, checks), (vec!["a", "b"], true, vec!["(a Gt 0)".to_string(), "(a Lt b)".to_string(), "(b Ne a)".to_string()]));
+}
+
+fn foreign_keys(sql: &str) -> Vec<ForeignKey> {
+    match parse(sql) {
+        Ok(Statement::CreateTable { foreign, .. }) => foreign,
+        other => panic!("{}: expected a CREATE TABLE, came {:?}", sql, other),
+    }
+}
+
+fn key(columns: &[&str], parent: &str, parent_columns: Option<&[&str]>, on_delete: Action, on_update: Action) -> ForeignKey {
+    let names = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    ForeignKey { columns: names(columns), parent: parent.to_string(), parent_columns: parent_columns.map(names), on_delete, on_update }
+}
+
+case!(a_column_references_the_primary_key_with_no_action, foreign_keys("CREATE TABLE t (a INT REFERENCES P UNIQUE)"), vec![key(&["a"], "p", None, Action::NoAction, Action::NoAction)]);
+case!(a_column_references_columns_with_actions, foreign_keys("CREATE TABLE t (a INT REFERENCES p (x) ON UPDATE CASCADE ON DELETE SET NULL)"), vec![key(&["a"], "p", Some(&["x"]), Action::SetNull, Action::Cascade)]);
+case!(a_table_foreign_key_names_its_columns, foreign_keys("CREATE TABLE t (FOREIGN KEY (b, a) REFERENCES q (x, y) ON DELETE RESTRICT ON UPDATE NO ACTION, a INT, b INT)"), vec![key(&["b", "a"], "q", Some(&["x", "y"]), Action::Restrict, Action::NoAction)]);
+case!(a_column_may_reference_twice, foreign_keys("CREATE TABLE t (a INT REFERENCES p ON DELETE CASCADE REFERENCES q)").len(), 2);
+case!(constraint_syntax_errors, accepted(&[
+    "CREATE TABLE t (a INT CHECK a > 0)",
+    "CREATE TABLE t (a INT CHECK ())",
+    "CREATE TABLE t (a INT REFERENCES p ON DELETE CASCADE ON DELETE SET NULL)",
+    "CREATE TABLE t (a INT REFERENCES p ON UPDATE CASCADE ON UPDATE CASCADE)",
+    "CREATE TABLE t (a INT REFERENCES p ON INSERT CASCADE)",
+    "CREATE TABLE t (a INT REFERENCES p ON DELETE NO)",
+    "CREATE TABLE t (a INT REFERENCES p ON DELETE SET DEFAULT)",
+    "CREATE TABLE t (a INT REFERENCES p ())",
+    "CREATE TABLE t (a INT, FOREIGN (a) REFERENCES p)",
+    "CREATE TABLE t (a INT, FOREIGN KEY a REFERENCES p)",
+    "CREATE TABLE t (CHECK (1))",
+    "CREATE TABLE t (a INT,)",
+]), none());
+case!(the_new_keywords_are_no_names, accepted(&["CREATE TABLE no (a INT)", "SELECT 1 AS cascade", "SELECT check FROM t", "CREATE TABLE t (action INT)", "SELECT restrict, foreign, references FROM t"]), none());

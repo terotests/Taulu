@@ -19,15 +19,16 @@ pub enum Token {
 }
 
 /// Sorted, for binary search.
-const KEYWORDS: [&str; 75] = [
-    "ALL", "AND", "AS", "ASC", "BEGIN", "BETWEEN", "BY", "CASE", "COMMIT", "CREATE", "CROSS",
-    "CURRENT", "CURRENT_USER", "DEFAULT", "DELETE", "DESC", "DISTINCT", "DROP", "ELSE", "END",
-    "EXCEPT", "EXISTS", "FOLLOWING", "FOR", "FROM", "GROUP", "HAVING", "IN", "INDEX", "INNER",
-    "INSERT", "INT", "INTERSECT", "INTO", "IS", "JOIN", "KEY", "LEFT", "LIKE", "LIMIT", "NOT",
-    "NULL", "OFFSET", "ON", "OR", "ORDER", "OUTER", "OVER", "PARTITION", "POLICY", "PRECEDING",
-    "PRIMARY", "RECURSIVE", "ROLE", "ROLLBACK", "ROW", "ROWS", "SELECT", "SET", "SYNC", "TABLE",
-    "TEXT", "THEN", "TO", "UNBOUNDED", "UNION", "UNIQUE", "UPDATE", "USER", "USING", "VALUES",
-    "VIEW", "WHEN", "WHERE", "WITH",
+const KEYWORDS: [&str; 82] = [
+    "ACTION", "ALL", "AND", "AS", "ASC", "BEGIN", "BETWEEN", "BY", "CASCADE", "CASE", "CHECK",
+    "COMMIT", "CREATE", "CROSS", "CURRENT", "CURRENT_USER", "DEFAULT", "DELETE", "DESC",
+    "DISTINCT", "DROP", "ELSE", "END", "EXCEPT", "EXISTS", "FOLLOWING", "FOR", "FOREIGN",
+    "FROM", "GROUP", "HAVING", "IN", "INDEX", "INNER", "INSERT", "INT", "INTERSECT", "INTO",
+    "IS", "JOIN", "KEY", "LEFT", "LIKE", "LIMIT", "NO", "NOT", "NULL", "OFFSET", "ON", "OR",
+    "ORDER", "OUTER", "OVER", "PARTITION", "POLICY", "PRECEDING", "PRIMARY", "RECURSIVE",
+    "REFERENCES", "RESTRICT", "ROLE", "ROLLBACK", "ROW", "ROWS", "SELECT", "SET", "SYNC",
+    "TABLE", "TEXT", "THEN", "TO", "UNBOUNDED", "UNION", "UNIQUE", "UPDATE", "USER", "USING",
+    "VALUES", "VIEW", "WHEN", "WHERE", "WITH",
 ];
 
 fn keyword(word: &str) -> Option<&'static str> {

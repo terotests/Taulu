@@ -205,3 +205,24 @@ test "sync: many pending transactions over a table without a key are not quadrat
         assert simulated([("s", "", "CREATE TABLE d (a INT, b TEXT); CREATE INDEX i ON d (a); INSERT INTO d $numbers;"), ("l", "ann", s), ("l", "", "SYNC 'DIR/s'; SELECT COUNT(*) n FROM d WHERE b = 'y';")]).ends_with(" | pushed 2000 rejected 0/n/2000/(1 rows)")
     }
 }
+
+/// A server with `p (id key)` and `c (id INT CHECK (id > 0), pid INT REFERENCES p)`.
+priv fn constrained_server() -> Catalog fails { SqlError } {
+    let db = Catalog.new()
+    add_system_tables(mut db)
+    for s in ["CREATE TABLE p (id INT PRIMARY KEY)", "CREATE TABLE c (id INT CHECK (id > 0), pid INT REFERENCES p)"] { load_definition(s, mut db) }
+    db.insert_rows(db.table_id("p")?, rows_from("1;2"))?
+    db.insert_rows(db.table_id("c")?, rows_from("1|1"))?
+    db
+}
+
+test "sync: a transaction that breaks a CHECK or a foreign key is a constraint error" {
+    let db = constrained_server()?
+    assert answer_text(push_bytes(mut db, mut Links.new(), ["+ c I0 I2\n", "+ c I5 I9\n", "- p I1\n"])?) == "0 X 1 constraint s1,X 2 constraint s2,X 3 constraint s3"
+    assert table_rows(db, "p")? == "1;2" && table_rows(db, "c")? == "1|1"
+}
+test "sync: foreign keys are judged on the finished tables" {
+    let db = constrained_server()?
+    assert answer_text(push_bytes(mut db, mut Links.new(), ["+ c I5 I3\n+ p I3\n", "- c I1 I1\n- p I1\n"])?) == "2 "
+    assert table_rows(db, "p")? == "2;3"
+}
