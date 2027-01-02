@@ -94,12 +94,16 @@ each row is a heap object, and an UPDATE makes new ones.
 
 ## What to read from it
 
-- The engine does far less than SQLite: 32-bit integers and text, no files, no concurrent use, no
-  collations, no indexes other than on PRIMARY KEY and UNIQUE columns. Rows are
-  plain arrays in memory, which SQLite's pages are not. That it keeps up is because of
-  that, not because it is a better database.
+- The engine does far less than SQLite: 32-bit integers and text, no collations, and hash indexes only,
+  so ranges and `ORDER BY` read the whole table. Since round 4 it has a database file that several
+  processes share (transactions one after another, under `flock`), but the file is a log that is read
+  whole into memory when a process starts. Rows are plain arrays in memory, which SQLite's pages are
+  not. That it keeps up is because of that, not because it is a better database. These tables are
+  `:memory:` in both; with a file, see the [README](../README.md#database-file).
 - Joins on equality use a hash table here. SQLite walks a B-tree, and builds one first
   when the column has no index.
 - The plan is fixed: sources are joined in the order they are written. SQLite chooses the
   order, and wins where the order written is a bad one. That is not measured here.
-- `LIKE` is slow in the JavaScript build of the `.rs` source (85 ms, 3 ms from `.rgr`).
+- `LIKE` is slow in the JavaScript build of the `.rs` source (86 ms, 2.9 ms from `.rgr`).
+
+What each missing feature means in practice: [SQLiteComparison.md](SQLiteComparison.md).
