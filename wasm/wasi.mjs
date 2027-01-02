@@ -3,6 +3,7 @@
  * few system calls it makes, over a `disk` that the caller gives. The disk is synchronous:
  *   open(path, create) -> file or null      size(file)       read(file, at, bytes) -> count
  *   write(file, at, bytes)    cut(file, length)    flush(file)    close(file)
+ *   rename(from, to): puts the file at `from` in place of the one at `to` (VACUUM needs it)
  * `disk.roots` lists the absolute directories that paths may start with (WASI drops the first `/`).
  * Locking is up to the caller (a WebAssembly module cannot wait for a lock).
  */
@@ -44,6 +45,7 @@ export function program(bytes) {
         if (!f.data && f.file == null) return NOENT;
         f.pos = 0; files.set(next, f); view().setUint32(result, next++, true); return OK;
       },
+      path_rename(dir, p, n, dir2, p2, n2) { return disk.rename ? (disk.rename(where(dir, p, n), where(dir2, p2, n2)) === false ? NOENT : OK) : NOSYS; },
       fd_fdstat_get(fd, p) { at(p, 24).fill(0xff); view().setUint8(p, files.has(fd) ? 4 : fd < 3 ? 2 : 3); view().setUint16(p + 2, 0, true); return OK; },
       fd_filestat_get(fd, p) { const f = files.get(fd); return f ? stat(p, 4, size(f)) : BADF; },
       fd_filestat_set_size(fd, n) { const f = files.get(fd); if (!f) return BADF; disk.cut(f.file, Number(n)); return OK; },
