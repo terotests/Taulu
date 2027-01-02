@@ -26,7 +26,8 @@ Code is in `src/`, one module per file, with these names in every language
 | `security` | users, roles and policies: who the session is, the rows of a table a user may read, whether a user may change a row or add one, and who may run which statement | `value`, `ast`, `catalog`, `plan`, `eval` |
 | `sync` | local copies: the server side (trying a copy's pending records as a user, remembering each (copy, seq), making a user's snapshot), the copy side (pending records, snapshot records, `taulu_pending` and `taulu_rejected`) and SYNC itself | `value`, `catalog`, `security`, `journal`, `vfs` |
 | `engine` | each statement, transactions, locking and committing to the journal, and the printed result; `run(script) -> output`, and the same with a database file | the above |
-| `main` | reads `input.sql`, the optional database path and `--user`, calls `engine`, prints | `engine` |
+| `api` | the library interface: open a session on a database, run one statement with its `?` values, typed results, close | `value`, `engine` |
+| `main` | reads `input.sql`, the optional database path, `--user` and `--api`, calls `engine` (or `api` for `--api` requests), prints | `engine`, `api` |
 
 Where a language does not allow the cycle `eval`–`exec`–`window`, solve it within these
 files. A module that would be empty in a language still exists if it has something to say;
@@ -51,7 +52,9 @@ Tests are in `tests/`, one file per module, named `<module>_test.<ext>` (Blood:
   changing rule and every error kind of it; `sync_test` each outcome of trying an op on
   the server, a snapshot for users with different policies, and that a push repeated with the
   old copy changes nothing; `engine_test` that a script run in
-  parts against one file gives what it gives in one run.
+  parts against one file gives what it gives in one run; `api_test` every kind of result, the
+  `?` rules and errors, and that a session keeps its state between statements, through the
+  interface as a program calls it.
 - A failing test makes the command exit with an error and prints its name, what was
   expected and what came.
 
