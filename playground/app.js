@@ -1,6 +1,6 @@
 // The playground page. The engine keeps nothing between runs (each run starts from an empty
 // database), so the page keeps the statements that changed the data and runs them first.
-import { splitStatements, parseResults, createdNames, tableColumns, csvToSql, chartColumns, isQuery } from './lib.mjs';
+import { splitStatements, parseResults, createdNames, tableColumns, csvToSql, chartColumns, isQuery, schemaOf, dumpQuery, readDump, dumpScript, stripComments } from './lib.mjs';
 import { DATASETS } from './examples.mjs';
 
 const $ = (id) => document.getElementById(id);
@@ -19,13 +19,13 @@ const STORE = 'taulu-playground-v1';
 const state = {
   dataset: DATASETS[0],
   engine: 'rust',
-  changes: {},       // dataset id -> statements the user ran that changed data
+  db: {},            // dataset id -> the statements that make its database now; none: the example data
   base: null,        // { statements, script, ms, tables: [{ name, view, count, columns }] }
   running: false,
 };
 const setupCache = {};
 function setup(ds) { return (setupCache[ds.id] ??= ds.make()); }
-function changes() { return (state.changes[state.dataset.id] ??= []); }
+function dbStatements() { return state.db[state.dataset.id] ?? setup(state.dataset); }
 
 // ---- the worker --------------------------------------------------------------------------
 let worker = null, nextId = 1, pending = null;
@@ -54,9 +54,9 @@ function runScripts(scripts) {
 
 // ---- keeping the session -------------------------------------------------------------------
 function save() {
-  const data = { dataset: state.dataset.id, engine: state.engine, changes: state.changes, sql: $('sql').value, each: $('each').checked };
+  const data = { dataset: state.dataset.id, engine: state.engine, db: state.db, sql: $('sql').value, each: $('each').checked };
   try { localStorage.setItem(STORE, JSON.stringify(data)); } catch {
-    try { localStorage.setItem(STORE, JSON.stringify({ ...data, changes: {} })); } catch { /* full or off */ }
+    try { localStorage.setItem(STORE, JSON.stringify({ ...data, db: {} })); } catch { /* full or off */ }
   }
 }
 function restore() {
@@ -65,8 +65,7 @@ function restore() {
 
 // ---- the database as it is now --------------------------------------------------------------
 async function refreshBase() {
-  const statements = [...setup(state.dataset), ...changes()].filter((s) => !/^\s*--[^\n]*$/.test(s));
-  const all = splitStatements(statements.join('\n'));
+  const all = splitStatements(dbStatements().join('\n'));
   const script = all.join('\n');
   const names = createdNames(all);
   const counts = names.map((t) => `SELECT COUNT(*) FROM ${t.name};`);
@@ -80,6 +79,34 @@ async function refreshBase() {
   state.base = { statements: all, script, ms: res.ms, tables };
   renderTables();
   setStatus(`data ready: ${all.length} statements in ${fmt(res.ms)}`);
+}
+
+/** Makes the database of `log` (statements that all succeeded) into the short script of
+ * its tables, rows, indexes, views, roles, users and policies, and keeps that. The long log is
+ * kept when a transaction is open, when SET USER was used (only admin reads every row, and
+ * a session cannot go back to admin), or when the short script does not make the same rows. */
+async function keep(log) {
+  const all = splitStatements(log.join('\n'));
+  state.db[state.dataset.id] = all;
+  const schema = schemaOf(all);
+  if (schema.open || all.some((s) => /^\s*SET\s+USER\b/i.test(stripComments(s)))) return;
+  const tables = schema.objects.filter((o) => o.kind === 'table').map((o) => ({ name: o.name, columns: tableColumns([o.sql], o.name) }));
+  if (tables.some((t) => !t.columns)) return;
+  try {
+    const [res] = await runScripts([all.join('\n') + '\n' + tables.map((t) => dumpQuery(t.name, t.columns)).join('\n')]);
+    const lines = res.text.split('\n');
+    if (lines.slice(0, all.length).some((l) => l.startsWith('error: '))) return;
+    const rows = readDump(lines.slice(all.length).join('\n'), tables);
+    const short = splitStatements(dumpScript(schema.objects, tables, rows, schema.user).join('\n'));
+    const counts = tables.map((t) => `SELECT COUNT(*) FROM ${t.name};`);
+    const [check] = await runScripts([short.join('\n') + '\n' + counts.join('\n')]);
+    const r = parseResults(check.text, [...short, ...counts]);
+    if (r.slice(0, short.length).some((x) => x.kind === 'error')) return;
+    if (tables.some((t, k) => r[short.length + k].kind !== 'table' || Number(r[short.length + k].rows[0][0]) !== rows[k].length)) return;
+    state.db[state.dataset.id] = short;
+  } catch (e) {
+    console.warn('keeping the whole log:', e);
+  }
 }
 
 // ---- running ------------------------------------------------------------------------------
@@ -111,7 +138,7 @@ async function run() {
     setStatus(done);
     const changed = statements.filter((s, i) => results[i].kind === 'done');
     if (changed.length) {
-      changes().push(...changed);
+      await keep([...dbStatements(), ...changed]);
       save();
       await refreshBase();
       setStatus(done);
@@ -247,6 +274,11 @@ async function chooseDataset(id, { runFirst = true } = {}) {
   state.base = null;
   renderDataset();
   save();
+  if (state.migrate?.includes(state.dataset.id)) {
+    state.migrate = state.migrate.filter((x) => x !== state.dataset.id);
+    await keep(dbStatements()).catch(() => {});
+    save();
+  }
   await refreshBase().catch((e) => setStatus(String(e.message || e)));
   if (runFirst) $('examples').firstChild?.click();
 }
@@ -262,7 +294,7 @@ async function importCsv(file) {
     while (taken.has(table)) table = `${made.table}_${k++}`;
     const statements = table === made.table ? made.statements : csvToSql(text, table).statements;
     setStatus(`importing ${made.rows.toLocaleString('en')} rows…`);
-    changes().push(...statements);
+    await keep([...dbStatements(), ...statements]);
     save();
     await refreshBase();
     const t = state.base.tables.find((x) => x.name === table);
@@ -304,7 +336,12 @@ function init() {
   for (const d of DATASETS) $('dataset').append(el('option', { value: d.id }, d.title));
   const saved = restore();
   const linked = fromHash();
-  state.changes = saved.changes || {};
+  state.db = saved.db || {};
+  // the first version kept every statement run after the example data
+  for (const [id, list] of Object.entries(saved.changes || {})) {
+    const ds = DATASETS.find((d) => d.id === id);
+    if (ds && list.length && !state.db[id]) { state.db[id] = [...ds.make(), ...list]; state.migrate = [...(state.migrate || []), id]; }
+  }
   state.engine = linked.engine || saved.engine || 'rust';
   if (![...$('engine').options].some((o) => o.value === state.engine)) state.engine = 'rust';
   $('engine').value = state.engine;
@@ -316,9 +353,9 @@ function init() {
   $('stop').onclick = () => stopWorker('stopped');
   $('each').onchange = save;
   $('share').onclick = share;
-  $('reset').onclick = () => { state.changes[state.dataset.id] = []; chooseDataset(state.dataset.id); toast('Back to the example data'); };
+  $('reset').onclick = () => { delete state.db[state.dataset.id]; chooseDataset(state.dataset.id); toast('Back to the example data'); };
   $('export').onclick = () => {
-    const text = [...setup(state.dataset), ...changes()].join('\n') + '\n';
+    const text = dbStatements().join('\n') + '\n';
     const a = el('a', { href: URL.createObjectURL(new Blob([text], { type: 'application/sql' })), download: `${state.dataset.id}.sql` });
     a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   };

@@ -2,7 +2,7 @@
 // node playground/test.mjs out/rust-wasm/taulu.wasm [more.wasm ...]
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
-import { splitStatements, parseResults, createdNames, tableColumns, csvToSql, parseCsv, chartColumns, isQuery } from './lib.mjs';
+import { splitStatements, parseResults, createdNames, tableColumns, csvToSql, parseCsv, chartColumns, isQuery, schemaOf, dumpQuery, readDump, dumpScript } from './lib.mjs';
 import { DATASETS } from './examples.mjs';
 import { load } from '../wasm/taulu.mjs';
 
@@ -38,6 +38,39 @@ test('chart', () => {
   assert.equal(chartColumns({ kind: 'table', columns: ['c'], rows: [['a'], ['b']] }), null);
 });
 
+test('schema', () => {
+  const s = schemaOf(['CREATE TABLE a (x INT);', 'CREATE INDEX ia ON a (x);', 'CREATE TABLE b (y TEXT);', 'DROP TABLE a;',
+    'CREATE TABLE a (x INT, z TEXT);', 'BEGIN;', 'CREATE VIEW v AS SELECT 1;', 'DROP TABLE b;', 'ROLLBACK;', 'CREATE UNIQUE INDEX iz ON a (z);', 'CREATE ROLE r;', 'CREATE POLICY p ON a TO r USING (x > 1);']);
+  assert.deepEqual(s.objects.map((o) => `${o.kind} ${o.name}`), ['table b', 'table a', 'index iz', 'role r', 'policy p']);
+  assert.equal(s.open, false);
+  assert.equal(schemaOf(['BEGIN;', 'CREATE TABLE a (x INT);']).open, true);
+});
+
+// the log of a session and the short script made of it print the same
+const LOG = [
+  "CREATE TABLE pets (id INT PRIMARY KEY, name TEXT NOT NULL, kind TEXT, age INT DEFAULT -1);",
+  "INSERT INTO pets VALUES (1, 'Musti', 'dog', 4), (2, 'Mirri', 'cat', 7);",
+  "DROP TABLE pets;",
+  "-- pets again\nCREATE TABLE pets (id INT PRIMARY KEY, name TEXT NOT NULL, kind TEXT, age INT DEFAULT -1);",
+  "INSERT INTO pets VALUES (1, 'a|b', 'NULL', -4), (2, 'two\nlines', NULL, NULL), (3, 'äö€😀 ''q''', '', 2888);",
+  "INSERT INTO pets (id, name) VALUES (4, '(1 rows)');",
+  "CREATE UNIQUE INDEX pets_name ON pets (name);",
+  "CREATE TABLE empty (x INT);",
+  "CREATE VIEW old AS SELECT name FROM pets WHERE age > 100;",
+  "BEGIN;", "DELETE FROM pets WHERE id = 1;", "ROLLBACK;",
+  "UPDATE pets SET age = age + 1 WHERE id = 3;",
+  "CREATE ROLE staff;", "CREATE USER alice ROLE staff;", "CREATE POLICY own ON pets FOR SELECT TO staff USING (id > 2);",
+];
+const PROBE = ["SELECT * FROM pets ORDER BY id;", "SELECT * FROM old;", "SELECT COUNT(*) FROM empty;", "INSERT INTO pets (id, name) VALUES (9, '(1 rows)');", "SET USER alice;", "SELECT id FROM pets ORDER BY id;"];
+function shortOf(run, log) {
+  const s = schemaOf(log);
+  const tables = s.objects.filter((o) => o.kind === 'table').map((o) => ({ name: o.name, columns: tableColumns([o.sql], o.name) }));
+  const text = run(log.join('\n') + '\n' + tables.map((t) => dumpQuery(t.name, t.columns)).join('\n'));
+  const lines = text.split('\n');
+  assert.ok(!lines.slice(0, log.length).some((l) => l.startsWith('error')), lines.slice(0, log.length).join('\n'));
+  return splitStatements(dumpScript(s.objects, tables, readDump(lines.slice(log.length).join('\n'), tables), s.user).join('\n'));
+}
+
 // every example on every build given: no errors, and every build prints the same
 const builds = process.argv.slice(2);
 const outputs = {};
@@ -57,6 +90,18 @@ for (const path of builds) {
       });
     }
   }
+  test(`${path}: short script of a session`, () => {
+    const short = shortOf(run, LOG);
+    assert.equal(short.filter((x) => /^\s*(--[^\n]*\s*)*CREATE TABLE pets/.test(x)).length, 1);
+    assert.equal(run([...short, ...PROBE].join('\n')).split('\n').slice(short.length).join('\n'), run([...LOG, ...PROBE].join('\n')).split('\n').slice(LOG.length).join('\n'));
+    // and of the example data after the examples that change it
+    for (const ds of DATASETS) {
+      const log = splitStatements(ds.make().join('\n'));
+      const s2 = shortOf(run, log);
+      const q = ds.queries.map((x) => x.sql).join('\n');
+      assert.equal(run(s2.join('\n') + '\n' + q).split('\n').slice(s2.length).join('\n'), run(log.join('\n') + '\n' + q).split('\n').slice(log.length).join('\n'), ds.id);
+    }
+  });
   test(`${path}: csv import`, () => {
     const m = csvToSql('city,temp\nOulu,-3.5\nTurku,1.25\n', 'w');
     const s = [...m.statements, 'SELECT city, temp_x100 FROM w ORDER BY temp_x100;'];
