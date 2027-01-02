@@ -59,7 +59,8 @@ class G:
     r=s.r
     if r.random()<null: return 'NULL'
     if t==I:
-      v=r.choice([0,1,2,3,4,5,7,10,12,25]); return f'-{v}' if r.random()<.2 and v else str(v)
+      v=r.choice([0,1,2,3,4,5,7,10,12,25]) if r.random()<.93 else r.choice([2147483647,2147483648,4294967296,3000000000,1099511627776,1125899906842623,98765432109])
+      return f'-{v}' if r.random()<.2 and v else str(v)
     return "'"+r.choice(TXT).replace("'","''")+"'"
   # ---- expressions. scope: list of levels, each list of (qual,col,type); amb = names needing qualifier
   def col(s,sc,t):
@@ -362,7 +363,7 @@ class G:
           m+=1
         w=s.sq(sql[k:m]); k=m
       out+=sql[i:j]+f'(SUM({a}){w}/COUNT({a}){w})'; i=k
-  def big(s,rows): return any(isinstance(v,int) and abs(v)>=2**31 or isinstance(v,float) for r in rows for v in r)
+  def big(s,rows): return any(isinstance(v,int) and abs(v)>=2**50 or isinstance(v,float) for r in rows for v in r)  # room for *3 and + at depth 2 without overflow
   def noise(s,sql):
     r=s.r
     if r.random()<.25:

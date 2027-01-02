@@ -19,3 +19,35 @@ and this repository now builds with it. "Here" says what is left of each workaro
 | `.rgr` | PHP | `a == b` of two strings is PHP's loose `==`, which compares numeric strings as numbers: `'0' == '00'` and `'1e1' == '10'` are true | removed: equality is `==`. `Val.cmpText` stays for the order of texts | fixed in 4.3.0 |
 | `.rs` | Go | `native!` code cannot import `syscall`, so it has no `flock` | removed: Go calls `syscall.Flock` | fixed in 4.3.0, `go_import:` arms |
 | `.rgr`, `.rs` | all | the standard library reads and writes whole files only: no appending at an offset, `fsync` or lock | `vfs` defines them with a template (`.rgr`) or `native!` arm (`.rs`) per target; JavaScript and Java have no `flock` and do not lock | by design |
+
+## 64-bit integers (round 7)
+
+Ranger's `int` is 64 bits on Go, Rust,
+Python and PHP, **32 bits on C++ and Java**, and a double (exact only to 2^53) in
+JavaScript. With it `SELECT 2147483647 + 1` printed 2147483648, −2147483648 or crashed,
+depending on the build. Ranger 4.4 adds an exact 64-bit integer:
+
+| | `.rgr` | `.rs` |
+| --- | --- | --- |
+| the type | `i64` | `long` (in `ranger::prelude`, `i64` for cargo) |
+| C++ / Java / Go / Rust | `int64_t` / `long` / `int64` / `i64` | the same |
+| JavaScript | a number while the value is a safe integer, a BigInt past 2^53 | the same |
+
+- Use it for every SQL integer: the value, literals read by the lexer, sums, the
+  positions SUBSTR, LIMIT and window frames compute. Keep `int` for indexes, lengths and
+  counters that cannot pass 2^31.
+- `+ - * % idiv` (`.rs`: `+ - * / %`) with an i64 operand give an i64. An expression of
+  `int`s only is still computed as `int`, also when the result goes into an i64: in
+  `def x:i64 (a * b)` with `a`, `b` ints, C++ and Java multiply in 32 bits. Put one operand
+  in an i64 first.
+- An i64 stands wherever an int is expected, but in JavaScript a BigInt then reaches code
+  that expects a number (an array index, `substring`, a loop bound) and throws "Cannot mix
+  BigInt and other types". Narrow to `int` only values known to be small.
+- Overflow wraps in C++, Java, Go, Rust and JavaScript, grows without bound in Python and
+  becomes a float in PHP. So check before computing: `(b > 0) && (a > (9223372036854775807 - b))`
+  for `a + b`, and the like for `-` and `*`, never after.
+- Parse digits into an i64 yourself (`v * 10 + d`, or `v * 10 - d` counting down so that
+  −9223372036854775808 fits); `to_int` / `str2int` go through a double in JavaScript.
+  `"" + v` prints any i64 exactly. Use `0 - v` for a negation and compare for the sign;
+  `abs` is not an i64 operator.
+- Literals past 2^53 are exact since 4.4 (the compiler read them as doubles before).
