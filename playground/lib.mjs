@@ -230,3 +230,103 @@ export function chartColumns(result) {
   if (value < 0) return null;
   return { label, value };
 }
+
+// ---- the database as a short script ------------------------------------------------------
+// The engine keeps nothing between calls, so the page keeps a script that makes the
+// database. Instead of every statement ever run, it keeps the database as it is: the
+// CREATE statements that are still in force and the rows of each table.
+
+const first = (sql) => stripComments(sql).trim().replace(/\s+/g, ' ');
+
+/** Follows the statements (each one that succeeded) and tells what is in force at the end:
+ * { objects: [{ kind, name, table, sql }], open: whether a transaction is still open,
+ * user: the user of the session at the end }. ROLLBACK brings back what BEGIN saw. */
+export function schemaOf(statements) {
+  let objects = [], saved = null, user = 'admin';
+  const drop = (pred) => { objects = objects.filter((o) => !pred(o)); };
+  for (const sql of statements) {
+    const s = first(sql);
+    let m;
+    if (/^BEGIN\b/i.test(s)) saved = objects.slice();
+    else if (/^COMMIT\b/i.test(s)) saved = null;
+    else if (/^ROLLBACK\b/i.test(s)) { if (saved) objects = saved; saved = null; }
+    else if ((m = /^SET USER ([A-Za-z_]\w*)/i.exec(s))) user = m[1].toLowerCase();
+    else if ((m = /^CREATE (TABLE|VIEW) ([A-Za-z_]\w*)/i.exec(s))) objects.push({ kind: m[1].toLowerCase(), name: m[2].toLowerCase(), sql });
+    else if ((m = /^CREATE (?:UNIQUE )?INDEX ([A-Za-z_]\w*) ON ([A-Za-z_]\w*)/i.exec(s))) objects.push({ kind: 'index', name: m[1].toLowerCase(), table: m[2].toLowerCase(), sql });
+    else if ((m = /^CREATE POLICY ([A-Za-z_]\w*) ON ([A-Za-z_]\w*)/i.exec(s))) objects.push({ kind: 'policy', name: m[1].toLowerCase(), table: m[2].toLowerCase(), sql });
+    else if ((m = /^CREATE (ROLE|USER) ([A-Za-z_]\w*)/i.exec(s))) objects.push({ kind: m[1].toLowerCase(), name: m[2].toLowerCase(), sql });
+    else if ((m = /^DROP (TABLE|VIEW) ([A-Za-z_]\w*)/i.exec(s))) {
+      const name = m[2].toLowerCase();
+      drop((o) => o.name === name && (o.kind === 'table' || o.kind === 'view') || (o.table === name && m[1].toUpperCase() === 'TABLE'));
+    } else if ((m = /^DROP INDEX ([A-Za-z_]\w*)/i.exec(s))) { const name = m[1].toLowerCase(); drop((o) => o.kind === 'index' && o.name === name); }
+    else if ((m = /^DROP POLICY ([A-Za-z_]\w*) ON ([A-Za-z_]\w*)/i.exec(s))) { const [name, table] = [m[1].toLowerCase(), m[2].toLowerCase()]; drop((o) => o.kind === 'policy' && o.name === name && o.table === table); }
+  }
+  return { objects, open: saved !== null, user };
+}
+
+/** A query for the rows of a table that can be read back exactly: the LENGTH of each text
+ * value first, then the values, so that `|`, newlines and the text 'NULL' are no trouble. */
+export function dumpQuery(table, columns) {
+  const texts = columns.filter((c) => c.type === 'TEXT');
+  const parts = [...texts.map((c, k) => `LENGTH(${c.name}) AS l${k}`), ...columns.map((c) => c.name)];
+  return `SELECT ${parts.join(', ')} FROM ${table};`;
+}
+
+/** Reads what the dumpQuery of each table printed, one after another in `text`; gives for each
+ * table its rows as lists of SQL literals. Throws when the text is not what it should be. */
+export function readDump(text, tables) {
+  const cp = Array.from(text);
+  let at = 0;
+  const fail = (why) => { throw new Error(`dump: ${why} at ${at}`); };
+  const until = (stops) => { const from = at; while (at < cp.length && !stops.includes(cp[at])) at++; return cp.slice(from, at).join(''); };
+  const sep = (ch) => { if (cp[at] !== ch) fail(`expected ${JSON.stringify(ch)}`); at++; };
+  const out = [];
+  for (const { columns } of tables) {
+    until(['\n']); sep('\n');
+    const texts = columns.filter((c) => c.type === 'TEXT').length;
+    const width = texts + columns.length;
+    const rows = [];
+    for (;;) {
+      if (cp[at] === '(') { const end = until(['\n']); if (!/^\(\d+ rows\)$/.test(end)) fail('end'); if (at < cp.length) sep('\n'); break; }
+      if (at >= cp.length) fail('end of text');
+      const lens = [];
+      let field = 0;
+      const next = () => { field++; sep(field === width ? '\n' : '|'); };
+      for (let k = 0; k < texts; k++) { const v = until(['|', '\n']); lens.push(v === 'NULL' ? null : Number(v)); next(); }
+      const row = [];
+      let t = 0;
+      for (const c of columns) {
+        if (c.type === 'TEXT') {
+          const n = lens[t++];
+          if (n === null) { if (until(['|', '\n']) !== 'NULL') fail('NULL'); row.push('NULL'); }
+          else { row.push(sqlText(cp.slice(at, at + n).join(''))); at += n; }
+        } else {
+          const v = until(['|', '\n']);
+          if (v !== 'NULL' && !/^-?\d+$/.test(v)) fail(`integer ${v}`);
+          row.push(v);
+        }
+        next();
+      }
+      rows.push(row);
+    }
+    out.push(rows);
+  }
+  return out;
+}
+
+/** The script that makes the database again: what is in force, in the order it was made, with
+ * the rows of each table after its CREATE TABLE. `rows[k]` are the literals of tables[k]. */
+export function dumpScript(objects, tables, rows, user, batch = 500) {
+  const out = [];
+  for (const o of objects) {
+    out.push(o.sql);
+    const k = o.kind === 'table' ? tables.findIndex((t) => t.name === o.name) : -1;
+    if (k < 0) continue;
+    const cols = tables[k].columns.map((c) => c.name).join(', ');
+    for (let i = 0; i < rows[k].length; i += batch) {
+      out.push(`INSERT INTO ${o.name} (${cols}) VALUES\n${rows[k].slice(i, i + batch).map((r) => `(${r.join(', ')})`).join(',\n')};`);
+    }
+  }
+  if (user !== 'admin') out.push(`SET USER ${user};`);
+  return out;
+}

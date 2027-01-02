@@ -143,9 +143,12 @@ SELECT COUNT(*) AS tampere_orders FROM orders o
 WHERE (SELECT c.city FROM customers c WHERE c.ref = o.customer_id + 100000) = 'Tampere';
 
 -- An index of your own: lookups by city now skip the other rows, in queries,
--- UPDATE and DELETE. It stays in the session until Reset, like any change.
+-- UPDATE and DELETE. ROLLBACK takes it away again, so this runs again and again;
+-- without BEGIN and ROLLBACK it stays in the session until Reset.
+BEGIN;
 CREATE INDEX customers_city ON customers (city);
 SELECT COUNT(*) AS in_oulu FROM customers WHERE city = 'Oulu';
+ROLLBACK;
 
 -- A join on = hashes one side once in every engine, index or not.
 SELECT COUNT(*) AS tampere_orders FROM orders o
